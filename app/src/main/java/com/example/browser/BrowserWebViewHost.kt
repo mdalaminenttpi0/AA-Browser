@@ -1,0 +1,895 @@
+package com.example.browser
+
+import android.annotation.SuppressLint
+import android.app.ActivityManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.print.PrintAttributes
+import android.print.PrintManager
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import androidx.annotation.RequiresApi
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.viewinterop.AndroidView
+import com.example.adblock.AdBlockEngine
+import com.example.adblock.BlockedRequestLog
+import com.example.data.local.CosmeticRuleEntity
+import com.example.data.local.CustomAdRuleEntity
+import com.example.data.local.ExtensionEntity
+import com.example.data.local.SiteSettingEntity
+import com.example.data.local.UserscriptEntity
+import com.example.data.prefs.BrowserSettings
+import com.example.extensions.ChromeExtensionEngine
+import com.example.extensions.ChromeExtensionManager
+import com.example.extensions.ExtensionJsBridge
+import org.json.JSONArray
+import org.json.JSONObject
+
+data class LinkContextAction(
+    val url: String,
+    val isImage: Boolean
+)
+
+internal data class AppliedWebConfig(
+    val javaScriptEnabled: Boolean,
+    val isIncognito: Boolean,
+    val isDesktopMode: Boolean,
+    val forceDarkWeb: Boolean,
+    val textZoom: Int
+)
+
+class WebViewPool {
+    private val views = mutableStateMapOf<String, WebView>()
+    private val savedStates = mutableMapOf<String, Bundle>()
+    private val lastUsedOrder = mutableListOf<String>()
+    private val appliedConfigs = mutableMapOf<String, AppliedWebConfig>()
+
+    fun getOrCreate(
+        context: Context,
+        tab: BrowserTab,
+        backgroundPlay: Boolean,
+        configure: (WebView) -> Unit
+    ): WebView {
+        markUsed(tab.id)
+        val existing = views[tab.id]
+        if (existing != null) {
+            updateActiveStates(tab.id, backgroundPlay)
+            return existing
+        }
+
+        val maxLive = if (isLowRamDevice(context)) 1 else DEFAULT_MAX_LIVE_WEBVIEWS
+        evictOldestIfNeeded(keepTabId = tab.id, maxLive = maxLive)
+
+        val webView = WebView(context).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        configure(webView)
+        views[tab.id] = webView
+        updateActiveStates(tab.id, backgroundPlay)
+
+        val savedBundle = savedStates.remove(tab.id)
+        if (savedBundle != null) {
+            webView.restoreState(savedBundle)
+        } else if (!tab.isHome) {
+            webView.loadUrl(tab.url)
+        }
+        return webView
+    }
+
+    fun get(tabId: String): WebView? = views[tabId]
+
+    internal fun setAppliedConfig(tabId: String, config: AppliedWebConfig) {
+        appliedConfigs[tabId] = config
+    }
+
+    internal fun hasAppliedConfig(tabId: String, config: AppliedWebConfig): Boolean {
+        return appliedConfigs[tabId] == config
+    }
+
+    fun destroy(tabId: String, rendererAlreadyGone: Boolean = false) {
+        lastUsedOrder.remove(tabId)
+        savedStates.remove(tabId)
+        appliedConfigs.remove(tabId)
+        views.remove(tabId)?.let { wv ->
+            teardownWebView(wv, rendererAlreadyGone = rendererAlreadyGone)
+        }
+    }
+
+    fun clearAllCaches() {
+        views.values.forEach { it.clearCache(true) }
+    }
+
+    fun destroyAll() {
+        lastUsedOrder.clear()
+        savedStates.clear()
+        appliedConfigs.clear()
+        val snapshot = views.values.toList()
+        views.clear()
+        snapshot.forEach { wv ->
+            teardownWebView(wv, rendererAlreadyGone = false)
+        }
+    }
+
+    private fun teardownWebView(wv: WebView, rendererAlreadyGone: Boolean) {
+        (wv.parent as? ViewGroup)?.removeView(wv)
+        if (!rendererAlreadyGone) {
+            wv.stopLoading()
+            wv.onPause()
+            wv.loadUrl("about:blank")
+        }
+        wv.removeAllViews()
+        wv.destroy()
+    }
+
+    private fun markUsed(tabId: String) {
+        lastUsedOrder.remove(tabId)
+        lastUsedOrder.add(tabId)
+    }
+
+    private fun updateActiveStates(activeTabId: String, backgroundPlay: Boolean) {
+        views.forEach { (id, wv) ->
+            if (id == activeTabId || backgroundPlay) {
+                wv.onResume()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                }
+            } else {
+                wv.onPause()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, false)
+                }
+            }
+        }
+    }
+
+    private fun evictOldestIfNeeded(keepTabId: String, maxLive: Int) {
+        while (views.size >= maxLive) {
+            val candidateId = lastUsedOrder.firstOrNull { it != keepTabId && views.containsKey(it) }
+                ?: break
+            val wv = views.remove(candidateId) ?: break
+            appliedConfigs.remove(candidateId)
+            val bundle = Bundle()
+            wv.saveState(bundle)
+            savedStates[candidateId] = bundle
+            teardownWebView(wv, rendererAlreadyGone = false)
+        }
+    }
+
+    companion object {
+        private const val DEFAULT_MAX_LIVE_WEBVIEWS = 2
+
+        private fun isLowRamDevice(context: Context): Boolean {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            return am?.isLowRamDevice == true
+        }
+    }
+}
+
+private class AABrowseJsBridge(
+    private val tabId: String,
+    private val onElementPicked: (tabId: String, host: String, selector: String) -> Unit
+) {
+    @JavascriptInterface
+    fun onElementSelected(host: String, selector: String) {
+        onElementPicked(tabId, host, selector)
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
+@Composable
+fun BrowserWebViewHost(
+    pool: WebViewPool,
+    activeTab: BrowserTab,
+    settings: BrowserSettings,
+    customAdRules: List<CustomAdRuleEntity>,
+    siteSettings: List<SiteSettingEntity>,
+    cosmeticRules: List<CosmeticRuleEntity>,
+    userscripts: List<UserscriptEntity>,
+    extensions: List<ExtensionEntity>,
+    isDarkTheme: Boolean,
+    adBlockEngine: AdBlockEngine,
+    onPageStarted: (String, String, Boolean, Boolean) -> Unit,
+    onPageFinished: (String, String, String?, Boolean, Boolean) -> Unit,
+    onProgressChanged: (String, Int) -> Unit,
+    onReceivedTitle: (String, String) -> Unit,
+    onReceivedIcon: (String, Bitmap?) -> Unit,
+    onNavigationChanged: (String, Boolean, Boolean) -> Unit,
+    onRequestBlocked: (String, BlockedRequestLog) -> Unit,
+    onResourceCaptured: (String, CapturedResource) -> Unit,
+    onBulkMediaDiscovered: (String, List<CapturedResource>) -> Unit,
+    onDownloadRequested: (url: String, userAgent: String?, contentDisposition: String?, mimeType: String?) -> Unit,
+    onInstallCrxUrl: (String) -> Unit,
+    onOpenUrlInNewTab: (String) -> Unit,
+    onFindMatchesUpdated: (Int, Int) -> Unit,
+    onLongPressLink: (LinkContextAction) -> Unit,
+    onElementPicked: (String, String, String) -> Unit,
+    onShowFullscreenView: (View, WebChromeClient.CustomViewCallback) -> Unit,
+    onHideFullscreenView: () -> Unit,
+    onRenderProcessCrashed: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val latestSettings by rememberUpdatedState(settings)
+    val latestCustomRules by rememberUpdatedState(customAdRules)
+    val latestSiteSettings by rememberUpdatedState(siteSettings)
+    val latestCosmeticRules by rememberUpdatedState(cosmeticRules)
+    val latestUserscripts by rememberUpdatedState(userscripts)
+    val latestExtensions by rememberUpdatedState(extensions)
+    val cachedExtDnrPatterns = remember(extensions) {
+        ChromeExtensionManager.extractDnrBlockPatterns(extensions)
+    }
+    val latestExtDnrPatterns by rememberUpdatedState(cachedExtDnrPatterns)
+    val latestDark by rememberUpdatedState(isDarkTheme)
+    val latestTab by rememberUpdatedState(activeTab)
+
+    Box(modifier = modifier.fillMaxSize()) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx -> FrameLayout(ctx) },
+            update = { container ->
+                val tab = latestTab
+                if (tab.hasRenderCrash) return@AndroidView
+
+                val webView = pool.getOrCreate(
+                    context = container.context,
+                    tab = tab,
+                    backgroundPlay = latestSettings.backgroundPlayEnabled
+                ) { wv ->
+                    wv.addJavascriptInterface(
+                        AABrowseJsBridge(tab.id) { tId, host, selector ->
+                            wv.post { onElementPicked(tId, host, selector) }
+                        },
+                        "AABrowseBridge"
+                    )
+                    wv.addJavascriptInterface(
+                        ExtensionJsBridge(
+                            context = container.context.applicationContext,
+                            onOpenTab = { url -> wv.post { onOpenUrlInNewTab(url) } },
+                            onSendMessageToTab = { extId, msgJson ->
+                                wv.post {
+                                    val extQ = JSONObject.quote(extId)
+                                    val msgQ = JSONObject.quote(msgJson)
+                                    wv.evaluateJavascript(
+                                        "window.__aaExtDispatchMessage && window.__aaExtDispatchMessage($extQ, $msgQ);",
+                                        null
+                                    )
+                                }
+                            },
+                            activeTabProvider = { latestTab.url to latestTab.title }
+                        ),
+                        "AABrowseExtBridge"
+                    )
+
+                    wv.setFindListener { activeOrdinal, numberOfMatches, isDoneCounting ->
+                        if (isDoneCounting) {
+                            onFindMatchesUpdated(activeOrdinal, numberOfMatches)
+                        }
+                    }
+
+                    wv.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+                        val lowerUrl = url.lowercase()
+                        if (lowerUrl.endsWith(".crx") ||
+                            mimeType.equals("application/x-chrome-extension", ignoreCase = true) ||
+                            lowerUrl.contains("clients2.google.com/service/update2/crx")
+                        ) {
+                            onInstallCrxUrl(url)
+                        } else {
+                            onDownloadRequested(url, userAgent, contentDisposition, mimeType)
+                        }
+                    }
+
+                    wv.setOnLongClickListener { view ->
+                        val hit = (view as WebView).hitTestResult
+                        when (hit.type) {
+                            WebView.HitTestResult.SRC_ANCHOR_TYPE,
+                            WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE -> {
+                                val extra = hit.extra
+                                if (!extra.isNullOrBlank()) {
+                                    onLongPressLink(LinkContextAction(extra, isImage = false))
+                                    true
+                                } else false
+                            }
+                            WebView.HitTestResult.IMAGE_TYPE -> {
+                                val extra = hit.extra
+                                if (!extra.isNullOrBlank()) {
+                                    onLongPressLink(LinkContextAction(extra, isImage = true))
+                                    true
+                                } else false
+                            }
+                            else -> false
+                        }
+                    }
+
+                    wv.webViewClient = object : WebViewClient() {
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): WebResourceResponse? {
+                            val reqUrl = request?.url?.toString() ?: return null
+
+                            // Serve virtual extension asset URLs (chrome.runtime.getURL)
+                            latestExtensions.firstOrNull { ext ->
+                                ext.enabled && request.url?.host.equals(
+                                    ChromeExtensionEngine.extensionVirtualHost(ext.id),
+                                    ignoreCase = true
+                                )
+                            }?.let { ext ->
+                                return ChromeExtensionEngine.interceptExtensionAssetRequest(ext, reqUrl)
+                            }
+
+                            if (request.isForMainFrame) return null
+
+                            val currentSettings = latestSettings
+                            val pageHost = runCatching {
+                                Uri.parse(latestTab.url).host?.lowercase()?.removePrefix("www.")
+                            }.getOrNull()
+                            val siteOverride = pageHost?.let { host ->
+                                latestSiteSettings.firstOrNull { it.host.equals(host, ignoreCase = true) }
+                            }
+                            val allowlisted = currentSettings.allowlistedHosts +
+                                if (siteOverride?.allowAds == true && pageHost != null) setOf(pageHost) else emptySet()
+
+                            val blockReason = adBlockEngine.shouldBlock(
+                                requestUrl = reqUrl,
+                                pageHost = pageHost,
+                                adBlockEnabled = currentSettings.adBlockEnabled,
+                                allowlistedHosts = allowlisted,
+                                customRules = latestCustomRules,
+                                extraBlockedPatterns = latestExtDnrPatterns
+                            )
+                            if (blockReason != null) {
+                                val reqHost = request.url?.host ?: reqUrl
+                                wv.post {
+                                    onRequestBlocked(
+                                        tab.id,
+                                        BlockedRequestLog(
+                                            host = reqHost,
+                                            url = reqUrl,
+                                            reason = blockReason
+                                        )
+                                    )
+                                }
+                                return adBlockEngine.createEmptyResponse()
+                            }
+
+                            if (currentSettings.captureMediaEnabled) {
+                                val category = classifyResourceUrl(reqUrl)
+                                wv.post {
+                                    onResourceCaptured(
+                                        tab.id,
+                                        CapturedResource(url = reqUrl, category = category)
+                                    )
+                                }
+                            }
+                            return super.shouldInterceptRequest(view, request)
+                        }
+
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): Boolean {
+                            val target = request?.url ?: return false
+                            val scheme = target.scheme?.lowercase() ?: return false
+                            return scheme != "http" &&
+                                scheme != "https" &&
+                                scheme != "file" &&
+                                scheme != "about" &&
+                                scheme != "data" &&
+                                scheme != "blob"
+                        }
+
+                        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                            val safeUrl = url ?: return
+                            if (safeUrl == "about:blank") return
+                            latestExtensions.filter { it.enabled }.forEach { ext ->
+                                val js = ChromeExtensionEngine.buildInjectionPayloadForPage(
+                                    ext = ext,
+                                    pageUrl = safeUrl,
+                                    targetRunAt = "document_start"
+                                )
+                                if (!js.isNullOrBlank()) {
+                                    view?.evaluateJavascript(js, null)
+                                }
+                            }
+                            onPageStarted(
+                                tab.id,
+                                safeUrl,
+                                view?.canGoBack() == true,
+                                view?.canGoForward() == true
+                            )
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            val safeUrl = url ?: return
+                            if (safeUrl == "about:blank") return
+                            val currentSettings = latestSettings
+                            val pageHost = runCatching {
+                                Uri.parse(safeUrl).host?.lowercase()?.removePrefix("www.")
+                            }.getOrNull()
+                            val siteOverride = pageHost?.let { host ->
+                                latestSiteSettings.firstOrNull { it.host.equals(host, ignoreCase = true) }
+                            }
+                            val isAllowlisted = (siteOverride?.allowAds == true) ||
+                                (pageHost != null && currentSettings.allowlistedHosts.any {
+                                    pageHost == it || pageHost.endsWith(".$it")
+                                })
+
+                            if (currentSettings.adBlockEnabled &&
+                                currentSettings.cosmeticFilterEnabled &&
+                                !isAllowlisted
+                            ) {
+                                val siteSelectors = if (pageHost != null) {
+                                    latestCosmeticRules.filter { it.host == pageHost }.map { it.cssSelector }
+                                } else emptyList()
+                                view?.evaluateJavascript(
+                                    adBlockEngine.buildCosmeticFilterScript(siteSelectors),
+                                    null
+                                )
+                            }
+
+                            if (siteOverride?.forceContextMenu == true || currentSettings.forceContextMenuEnabled) {
+                                view?.evaluateJavascript(FORCE_CONTEXT_MENU_JS, null)
+                            }
+
+                            // Run matching enabled userscripts
+                            latestUserscripts
+                                .filter { it.enabled && matchesUrlPattern(safeUrl, it.urlPattern) }
+                                .forEach { script ->
+                                    view?.evaluateJavascript(script.scriptCode, null)
+                                }
+
+                            // Run matching enabled Chrome extensions (document_end & document_idle)
+                            latestExtensions.filter { it.enabled }.forEach { ext ->
+                                listOf("document_end", "document_idle").forEach { phase ->
+                                    val js = ChromeExtensionEngine.buildInjectionPayloadForPage(
+                                        ext = ext,
+                                        pageUrl = safeUrl,
+                                        targetRunAt = phase
+                                    )
+                                    if (!js.isNullOrBlank()) {
+                                        view?.evaluateJavascript(js, null)
+                                    }
+                                }
+                            }
+
+                            // Scan DOM for media streams/links when captureMediaEnabled
+                            if (currentSettings.captureMediaEnabled) {
+                                view?.evaluateJavascript(SCAN_DOM_MEDIA_JS) { jsonResult ->
+                                    val discovered = parseDiscoveredMedia(jsonResult)
+                                    if (discovered.isNotEmpty()) {
+                                        onBulkMediaDiscovered(tab.id, discovered)
+                                    }
+                                }
+                            }
+
+                            if (latestTab.isMuted) {
+                                view?.evaluateJavascript(buildMuteJs(true), null)
+                            }
+
+                            onPageFinished(
+                                tab.id,
+                                safeUrl,
+                                view?.title,
+                                view?.canGoBack() == true,
+                                view?.canGoForward() == true
+                            )
+                        }
+
+                        @RequiresApi(Build.VERSION_CODES.O)
+                        override fun onRenderProcessGone(
+                            view: WebView?,
+                            detail: RenderProcessGoneDetail?
+                        ): Boolean {
+                            pool.destroy(tab.id, rendererAlreadyGone = true)
+                            onRenderProcessCrashed(tab.id)
+                            return true
+                        }
+                    }
+
+                    wv.webChromeClient = object : WebChromeClient() {
+                        override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                            if (view?.url == "about:blank") return
+                            onProgressChanged(tab.id, newProgress)
+                            onNavigationChanged(
+                                tab.id,
+                                view?.canGoBack() == true,
+                                view?.canGoForward() == true
+                            )
+                        }
+
+                        override fun onReceivedTitle(view: WebView?, title: String?) {
+                            if (!title.isNullOrBlank() && title != "about:blank") {
+                                onReceivedTitle(tab.id, title)
+                            }
+                        }
+
+                        override fun onReceivedIcon(view: WebView?, icon: Bitmap?) {
+                            onReceivedIcon(tab.id, icon)
+                        }
+
+                        override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                            if (view != null && callback != null) {
+                                onShowFullscreenView(view, callback)
+                            }
+                        }
+
+                        override fun onHideCustomView() {
+                            onHideFullscreenView()
+                        }
+                    }
+                }
+
+                val currentHost = tab.displayHost.lowercase().removePrefix("www.")
+                val siteOverride = latestSiteSettings.firstOrNull {
+                    it.host.equals(currentHost, ignoreCase = true)
+                }
+
+                applyWebSettingsIfChanged(
+                    pool = pool,
+                    tabId = tab.id,
+                    webView = webView,
+                    settings = latestSettings,
+                    siteOverride = siteOverride,
+                    isIncognito = tab.isIncognito,
+                    isDesktopMode = tab.isDesktopMode,
+                    isDarkTheme = latestDark
+                )
+
+                if (container.childCount != 1 || container.getChildAt(0) !== webView) {
+                    (webView.parent as? ViewGroup)?.removeView(webView)
+                    container.removeAllViews()
+                    container.addView(webView)
+                }
+            }
+        )
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+private fun applyWebSettingsIfChanged(
+    pool: WebViewPool,
+    tabId: String,
+    webView: WebView,
+    settings: BrowserSettings,
+    siteOverride: SiteSettingEntity?,
+    isIncognito: Boolean,
+    isDesktopMode: Boolean,
+    isDarkTheme: Boolean
+) {
+    val effectiveJs = siteOverride?.jsEnabled ?: settings.javaScriptEnabled
+    val effectiveDesktop = siteOverride?.desktopMode ?: isDesktopMode
+    val forceDark = isDarkTheme && settings.forceDarkWebContent
+    val desired = AppliedWebConfig(
+        javaScriptEnabled = effectiveJs,
+        isIncognito = isIncognito,
+        isDesktopMode = effectiveDesktop,
+        forceDarkWeb = forceDark,
+        textZoom = settings.webTextZoom
+    )
+    if (pool.hasAppliedConfig(tabId, desired)) return
+
+    val ws = webView.settings
+    ws.javaScriptEnabled = desired.javaScriptEnabled
+    ws.domStorageEnabled = !desired.isIncognito
+    ws.textZoom = desired.textZoom
+    ws.builtInZoomControls = true
+    ws.displayZoomControls = false
+    ws.useWideViewPort = true
+    ws.loadWithOverviewMode = true
+    ws.setSupportZoom(true)
+    ws.allowFileAccess = true
+    ws.mediaPlaybackRequiresUserGesture = false
+    ws.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+    ws.cacheMode = if (desired.isIncognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
+
+    val desktopUa =
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    if (desired.isDesktopMode) {
+        if (ws.userAgentString != desktopUa) ws.userAgentString = desktopUa
+    } else if (ws.userAgentString == desktopUa) {
+        ws.userAgentString = null
+    }
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        ws.isAlgorithmicDarkeningAllowed = desired.forceDarkWeb
+    }
+
+    pool.setAppliedConfig(tabId, desired)
+}
+
+fun executeWebViewCommand(
+    cmd: WebViewCommand,
+    pool: WebViewPool,
+    context: Context,
+    onSourceReady: (String, String) -> Unit,
+    onReaderReady: (ReaderArticle) -> Unit,
+    onTtsTextReady: (String, String) -> Unit,
+    onArchiveSaved: (String, String?) -> Unit
+) {
+    when (cmd) {
+        is WebViewCommand.LoadUrl -> pool.get(cmd.tabId)?.loadUrl(cmd.url)
+        is WebViewCommand.GoBack -> pool.get(cmd.tabId)?.let { if (it.canGoBack()) it.goBack() }
+        is WebViewCommand.GoForward -> pool.get(cmd.tabId)?.let { if (it.canGoForward()) it.goForward() }
+        is WebViewCommand.Reload -> pool.get(cmd.tabId)?.reload()
+        is WebViewCommand.StopLoading -> pool.get(cmd.tabId)?.stopLoading()
+        is WebViewCommand.DestroyTab -> pool.destroy(cmd.tabId)
+        is WebViewCommand.FindInPage -> pool.get(cmd.tabId)?.findAllAsync(cmd.query)
+        is WebViewCommand.FindNext -> pool.get(cmd.tabId)?.findNext(cmd.forward)
+        is WebViewCommand.ClearFind -> pool.get(cmd.tabId)?.clearMatches()
+        is WebViewCommand.ClearAllWebData -> pool.clearAllCaches()
+        is WebViewCommand.ExtractPageSource -> {
+            pool.get(cmd.tabId)?.evaluateJavascript("document.documentElement.outerHTML") { raw ->
+                val unescaped = decodeJsString(raw)
+                onSourceReady(cmd.tabId, unescaped)
+            }
+        }
+        is WebViewCommand.ExtractReaderMode -> {
+            pool.get(cmd.tabId)?.let { wv ->
+                val pageUrl = wv.url ?: ""
+                wv.evaluateJavascript(READER_EXTRACTION_JS) { raw ->
+                    val jsonStr = decodeJsString(raw)
+                    val article = parseReaderJson(jsonStr, pageUrl)
+                    onReaderReady(article)
+                }
+            }
+        }
+        is WebViewCommand.ExtractTextForTts -> {
+            pool.get(cmd.tabId)?.let { wv ->
+                val title = wv.title ?: "Webpage"
+                wv.evaluateJavascript("(document.body ? document.body.innerText : '')") { raw ->
+                    onTtsTextReady(title, decodeJsString(raw))
+                }
+            }
+        }
+        is WebViewCommand.SaveWebArchive -> {
+            pool.get(cmd.tabId)?.saveWebArchive(cmd.targetPath, false) { savedPath ->
+                onArchiveSaved(cmd.tabId, savedPath)
+            }
+        }
+        is WebViewCommand.PrintPage -> {
+            pool.get(cmd.tabId)?.let { wv ->
+                val pm = context.getSystemService(Context.PRINT_SERVICE) as? PrintManager
+                val adapter = wv.createPrintDocumentAdapter(cmd.jobName)
+                pm?.print(cmd.jobName, adapter, PrintAttributes.Builder().build())
+            }
+        }
+        is WebViewCommand.ForceVideoFullscreen -> {
+            pool.get(cmd.tabId)?.evaluateJavascript(FORCE_VIDEO_FULLSCREEN_JS, null)
+        }
+        is WebViewCommand.ToggleElementPicker -> {
+            val js = if (cmd.active) ENABLE_ELEMENT_PICKER_JS else DISABLE_ELEMENT_PICKER_JS
+            pool.get(cmd.tabId)?.evaluateJavascript(js, null)
+        }
+        is WebViewCommand.SetTabMuted -> {
+            pool.get(cmd.tabId)?.evaluateJavascript(buildMuteJs(cmd.muted), null)
+        }
+        is WebViewCommand.AutofillLogin -> {
+            val userEsc = JSONObject.quote(cmd.username)
+            val passEsc = JSONObject.quote(cmd.password)
+            val js = """
+                (function() {
+                    var u = $userEsc, p = $passEsc;
+                    var passEl = document.querySelector('input[type="password"]');
+                    if (passEl) {
+                        passEl.focus();
+                        passEl.value = p;
+                        passEl.dispatchEvent(new Event('input', { bubbles: true }));
+                        passEl.dispatchEvent(new Event('change', { bubbles: true }));
+                    }
+                    var userEl = document.querySelector('input[type="email"], input[name*="user" i], input[name*="email" i], input[name*="login" i], input[type="text"]');
+                    if (userEl) {
+                        userEl.focus();
+                        userEl.value = u;
+                        userEl.dispatchEvent(new Event('input', { bubbles: true }));
+                        userEl.dispatchEvent(new Event('change', { bubbles: true }));
+                    }
+                })();
+            """.trimIndent()
+            pool.get(cmd.tabId)?.evaluateJavascript(js, null)
+        }
+        is WebViewCommand.DispatchExtensionMessage -> {
+            val extIdEsc = JSONObject.quote(cmd.extId)
+            val msgEsc = JSONObject.quote(cmd.messageJson)
+            pool.get(cmd.tabId)?.evaluateJavascript(
+                "window.__aaExtDispatchMessage && window.__aaExtDispatchMessage($extIdEsc, $msgEsc);",
+                null
+            )
+        }
+    }
+}
+
+private fun matchesUrlPattern(url: String, pattern: String): Boolean {
+    val clean = pattern.trim()
+    if (clean.isEmpty() || clean == "*") return true
+    val regexStr = clean.split("*").joinToString(".*") { Regex.escape(it) }
+    return runCatching { Regex(regexStr, RegexOption.IGNORE_CASE).containsMatchIn(url) }.getOrDefault(false)
+}
+
+private fun decodeJsString(raw: String?): String {
+    if (raw.isNullOrBlank() || raw == "null") return ""
+    return runCatching { JSONObject("{\"v\":$raw}").getString("v") }.getOrDefault(raw.trim('"'))
+}
+
+private fun parseReaderJson(jsonStr: String, fallbackUrl: String): ReaderArticle {
+    return runCatching {
+        val obj = JSONObject(jsonStr)
+        val arr = obj.optJSONArray("paragraphs") ?: JSONArray()
+        val list = buildList {
+            for (i in 0 until arr.length()) {
+                val p = arr.optString(i).trim()
+                if (p.isNotEmpty()) add(p)
+            }
+        }
+        ReaderArticle(
+            title = obj.optString("title").ifBlank { fallbackUrl },
+            byline = obj.optString("byline"),
+            url = fallbackUrl,
+            paragraphs = list
+        )
+    }.getOrElse {
+        ReaderArticle(title = fallbackUrl, byline = "", url = fallbackUrl, paragraphs = emptyList())
+    }
+}
+
+private fun parseDiscoveredMedia(raw: String?): List<CapturedResource> {
+    val jsonStr = decodeJsString(raw)
+    if (jsonStr.isBlank()) return emptyList()
+    return runCatching {
+        val arr = JSONArray(jsonStr)
+        buildList {
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val url = item.optString("url")
+                val type = item.optString("type")
+                if (url.startsWith("http://") || url.startsWith("https://")) {
+                    val cat = if (type == "media") ResourceCategory.MEDIA else classifyResourceUrl(url)
+                    add(CapturedResource(url = url, category = cat, mimeHint = type))
+                }
+            }
+        }
+    }.getOrDefault(emptyList())
+}
+
+private val FORCE_CONTEXT_MENU_JS = """
+    (function() {
+        var s = document.getElementById('aa-force-ctx') || document.createElement('style');
+        s.id = 'aa-force-ctx';
+        s.textContent = '* { -webkit-user-select: text !important; user-select: text !important; -webkit-touch-callout: default !important; }';
+        (document.head || document.documentElement).appendChild(s);
+        window.oncontextmenu = null;
+        document.oncontextmenu = null;
+        document.addEventListener('contextmenu', function(e) { e.stopPropagation(); }, true);
+    })();
+""".trimIndent()
+
+private val SCAN_DOM_MEDIA_JS = """
+    (function() {
+        var out = [];
+        document.querySelectorAll('video, audio, source').forEach(function(el) {
+            var src = el.currentSrc || el.src;
+            if (src && src.indexOf('http') === 0) out.push({ url: src, type: 'media' });
+        });
+        document.querySelectorAll('a[href]').forEach(function(a) {
+            var href = a.href || '';
+            if (/\.(mp4|m3u8|mp3|webm|pdf|zip|apk|png|jpg|jpeg)(\?|$)/i.test(href)) {
+                out.push({ url: href, type: 'link' });
+            }
+        });
+        return JSON.stringify(out.slice(0, 60));
+    })();
+""".trimIndent()
+
+private val READER_EXTRACTION_JS = """
+    (function() {
+        var root = document.querySelector('article') || document.querySelector('main') || document.body;
+        var title = (document.querySelector('h1') && document.querySelector('h1').innerText) || document.title || '';
+        var authorEl = document.querySelector('[rel="author"], .author, .byline');
+        var byline = authorEl ? authorEl.innerText.trim() : '';
+        var blocks = root ? root.querySelectorAll('p, h2, h3, li, blockquote') : [];
+        var paras = [];
+        for (var i = 0; i < blocks.length; i++) {
+            var txt = (blocks[i].innerText || '').trim();
+            if (txt.length > 25) paras.push(txt);
+        }
+        return JSON.stringify({ title: title, byline: byline, paragraphs: paras.slice(0, 120) });
+    })();
+""".trimIndent()
+
+private val FORCE_VIDEO_FULLSCREEN_JS = """
+    (function() {
+        var v = document.querySelector('video');
+        if (v) {
+            if (v.requestFullscreen) v.requestFullscreen();
+            else if (v.webkitEnterFullscreen) v.webkitEnterFullscreen();
+            else {
+                v.style.position = 'fixed';
+                v.style.top = '0';
+                v.style.left = '0';
+                v.style.width = '100vw';
+                v.style.height = '100vh';
+                v.style.zIndex = '999999';
+                v.style.background = '#000';
+            }
+            v.play && v.play();
+        }
+    })();
+""".trimIndent()
+
+private val ENABLE_ELEMENT_PICKER_JS = """
+    (function() {
+        if (window.__aaPickerActive) return;
+        window.__aaPickerActive = true;
+        function buildSelector(el) {
+            if (el.id && /^[a-zA-Z0-9_-]+$/.test(el.id)) return '#' + el.id;
+            var tag = el.tagName.toLowerCase();
+            if (el.className && typeof el.className === 'string') {
+                var cls = el.className.trim().split(/\s+/).filter(function(c) { return /^[a-zA-Z0-9_-]+$/.test(c); }).slice(0, 2);
+                if (cls.length) return tag + '.' + cls.join('.');
+            }
+            return tag;
+        }
+        window.__aaPickerHandler = function(e) {
+            if (!window.__aaPickerActive) return;
+            e.preventDefault();
+            e.stopPropagation();
+            var el = e.target;
+            if (!el || el === document.body || el === document.documentElement) return;
+            var sel = buildSelector(el);
+            el.style.display = 'none';
+            window.__aaPickerActive = false;
+            document.removeEventListener('click', window.__aaPickerHandler, true);
+            if (window.AABrowseBridge) {
+                window.AABrowseBridge.onElementSelected(location.hostname, sel);
+            }
+        };
+        document.addEventListener('click', window.__aaPickerHandler, true);
+    })();
+""".trimIndent()
+
+private val DISABLE_ELEMENT_PICKER_JS = """
+    (function() {
+        window.__aaPickerActive = false;
+        if (window.__aaPickerHandler) {
+            document.removeEventListener('click', window.__aaPickerHandler, true);
+        }
+    })();
+""".trimIndent()
+
+private fun buildMuteJs(muted: Boolean): String = """
+    (function() {
+        var m = $muted;
+        window.__aaTabMuted = m;
+        document.querySelectorAll('video, audio').forEach(function(el) {
+            el.muted = m;
+        });
+        if (m && !window.__aaMuteHooked) {
+            window.__aaMuteHooked = true;
+            document.addEventListener('play', function(e) {
+                if (window.__aaTabMuted && e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
+                    e.target.muted = true;
+                }
+            }, true);
+        }
+    })();
+""".trimIndent()

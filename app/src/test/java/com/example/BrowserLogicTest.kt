@@ -1,0 +1,241 @@
+package com.example
+
+import com.example.adblock.AdBlockEngine
+import com.example.browser.ResourceCategory
+import com.example.browser.SuggestionSource
+import com.example.browser.classifyResourceUrl
+import com.example.browser.computeOmniboxSuggestions
+import com.example.data.local.BookmarkEntity
+import com.example.data.local.CustomAdRuleEntity
+import com.example.data.local.HistoryEntity
+import com.example.data.prefs.AnimationStyle
+import com.example.data.prefs.BrowserSettings
+import com.example.data.prefs.CornerStyle
+import com.example.data.prefs.TextStyleOption
+import com.example.data.prefs.ThemeAccent
+import com.example.data.prefs.WallpaperStyle
+import com.example.data.prefs.clampSurfaceOpacity
+import com.example.data.prefs.clampUiTextScale
+import com.example.data.prefs.clampWallpaperBlur
+import com.example.data.prefs.clampWallpaperDim
+import com.example.data.prefs.clampWebTextZoom
+import com.example.extensions.ChromeExtensionEngine
+import com.example.extensions.ChromeExtensionManager
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.file.Files
+
+class BrowserLogicTest {
+
+    private val adBlockEngine = AdBlockEngine()
+
+    @Test
+    fun adBlock_blocksBuiltInDomainsAndSubdomains() {
+        val reason = adBlockEngine.shouldBlock(
+            requestUrl = "https://stats.g.doubleclick.net/collect?v=1",
+            pageHost = "news.ycombinator.com",
+            adBlockEnabled = true,
+            allowlistedHosts = emptySet()
+        )
+        assertNotNull(reason)
+    }
+
+    @Test
+    fun adBlock_respectsSiteAllowlist() {
+        val reason = adBlockEngine.shouldBlock(
+            requestUrl = "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            pageHost = "example.com",
+            adBlockEnabled = true,
+            allowlistedHosts = setOf("example.com")
+        )
+        assertNull(reason)
+    }
+
+    @Test
+    fun adBlock_customWhitelistOverridesCustomBlock() {
+        val rules = listOf(
+            CustomAdRuleEntity(pattern = "tracker.example.org", isWhitelist = false),
+            CustomAdRuleEntity(pattern = "safe.tracker.example.org", isWhitelist = true)
+        )
+        val blocked = adBlockEngine.shouldBlock(
+            requestUrl = "https://tracker.example.org/script.js",
+            pageHost = "blog.org",
+            adBlockEnabled = true,
+            allowlistedHosts = emptySet(),
+            customRules = rules
+        )
+        val allowed = adBlockEngine.shouldBlock(
+            requestUrl = "https://safe.tracker.example.org/script.js",
+            pageHost = "blog.org",
+            adBlockEnabled = true,
+            allowlistedHosts = emptySet(),
+            customRules = rules
+        )
+        assertNotNull(blocked)
+        assertNull(allowed)
+    }
+
+    @Test
+    fun adBlock_extensionDnrPatternsBlockMatchingThirdPartyRequests() {
+        val reason = adBlockEngine.shouldBlock(
+            requestUrl = "https://ads.thirdparty.net/banner.js",
+            pageHost = "example.com",
+            adBlockEnabled = false,
+            allowlistedHosts = emptySet(),
+            extraBlockedPatterns = listOf("ads.thirdparty.net")
+        )
+        assertNotNull(reason)
+        assertTrue(reason!!.contains("Extension filter"))
+    }
+
+    @Test
+    fun adBlock_allowsFirstPartyNormalPathsButBlocksAdPaths() {
+        val normal = adBlockEngine.shouldBlock(
+            requestUrl = "https://example.com/articles/hello",
+            pageHost = "example.com",
+            adBlockEnabled = true,
+            allowlistedHosts = emptySet()
+        )
+        val adPath = adBlockEngine.shouldBlock(
+            requestUrl = "https://example.com/pagead/banner.js",
+            pageHost = "example.com",
+            adBlockEnabled = true,
+            allowlistedHosts = emptySet()
+        )
+        assertNull(normal)
+        assertNotNull(adPath)
+    }
+
+    @Test
+    fun extensionPatternMatching_handlesAllUrlsSubdomainsAndRootUrlsWithoutTrailingSlash() {
+        assertTrue(ChromeExtensionEngine.matchChromePattern("https://example.com", "<all_urls>"))
+        assertTrue(ChromeExtensionEngine.matchChromePattern("https://example.com", "https://example.com/*"))
+        assertTrue(ChromeExtensionEngine.matchChromePattern("https://m.youtube.com/watch?v=123", "https://*.youtube.com/*"))
+        assertTrue(ChromeExtensionEngine.matchChromePattern("https://youtube.com/", "https://*.youtube.com/*"))
+        assertFalse(ChromeExtensionEngine.matchChromePattern("aa://home", "<all_urls>"))
+        assertFalse(ChromeExtensionEngine.matchChromePattern("https://evil.com/page", "https://*.youtube.com/*"))
+    }
+
+    @Test
+    fun extensionExtractId_handlesStoreUrlsAndRawIds() {
+        val url = "https://chromewebstore.google.com/detail/dark-reader/eimadpbcbfnmbkopoojfekhnkhdbieeh"
+        assertEquals("eimadpbcbfnmbkopoojfekhnkhdbieeh", ChromeExtensionManager.extractChromeExtensionId(url))
+        assertEquals("eimadpbcbfnmbkopoojfekhnkhdbieeh", ChromeExtensionManager.extractChromeExtensionId("EIMADPBCBFNMBKOPOOJFEKHNKHDBIEEH"))
+        assertNull(ChromeExtensionManager.extractChromeExtensionId("https://example.com/not-an-extension"))
+        assertTrue(ChromeExtensionManager.isChromeWebStoreUrl(url))
+        assertFalse(ChromeExtensionManager.isChromeWebStoreUrl("https://github.com"))
+    }
+
+    @Test
+    fun extensionCrxOffsetDetection_handlesRawZipCrx2AndCrx3() {
+        val tempDir = Files.createTempDirectory("aa_ext_test").toFile()
+        try {
+            val zipFile = File(tempDir, "raw.zip")
+            zipFile.writeBytes(byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x00, 0x00))
+            assertEquals(0L, ChromeExtensionManager.detectZipOffset(zipFile))
+
+            val crx3 = File(tempDir, "ext.crx")
+            val headerSize = 16
+            val buf3 = ByteBuffer.allocate(12 + headerSize + 4).order(ByteOrder.LITTLE_ENDIAN)
+            buf3.put("Cr24".toByteArray())
+            buf3.putInt(3)
+            buf3.putInt(headerSize)
+            buf3.position(12 + headerSize)
+            buf3.put(byteArrayOf(0x50, 0x4B, 0x03, 0x04))
+            crx3.writeBytes(buf3.array())
+            assertEquals((12 + headerSize).toLong(), ChromeExtensionManager.detectZipOffset(crx3))
+
+            val crx2 = File(tempDir, "ext2.crx")
+            val pubLen = 8
+            val sigLen = 4
+            val buf2 = ByteBuffer.allocate(16 + pubLen + sigLen + 4).order(ByteOrder.LITTLE_ENDIAN)
+            buf2.put("Cr24".toByteArray())
+            buf2.putInt(2)
+            buf2.putInt(pubLen)
+            buf2.putInt(sigLen)
+            buf2.position(16 + pubLen + sigLen)
+            buf2.put(byteArrayOf(0x50, 0x4B, 0x03, 0x04))
+            crx2.writeBytes(buf2.array())
+            assertEquals((16 + pubLen + sigLen).toLong(), ChromeExtensionManager.detectZipOffset(crx2))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun extensionSafeFileAndLocalization_preventTraversalAndResolveMessages() {
+        val tempDir = Files.createTempDirectory("aa_safe_file").toFile()
+        try {
+            val inner = File(tempDir, "popup.html").apply { writeText("<html/>") }
+            assertNotNull(ChromeExtensionEngine.resolveSafeFile(tempDir, "./popup.html"))
+            assertEquals(inner.canonicalPath, ChromeExtensionEngine.resolveSafeFile(tempDir, "/popup.html")?.canonicalPath)
+            assertNull(ChromeExtensionEngine.resolveSafeFile(tempDir, "../secret.txt"))
+
+            val resolved = ChromeExtensionManager.resolveMessage(
+                "__MSG_appName__ - __MSG_unknown__",
+                mapOf("appname" to "Dark Reader")
+            )
+            assertEquals("Dark Reader - __MSG_unknown__", resolved)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun resourceClassification_detectsMediaImagesScriptsAndStyles() {
+        assertEquals(ResourceCategory.MEDIA, classifyResourceUrl("https://cdn.example.com/video.mp4?token=123"))
+        assertEquals(ResourceCategory.MEDIA, classifyResourceUrl("https://cdn.example.com/stream.m3u8"))
+        assertEquals(ResourceCategory.IMAGE, classifyResourceUrl("https://cdn.example.com/photo.webp"))
+        assertEquals(ResourceCategory.SCRIPT, classifyResourceUrl("https://cdn.example.com/app.mjs"))
+        assertEquals(ResourceCategory.STYLE, classifyResourceUrl("https://cdn.example.com/theme.css"))
+        assertEquals(ResourceCategory.DOCUMENT, classifyResourceUrl("https://cdn.example.com/archive.zip"))
+    }
+
+    @Test
+    fun themeSettings_clampBoundsAndProvideSensibleDefaults() {
+        val defaults = BrowserSettings()
+        assertEquals(ThemeAccent.COBALT, defaults.themeAccent)
+        assertEquals(WallpaperStyle.DEFAULT_HERO, defaults.wallpaperStyle)
+        assertEquals(AnimationStyle.SPRING, defaults.animationStyle)
+        assertEquals(TextStyleOption.MODERN_SANS, defaults.textStyleOption)
+        assertEquals(CornerStyle.BALANCED, defaults.cornerStyle)
+        assertEquals(1.0f, defaults.uiTextScale, 0.001f)
+        assertEquals(100, defaults.webTextZoom)
+
+        assertEquals(0.85f, clampUiTextScale(0.2f), 0.001f)
+        assertEquals(1.35f, clampUiTextScale(2.5f), 0.001f)
+        assertEquals(75, clampWebTextZoom(20))
+        assertEquals(175, clampWebTextZoom(300))
+        assertEquals(0.0f, clampWallpaperDim(-0.4f), 0.001f)
+        assertEquals(0.75f, clampWallpaperDim(0.95f), 0.001f)
+        assertEquals(0f, clampWallpaperBlur(-5f), 0.001f)
+        assertEquals(24f, clampWallpaperBlur(64f), 0.001f)
+        assertEquals(0.70f, clampSurfaceOpacity(0.1f), 0.001f)
+        assertEquals(1.0f, clampSurfaceOpacity(1.4f), 0.001f)
+    }
+
+    @Test
+    fun omniboxSuggestions_prioritizesBookmarksAndDeduplicatesUrls() {
+        val bookmarks = listOf(
+            BookmarkEntity(id = 1, title = "Kotlin Docs", url = "https://kotlinlang.org"),
+            BookmarkEntity(id = 2, title = "GitHub", url = "https://github.com")
+        )
+        val history = listOf(
+            HistoryEntity(id = 1, title = "Kotlin Language", url = "https://kotlinlang.org"),
+            HistoryEntity(id = 2, title = "Kotlin Multiplatform", url = "https://kotlin.jetbrains.org")
+        )
+        val matches = computeOmniboxSuggestions("kotlin", bookmarks, history)
+        assertEquals(2, matches.size)
+        assertEquals(SuggestionSource.BOOKMARK, matches[0].source)
+        assertEquals("https://kotlinlang.org", matches[0].url)
+        assertEquals(SuggestionSource.HISTORY, matches[1].source)
+        assertEquals("https://kotlin.jetbrains.org", matches[1].url)
+    }
+}

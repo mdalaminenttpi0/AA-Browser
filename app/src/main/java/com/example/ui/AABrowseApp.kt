@@ -1,0 +1,1316 @@
+package com.example.ui
+
+import android.app.Activity
+import android.app.PictureInPictureParams
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.view.View
+import android.webkit.WebChromeClient
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.HideImage
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.drawable.IconCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.MainActivity
+import com.example.R
+import com.example.browser.BrowserDestination
+import com.example.browser.BrowserViewModel
+import com.example.browser.BrowserWebViewHost
+import com.example.browser.HOME_URL
+import com.example.browser.LinkContextAction
+import com.example.browser.PageSourceData
+import com.example.browser.WebViewPool
+import com.example.browser.executeWebViewCommand
+import com.example.data.local.DownloadStatus
+import com.example.data.local.ExtensionEntity
+import com.example.data.prefs.AnimationStyle
+import com.example.data.prefs.ThemeMode
+import com.example.extensions.ChromeExtensionManager
+import com.example.ui.components.AboutBrowserDialog
+import com.example.ui.components.BrowserBottomBar
+import com.example.ui.components.BrowserMenuCallbacks
+import com.example.ui.components.BrowserMenuSheet
+import com.example.ui.components.BrowserTopBar
+import com.example.ui.components.CustomDnsDialog
+import com.example.ui.components.ExtensionPopupSheet
+import com.example.ui.components.FindInPageBar
+import com.example.ui.components.GrabberAndResourcesSheet
+import com.example.ui.components.ImportCookiesDialog
+import com.example.ui.components.PrivacyShieldSheet
+import com.example.ui.components.TranslatePageDialog
+import com.example.ui.components.TtsMiniPlayerBar
+import com.example.ui.screens.AdblockFiltersScreen
+import com.example.ui.screens.DownloadsScreen
+import com.example.ui.screens.ExtensionsScreen
+import com.example.ui.screens.LibraryScreen
+import com.example.ui.screens.NewTabHomePage
+import com.example.ui.screens.PageSourceScreen
+import com.example.ui.screens.PasswordManagerScreen
+import com.example.ui.screens.QrScannerScreen
+import com.example.ui.screens.ReaderModeScreen
+import com.example.ui.screens.SavedPagesScreen
+import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.SiteSettingsScreen
+import com.example.ui.screens.TabSwitcherScreen
+import com.example.ui.screens.ThemeStudioScreen
+import com.example.ui.screens.UserscriptsScreen
+import com.example.ui.screens.openSourceWithExternalApp
+import com.example.ui.theme.AABrowseTheme
+import com.example.ui.theme.LocalBrowserColors
+
+@Composable
+fun AABrowseApp(
+    viewModel: BrowserViewModel,
+    isInPictureInPictureMode: Boolean = false,
+    onExitApp: (removeTask: Boolean) -> Unit = {}
+) {
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val tabs by viewModel.tabs.collectAsStateWithLifecycle()
+    val activeTabId by viewModel.activeTabId.collectAsStateWithLifecycle()
+    val destination by viewModel.destination.collectAsStateWithLifecycle()
+    val bookmarks by viewModel.bookmarks.collectAsStateWithLifecycle()
+    val history by viewModel.history.collectAsStateWithLifecycle()
+    val downloads by viewModel.downloads.collectAsStateWithLifecycle()
+    val shortcuts by viewModel.shortcuts.collectAsStateWithLifecycle()
+    val savedPages by viewModel.savedPages.collectAsStateWithLifecycle()
+    val userscripts by viewModel.userscripts.collectAsStateWithLifecycle()
+    val credentials by viewModel.credentials.collectAsStateWithLifecycle()
+    val customAdRules by viewModel.customAdRules.collectAsStateWithLifecycle()
+    val siteSettings by viewModel.siteSettings.collectAsStateWithLifecycle()
+    val cosmeticRules by viewModel.cosmeticRules.collectAsStateWithLifecycle()
+    val extensions by viewModel.extensions.collectAsStateWithLifecycle()
+    val installingExtensionId by viewModel.installingExtensionId.collectAsStateWithLifecycle()
+    val findCounts by viewModel.findMatchCounts.collectAsStateWithLifecycle()
+    val pageSource by viewModel.pageSource.collectAsStateWithLifecycle()
+    val readerArticle by viewModel.readerArticle.collectAsStateWithLifecycle()
+    val ttsState by viewModel.ttsManager.state.collectAsStateWithLifecycle()
+    val canReopenClosedTab by viewModel.canReopenClosedTab.collectAsStateWithLifecycle()
+
+    val activeTab = remember(tabs, activeTabId) {
+        tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
+    }
+
+    val activeDownloadCount = remember(downloads) {
+        downloads.count {
+            it.status == DownloadStatus.PENDING.name ||
+                it.status == DownloadStatus.RUNNING.name ||
+                it.status == DownloadStatus.PAUSED.name
+        }
+    }
+
+    val isBookmarked = remember(bookmarks, activeTab.url) {
+        !activeTab.isHome && bookmarks.any { it.url == activeTab.url }
+    }
+
+    val isSiteAllowlisted = remember(settings.allowlistedHosts, siteSettings, activeTab.displayHost) {
+        val host = activeTab.displayHost.lowercase().removePrefix("www.")
+        !activeTab.isHome && (
+            settings.allowlistedHosts.any { host == it || host.endsWith(".$it") } ||
+                siteSettings.any { it.host.equals(host, ignoreCase = true) && it.allowAds }
+            )
+    }
+
+    val context = LocalContext.current
+    val snackbarHostState = remember { SnackbarHostState() }
+    val webViewPool = remember { WebViewPool() }
+
+    var showShieldSheet by remember { mutableStateOf(false) }
+    var showMenuSheet by remember { mutableStateOf(false) }
+    var showFindBar by remember { mutableStateOf(false) }
+    var findQuery by remember { mutableStateOf("") }
+    var omniboxFocusTrigger by remember { mutableIntStateOf(0) }
+    var pendingLinkAction by remember { mutableStateOf<LinkContextAction?>(null) }
+
+    var libraryInitialTab by remember { mutableIntStateOf(0) }
+    var showResourcesSheet by remember { mutableStateOf(false) }
+    var resourcesMediaOnly by remember { mutableStateOf(false) }
+    var showDnsDialog by remember { mutableStateOf(false) }
+    var showTranslateDialog by remember { mutableStateOf(false) }
+    var showCookiesDialog by remember { mutableStateOf(false) }
+    var showAboutDialog by remember { mutableStateOf(false) }
+    var showClearDataDialog by remember { mutableStateOf(false) }
+    var pendingExternalSource by remember { mutableStateOf(false) }
+    var activeExtensionPopup by remember { mutableStateOf<Pair<ExtensionEntity, Boolean>?>(null) }
+
+    var fullscreenVideoView by remember { mutableStateOf<View?>(null) }
+    var customViewCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
+
+    val latestTabs by rememberUpdatedState(tabs)
+    val latestActiveTab by rememberUpdatedState(activeTab)
+
+    DisposableEffect(Unit) {
+        onDispose { webViewPool.destroyAll() }
+    }
+
+    LaunchedEffect(viewModel.webViewCommands) {
+        viewModel.webViewCommands.collect { cmd ->
+            executeWebViewCommand(
+                cmd = cmd,
+                pool = webViewPool,
+                context = context,
+                onSourceReady = { tabId, html ->
+                    if (pendingExternalSource) {
+                        pendingExternalSource = false
+                        val tab = latestTabs.firstOrNull { it.id == tabId } ?: latestActiveTab
+                        openSourceWithExternalApp(
+                            context = context,
+                            sourceData = PageSourceData(title = tab.title, url = tab.url, html = html),
+                            onMessage = viewModel::notifyMessage
+                        )
+                    } else {
+                        viewModel.onPageSourceExtracted(tabId, html)
+                    }
+                },
+                onReaderReady = viewModel::onReaderArticleExtracted,
+                onTtsTextReady = viewModel::onTextExtractedForTts,
+                onArchiveSaved = viewModel::onWebArchiveSaved
+            )
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.snackbarMessages.collect { msg ->
+            snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.tabClosedEvents.collect { title ->
+            val result = snackbarHostState.showSnackbar(
+                message = "Closed $title",
+                actionLabel = "Undo",
+                duration = SnackbarDuration.Short
+            )
+            if (result == SnackbarResult.ActionPerformed) {
+                viewModel.reopenLastClosedTab()
+            }
+        }
+    }
+
+    AABrowseTheme(settings = settings) {
+        val isDarkTheme = LocalBrowserColors.current.isDark
+
+        // Handle hardware back when HTML5 fullscreen video is showing
+        BackHandler(enabled = fullscreenVideoView != null) {
+            customViewCallback?.onCustomViewHidden()
+            fullscreenVideoView = null
+            customViewCallback = null
+        }
+
+        // Back button inside browser navigates WebView back or dismisses find bar
+        BackHandler(
+            enabled = fullscreenVideoView == null &&
+                destination == BrowserDestination.BROWSER &&
+                (showFindBar || activeTab.isElementPickerActive || activeTab.canGoBack)
+        ) {
+            when {
+                activeTab.isElementPickerActive -> viewModel.toggleElementPicker()
+                showFindBar -> {
+                    showFindBar = false
+                    findQuery = ""
+                    viewModel.clearFindInPage()
+                }
+                activeTab.canGoBack -> viewModel.goBack()
+            }
+        }
+
+        val menuCallbacks = remember(activeTab, settings, isDarkTheme, tabs) {
+            BrowserMenuCallbacks(
+                onNewTab = { incognito -> viewModel.openUrlInNewTab(HOME_URL, incognito = incognito) },
+                onCloneTab = { viewModel.cloneCurrentTab() },
+                onReopenClosedTab = { viewModel.reopenLastClosedTab() },
+                onToggleMuteTab = { viewModel.toggleMuteForActiveTab() },
+                onBackgroundPlayToggle = { viewModel.setBackgroundPlayEnabled(it) },
+                onViewPageSource = {
+                    pendingExternalSource = false
+                    viewModel.requestPageSource()
+                },
+                onViewPageSourceWith = {
+                    pendingExternalSource = true
+                    viewModel.requestPageSource()
+                },
+                onPrintPage = { viewModel.requestPrintCurrentPage() },
+                onSavePage = { viewModel.saveCurrentPageOffline() },
+                onOpenSavedPages = { viewModel.navigateTo(BrowserDestination.SAVED_PAGES) },
+                onFindInPage = { showFindBar = true },
+                onCopyLink = {
+                    copyToClipboard(context, "URL", activeTab.url)
+                    viewModel.notifyMessage("Link copied to clipboard")
+                },
+                onCopyAllTabLinks = {
+                    val links = tabs.filterNot { it.isHome }.map { it.url }
+                    if (links.isEmpty()) {
+                        viewModel.notifyMessage("No web pages open to copy")
+                    } else {
+                        copyToClipboard(context, "Tab Links", links.joinToString("\n"))
+                        viewModel.notifyMessage("Copied ${links.size} tab link(s)")
+                    }
+                },
+                onAddToHomescreen = {
+                    pinShortcutToHomescreen(
+                        context = context,
+                        title = activeTab.title.ifBlank { activeTab.displayHost },
+                        url = activeTab.url,
+                        onMessage = viewModel::notifyMessage
+                    )
+                },
+                onOpenBookmarks = {
+                    libraryInitialTab = 0
+                    viewModel.navigateTo(BrowserDestination.LIBRARY)
+                },
+                onOpenHistory = {
+                    libraryInitialTab = 1
+                    viewModel.navigateTo(BrowserDestination.LIBRARY)
+                },
+                onShareLink = {
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, activeTab.title)
+                        putExtra(Intent.EXTRA_TEXT, activeTab.url)
+                    }
+                    context.startActivity(Intent.createChooser(shareIntent, activeTab.title))
+                },
+                onShareLinkToBrowser = {
+                    openUrlInExternalBrowser(
+                        context = context,
+                        url = activeTab.url,
+                        chooserTitle = "Open link in browser",
+                        onMessage = viewModel::notifyMessage
+                    )
+                },
+                onToggleDarkMode = { dark ->
+                    viewModel.setThemeMode(if (dark) ThemeMode.DARK else ThemeMode.LIGHT)
+                },
+                onToggleDesktopMode = { viewModel.toggleDesktopModeForActiveTab() },
+                onToggleJavaScript = { viewModel.setJavaScriptEnabled(it) },
+                onToggleBookmark = { viewModel.toggleBookmarkForCurrentTab() },
+                onAddToShortcuts = { viewModel.addCurrentTabToShortcuts() },
+                onBookmarkAllTabs = { viewModel.bookmarkAllOpenTabs() },
+                onReaderMode = { viewModel.requestReaderMode() },
+                onToggleForceContextMenu = { viewModel.setForceContextMenuEnabled(it) },
+                onManageAdblockFilters = { viewModel.navigateTo(BrowserDestination.ADBLOCK_FILTERS) },
+                onOpenSiteSettings = { viewModel.navigateTo(BrowserDestination.SITE_SETTINGS) },
+                onOpenUserscripts = { viewModel.navigateTo(BrowserDestination.USERSCRIPTS) },
+                onOpenExtensions = { viewModel.navigateTo(BrowserDestination.EXTENSIONS) },
+                onOpenExtensionPopup = { ext -> activeExtensionPopup = ext to false },
+                onOpenThemeStudio = { viewModel.navigateTo(BrowserDestination.THEME_STUDIO) },
+                onOpenSettings = { viewModel.navigateTo(BrowserDestination.SETTINGS) },
+                onOpenAbout = { showAboutDialog = true },
+                onOpenPasswordManager = { viewModel.navigateTo(BrowserDestination.PASSWORD_MANAGER) },
+                onOpenCustomDns = { showDnsDialog = true },
+                onRememberTabsAndExit = {
+                    viewModel.prepareExit(rememberTabs = true)
+                    onExitApp(false)
+                },
+                onExitBrowser = {
+                    viewModel.prepareExit(rememberTabs = false)
+                    onExitApp(true)
+                },
+                onToggleBlockAds = { viewModel.setAdBlockEnabled(it) },
+                onToggleDisableAdblockOnSite = {
+                    if (!activeTab.isHome) {
+                        viewModel.toggleAllowlistForHost(activeTab.displayHost)
+                    }
+                },
+                onHideElement = { viewModel.toggleElementPicker() },
+                onToggleCaptureMedia = { viewModel.setCaptureMediaEnabled(it) },
+                onViewPageResources = {
+                    resourcesMediaOnly = false
+                    showResourcesSheet = true
+                },
+                onTranslatePage = { showTranslateDialog = true },
+                onOpenInApp = {
+                    openUrlInNativeApp(
+                        context = context,
+                        url = activeTab.url,
+                        onMessage = viewModel::notifyMessage
+                    )
+                },
+                onScanQrCode = { viewModel.navigateTo(BrowserDestination.QR_SCANNER) },
+                onImportCookies = { showCookiesDialog = true },
+                onLoginExternalBrowser = {
+                    openUrlInExternalBrowser(
+                        context = context,
+                        url = activeTab.url,
+                        chooserTitle = "Login using external browser",
+                        onMessage = viewModel::notifyMessage
+                    )
+                },
+                onOpenGrabber = {
+                    resourcesMediaOnly = true
+                    showResourcesSheet = true
+                },
+                onOpenClipboardLinks = {
+                    val links = extractLinksFromClipboard(context)
+                    viewModel.openLinksInNewTabs(links)
+                },
+                onClearBrowsingData = { showClearDataDialog = true },
+                onReadWebpageAloud = { viewModel.requestReadAloud() },
+                onForceVideoFullscreen = { viewModel.forceVideoFullscreen() },
+                onEnterPip = {
+                    enterPictureInPicture(context, viewModel::notifyMessage)
+                },
+                onOpenDownloads = { viewModel.navigateTo(BrowserDestination.DOWNLOADS) }
+            )
+        }
+
+        Scaffold(
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
+        ) { scaffoldPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(scaffoldPadding)
+            ) {
+                AnimatedContent(
+                    targetState = destination,
+                    transitionSpec = {
+                        when (settings.animationStyle) {
+                            AnimationStyle.NONE -> EnterTransition.None togetherWith ExitTransition.None
+                            AnimationStyle.SUBTLE -> fadeIn(tween(200)) togetherWith fadeOut(tween(180))
+                            AnimationStyle.SPRING -> (
+                                fadeIn(tween(240)) + slideInHorizontally(
+                                    animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f),
+                                    initialOffsetX = { it / 12 }
+                                )
+                                ) togetherWith fadeOut(tween(180))
+                        }
+                    },
+                    label = "browser_destination"
+                ) { dest ->
+                    when (dest) {
+                        BrowserDestination.BROWSER -> {
+                            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                                val isWideLayout = maxWidth >= 700.dp
+                                val bottomOmnibox = settings.bottomAddressBar
+
+                                val renderAddressBar: @Composable () -> Unit = {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .then(
+                                                if (bottomOmnibox && isWideLayout) Modifier.navigationBarsPadding()
+                                                else Modifier
+                                            )
+                                    ) {
+                                        BrowserTopBar(
+                                            activeTab = activeTab,
+                                            tabs = tabs,
+                                            bookmarks = bookmarks,
+                                            history = history,
+                                            searchEngine = settings.searchEngine,
+                                            isWideLayout = isWideLayout,
+                                            isBottomToolbar = bottomOmnibox,
+                                            adBlockEnabled = settings.adBlockEnabled,
+                                            isSiteAllowlisted = isSiteAllowlisted,
+                                            isBookmarked = isBookmarked,
+                                            activeDownloadCount = activeDownloadCount,
+                                            focusTrigger = omniboxFocusTrigger,
+                                            onSubmitInput = { viewModel.submitOmniboxInput(it) },
+                                            onShieldClick = { showShieldSheet = true },
+                                            onToggleBookmark = { viewModel.toggleBookmarkForCurrentTab() },
+                                            onReloadOrStop = { viewModel.reloadOrStop() },
+                                            onBack = { viewModel.goBack() },
+                                            onForward = { viewModel.goForward() },
+                                            onHome = { viewModel.goHome() },
+                                            onSelectTab = { viewModel.selectTab(it) },
+                                            onCloseTab = { viewModel.closeTab(it) },
+                                            onNewTab = { viewModel.openUrlInNewTab(HOME_URL) },
+                                            onOpenTabSwitcher = {
+                                                viewModel.navigateTo(BrowserDestination.TAB_SWITCHER)
+                                            },
+                                            onOpenDownloads = {
+                                                viewModel.navigateTo(BrowserDestination.DOWNLOADS)
+                                            },
+                                            onOpenMenu = { showMenuSheet = true }
+                                        )
+                                    }
+                                }
+
+                                Column(modifier = Modifier.fillMaxSize()) {
+                                    if (!isInPictureInPictureMode && bottomOmnibox) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(MaterialTheme.colorScheme.surface.copy(alpha = settings.surfaceOpacity))
+                                                .statusBarsPadding()
+                                        )
+                                    }
+
+                                    if (!isInPictureInPictureMode && !bottomOmnibox) {
+                                        renderAddressBar()
+                                    }
+
+                                    if (!isInPictureInPictureMode) {
+
+                                        if (showFindBar && !activeTab.isHome) {
+                                            FindInPageBar(
+                                                query = findQuery,
+                                                activeMatch = findCounts.first,
+                                                totalMatches = findCounts.second,
+                                                onQueryChange = { q ->
+                                                    findQuery = q
+                                                    if (q.isNotEmpty()) {
+                                                        viewModel.findInPage(q)
+                                                    } else {
+                                                        viewModel.clearFindInPage()
+                                                    }
+                                                },
+                                                onPrev = { viewModel.findNext(false) },
+                                                onNext = { viewModel.findNext(true) },
+                                                onClose = {
+                                                    showFindBar = false
+                                                    findQuery = ""
+                                                    viewModel.clearFindInPage()
+                                                }
+                                            )
+                                        }
+
+                                        if (activeTab.isElementPickerActive && !activeTab.isHome) {
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.HideImage,
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.onSecondaryContainer
+                                                    )
+                                                    Text(
+                                                        text = "Tap any element on the page to hide it",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                    TextButton(onClick = { viewModel.toggleElementPicker() }) {
+                                                        Text("Cancel")
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        // Chrome Web Store extension detection bar
+                                        val cwsDetectedId = remember(activeTab.url) {
+                                            if (ChromeExtensionManager.isChromeWebStoreUrl(activeTab.url)) {
+                                                ChromeExtensionManager.extractChromeExtensionId(activeTab.url)
+                                            } else null
+                                        }
+                                        if (cwsDetectedId != null) {
+                                            val isInstalled = extensions.any { it.id == cwsDetectedId }
+                                            val isInstalling = installingExtensionId == cwsDetectedId
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.primaryContainer,
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Extension,
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                                    )
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            text = "Chrome Web Store Extension",
+                                                            style = MaterialTheme.typography.labelLarge,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                                                        )
+                                                        Text(
+                                                            text = "ID: $cwsDetectedId",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                    if (isInstalling) {
+                                                        CircularProgressIndicator(
+                                                            modifier = Modifier.size(22.dp),
+                                                            strokeWidth = 2.5.dp
+                                                        )
+                                                    } else {
+                                                        FilledTonalButton(
+                                                            onClick = {
+                                                                if (isInstalled) {
+                                                                    viewModel.navigateTo(BrowserDestination.EXTENSIONS)
+                                                                } else {
+                                                                    viewModel.installExtensionFromChromeStore(cwsDetectedId)
+                                                                }
+                                                            },
+                                                            enabled = installingExtensionId == null
+                                                        ) {
+                                                            Icon(
+                                                                Icons.Rounded.Download,
+                                                                contentDescription = null,
+                                                                modifier = Modifier.size(16.dp)
+                                                            )
+                                                            Text(if (isInstalled) "  Installed" else "  Add to AA browse")
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // WebView + New Tab Home overlay
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth()
+                                    ) {
+                                        if (activeTab.isHome) {
+                                            NewTabHomePage(
+                                                isIncognito = activeTab.isIncognito,
+                                                settings = settings,
+                                                bookmarks = bookmarks,
+                                                shortcuts = shortcuts,
+                                                onSearchBarClick = { omniboxFocusTrigger++ },
+                                                onOpenQrScanner = {
+                                                    viewModel.navigateTo(BrowserDestination.QR_SCANNER)
+                                                },
+                                                onOpenUrl = { url -> viewModel.submitOmniboxInput(url) },
+                                                onAddShortcut = viewModel::addCustomShortcut,
+                                                onDeleteShortcut = viewModel::deleteShortcut,
+                                                onOpenShieldSheet = { showShieldSheet = true },
+                                                onOpenThemeStudio = {
+                                                    viewModel.navigateTo(BrowserDestination.THEME_STUDIO)
+                                                }
+                                            )
+                                        } else if (activeTab.hasRenderCrash) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .padding(32.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Column(
+                                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.WarningAmber,
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.error,
+                                                        modifier = Modifier.size(48.dp)
+                                                    )
+                                                    Text(
+                                                        text = "Page Renderer Interrupted",
+                                                        style = MaterialTheme.typography.titleLarge
+                                                    )
+                                                    Text(
+                                                        text = "The page ran out of memory or stopped responding.",
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                    Spacer(Modifier.height(4.dp))
+                                                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                                        OutlinedButton(onClick = { viewModel.goHome() }) {
+                                                            Text("Go Home")
+                                                        }
+                                                        Button(onClick = { viewModel.reloadOrStop() }) {
+                                                            Icon(
+                                                                imageVector = Icons.Rounded.Refresh,
+                                                                contentDescription = null,
+                                                                modifier = Modifier.size(18.dp)
+                                                            )
+                                                            Text("  Reload")
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            BrowserWebViewHost(
+                                                pool = webViewPool,
+                                                activeTab = activeTab,
+                                                settings = settings,
+                                                customAdRules = customAdRules,
+                                                siteSettings = siteSettings,
+                                                cosmeticRules = cosmeticRules,
+                                                userscripts = userscripts,
+                                                extensions = extensions,
+                                                isDarkTheme = isDarkTheme,
+                                                adBlockEngine = viewModel.adBlockEngine,
+                                                onPageStarted = viewModel::onPageStarted,
+                                                onPageFinished = viewModel::onPageFinished,
+                                                onProgressChanged = viewModel::onProgressChanged,
+                                                onReceivedTitle = viewModel::onReceivedTitle,
+                                                onReceivedIcon = viewModel::onReceivedIcon,
+                                                onNavigationChanged = viewModel::onNavigationStateChanged,
+                                                onRequestBlocked = viewModel::onRequestBlocked,
+                                                onResourceCaptured = viewModel::onResourceCaptured,
+                                                onBulkMediaDiscovered = viewModel::onBulkMediaDiscovered,
+                                                onDownloadRequested = { url, ua, disp, mime ->
+                                                    viewModel.startDownload(url, ua, disp, mime)
+                                                },
+                                                onInstallCrxUrl = { crxUrl ->
+                                                    viewModel.installExtensionFromCrxUrl(crxUrl)
+                                                },
+                                                onOpenUrlInNewTab = { url ->
+                                                    viewModel.openUrlInNewTab(url, incognito = false)
+                                                },
+                                                onFindMatchesUpdated = viewModel::onFindMatchesUpdated,
+                                                onLongPressLink = { action -> pendingLinkAction = action },
+                                                onElementPicked = viewModel::onElementPickedToHide,
+                                                onShowFullscreenView = { view, callback ->
+                                                    fullscreenVideoView = view
+                                                    customViewCallback = callback
+                                                },
+                                                onHideFullscreenView = {
+                                                    fullscreenVideoView = null
+                                                    customViewCallback = null
+                                                },
+                                                onRenderProcessCrashed = { crashedTabId ->
+                                                    viewModel.recoverFromRendererCrash(crashedTabId)
+                                                }
+                                            )
+                                        }
+                                    }
+
+                                    if (!isInPictureInPictureMode && ttsState.isSpeaking) {
+                                        TtsMiniPlayerBar(
+                                            state = ttsState,
+                                            onCycleRate = {
+                                                val nextRate = when {
+                                                    ttsState.speechRate < 1.0f -> 1.0f
+                                                    ttsState.speechRate < 1.25f -> 1.25f
+                                                    ttsState.speechRate < 1.5f -> 1.5f
+                                                    ttsState.speechRate < 2.0f -> 2.0f
+                                                    else -> 0.75f
+                                                }
+                                                viewModel.ttsManager.setSpeechRate(nextRate)
+                                            },
+                                            onStop = { viewModel.ttsManager.stop() }
+                                        )
+                                    }
+
+                                    if (!isInPictureInPictureMode && bottomOmnibox) {
+                                        renderAddressBar()
+                                    }
+
+                                    if (!isInPictureInPictureMode && !isWideLayout) {
+                                        BrowserBottomBar(
+                                            canGoBack = activeTab.canGoBack,
+                                            canGoForward = activeTab.canGoForward,
+                                            tabCount = tabs.size,
+                                            isIncognito = activeTab.isIncognito,
+                                            activeDownloadCount = activeDownloadCount,
+                                            onBack = { viewModel.goBack() },
+                                            onForward = { viewModel.goForward() },
+                                            onHome = { viewModel.goHome() },
+                                            onOpenTabSwitcher = {
+                                                viewModel.navigateTo(BrowserDestination.TAB_SWITCHER)
+                                            },
+                                            onOpenDownloads = {
+                                                viewModel.navigateTo(BrowserDestination.DOWNLOADS)
+                                            },
+                                            onOpenMenu = { showMenuSheet = true }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        BrowserDestination.TAB_SWITCHER -> {
+                            TabSwitcherScreen(
+                                tabs = tabs,
+                                activeTabId = activeTab.id,
+                                canReopenClosedTab = canReopenClosedTab,
+                                onSelectTab = { viewModel.selectTab(it) },
+                                onCloseTab = { viewModel.closeTab(it) },
+                                onReopenClosedTab = { viewModel.reopenLastClosedTab() },
+                                onNewTab = { incognito ->
+                                    viewModel.openUrlInNewTab(HOME_URL, incognito = incognito)
+                                },
+                                onCloseAllTabs = { incognitoOnly ->
+                                    viewModel.closeAllTabs(incognitoOnly)
+                                },
+                                onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
+                            )
+                        }
+
+                        BrowserDestination.DOWNLOADS -> {
+                            DownloadsScreen(
+                                downloads = downloads,
+                                onOpenDownload = { viewModel.openDownload(it) },
+                                onShareDownload = { viewModel.shareDownload(it) },
+                                onRetryDownload = { viewModel.retryDownload(it) },
+                                onDeleteDownload = { viewModel.deleteDownload(it) },
+                                onClearCompleted = { viewModel.clearCompletedDownloads() },
+                                onAddUrlDownload = { url -> viewModel.startDownload(url) },
+                                onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
+                            )
+                        }
+
+                        BrowserDestination.LIBRARY -> {
+                            LibraryScreen(
+                                bookmarks = bookmarks,
+                                history = history,
+                                initialTab = libraryInitialTab,
+                                onOpenUrl = { url ->
+                                    viewModel.submitOmniboxInput(url)
+                                    viewModel.navigateTo(BrowserDestination.BROWSER)
+                                },
+                                onDeleteBookmark = { viewModel.deleteBookmark(it) },
+                                onDeleteHistoryItem = { viewModel.deleteHistoryItem(it) },
+                                onClearHistory = { viewModel.clearHistory() },
+                                onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
+                            )
+                        }
+
+                        BrowserDestination.SETTINGS -> {
+                            SettingsScreen(
+                                settings = settings,
+                                onSetThemeMode = viewModel::setThemeMode,
+                                onSetSearchEngine = viewModel::setSearchEngine,
+                                onSetAdBlockEnabled = viewModel::setAdBlockEnabled,
+                                onSetCosmeticFilterEnabled = viewModel::setCosmeticFilterEnabled,
+                                onSetJavaScriptEnabled = viewModel::setJavaScriptEnabled,
+                                onSetForceDarkWebContent = viewModel::setForceDarkWebContent,
+                                onSetDesktopModeDefault = viewModel::setDesktopModeDefault,
+                                onRemoveAllowlistHost = viewModel::removeAllowlistHost,
+                                onClearAllBrowsingData = viewModel::clearAllBrowsingData,
+                                onOpenThemeStudio = { viewModel.navigateTo(BrowserDestination.THEME_STUDIO) },
+                                onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
+                            )
+                        }
+
+                        BrowserDestination.SAVED_PAGES -> {
+                            SavedPagesScreen(
+                                savedPages = savedPages,
+                                onOpenSavedPage = { page -> viewModel.openSavedPage(page) },
+                                onDeleteSavedPage = { page -> viewModel.deleteSavedPage(page) },
+                                onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
+                            )
+                        }
+
+                        BrowserDestination.ADBLOCK_FILTERS -> {
+                            AdblockFiltersScreen(
+                                builtinHostCount = viewModel.adBlockEngine.defaultHostCount,
+                                customRules = customAdRules,
+                                cosmeticRules = cosmeticRules,
+                                allowlistedHosts = settings.allowlistedHosts,
+                                onAddCustomRule = viewModel::addCustomAdRule,
+                                onDeleteCustomRule = viewModel::deleteCustomAdRule,
+                                onDeleteCosmeticRule = viewModel::deleteCosmeticRule,
+                                onRemoveAllowlistHost = viewModel::removeAllowlistHost,
+                                onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
+                            )
+                        }
+
+                        BrowserDestination.SITE_SETTINGS -> {
+                            SiteSettingsScreen(
+                                currentHost = if (activeTab.isHome) null else activeTab.displayHost.lowercase().removePrefix("www."),
+                                siteSettings = siteSettings,
+                                onUpsertSiteSetting = viewModel::upsertSiteSetting,
+                                onDeleteSiteSetting = viewModel::deleteSiteSetting,
+                                onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
+                            )
+                        }
+
+                        BrowserDestination.USERSCRIPTS -> {
+                            UserscriptsScreen(
+                                userscripts = userscripts,
+                                onSaveUserscript = viewModel::saveUserscript,
+                                onDeleteUserscript = viewModel::deleteUserscript,
+                                onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
+                            )
+                        }
+
+                        BrowserDestination.PASSWORD_MANAGER -> {
+                            PasswordManagerScreen(
+                                credentials = credentials,
+                                currentHost = if (activeTab.isHome) null else activeTab.displayHost.lowercase().removePrefix("www."),
+                                currentUrl = if (activeTab.isHome) null else activeTab.url,
+                                onSaveCredential = viewModel::saveCredential,
+                                onDeleteCredential = viewModel::deleteCredential,
+                                onAutofillCredential = viewModel::autofillCredentialInActiveTab,
+                                onMessage = viewModel::notifyMessage,
+                                onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
+                            )
+                        }
+
+                        BrowserDestination.QR_SCANNER -> {
+                            QrScannerScreen(
+                                onQrScanned = { raw ->
+                                    viewModel.submitOmniboxInput(raw)
+                                    viewModel.navigateTo(BrowserDestination.BROWSER)
+                                },
+                                onMessage = viewModel::notifyMessage,
+                                onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
+                            )
+                        }
+
+                        BrowserDestination.READER_MODE -> {
+                            val article = readerArticle
+                            if (article != null) {
+                                ReaderModeScreen(
+                                    article = article,
+                                    textStyleOption = settings.textStyleOption,
+                                    onReadAloud = { title, text ->
+                                        viewModel.onTextExtractedForTts(title, text)
+                                    },
+                                    onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
+                                )
+                            } else {
+                                viewModel.navigateTo(BrowserDestination.BROWSER)
+                            }
+                        }
+
+                        BrowserDestination.PAGE_SOURCE -> {
+                            val source = pageSource
+                            if (source != null) {
+                                PageSourceScreen(
+                                    sourceData = source,
+                                    onMessage = viewModel::notifyMessage,
+                                    onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
+                                )
+                            } else {
+                                viewModel.navigateTo(BrowserDestination.BROWSER)
+                            }
+                        }
+
+                        BrowserDestination.EXTENSIONS -> {
+                            ExtensionsScreen(
+                                extensions = extensions,
+                                installingExtId = installingExtensionId,
+                                onOpenChromeWebStore = {
+                                    viewModel.openUrlInNewTab(
+                                        url = "https://chromewebstore.google.com/",
+                                        incognito = false,
+                                        switchToTab = true
+                                    )
+                                },
+                                onInstallByIdOrUrl = viewModel::installExtensionFromChromeStore,
+                                onInstallFromLocalUri = viewModel::installExtensionFromLocalUri,
+                                onToggleExtension = viewModel::setExtensionEnabled,
+                                onOpenPopup = { ext, openOptions ->
+                                    activeExtensionPopup = ext to openOptions
+                                },
+                                onDeleteExtension = viewModel::uninstallExtension,
+                                onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
+                            )
+                        }
+
+                        BrowserDestination.THEME_STUDIO -> {
+                            ThemeStudioScreen(
+                                settings = settings,
+                                onSetThemeMode = viewModel::setThemeMode,
+                                onSetOledBlackMode = viewModel::setOledBlackMode,
+                                onSetThemeAccent = viewModel::setThemeAccent,
+                                onSetCustomAccentArgb = viewModel::setCustomAccentArgb,
+                                onSetWallpaperStyle = viewModel::setWallpaperStyle,
+                                onPickCustomWallpaperUri = viewModel::setCustomWallpaperFromUri,
+                                onSetWallpaperDim = viewModel::setWallpaperDim,
+                                onSetWallpaperBlur = viewModel::setWallpaperBlur,
+                                onSetAnimatedWallpaper = viewModel::setAnimatedWallpaper,
+                                onSetAnimationStyle = viewModel::setAnimationStyle,
+                                onSetUiTextScale = viewModel::setUiTextScale,
+                                onSetWebTextZoom = viewModel::setWebTextZoom,
+                                onSetTextStyleOption = viewModel::setTextStyleOption,
+                                onSetCornerStyle = viewModel::setCornerStyle,
+                                onSetSurfaceOpacity = viewModel::setSurfaceOpacity,
+                                onSetBottomAddressBar = viewModel::setBottomAddressBar,
+                                onApplyPreset = viewModel::applyThemePreset,
+                                onResetDefaults = viewModel::resetThemeToDefaults,
+                                onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
+                            )
+                        }
+                    }
+                }
+
+                // Fullscreen HTML5 video view overlay
+                fullscreenVideoView?.let { videoView ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black)
+                    ) {
+                        AndroidView(
+                            factory = { videoView },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
+            }
+        }
+
+        if (showShieldSheet) {
+            PrivacyShieldSheet(
+                activeTab = activeTab,
+                adBlockEnabled = settings.adBlockEnabled,
+                totalAdsBlocked = settings.totalAdsBlocked,
+                isSiteAllowlisted = isSiteAllowlisted,
+                onToggleGlobalAdBlock = viewModel::setAdBlockEnabled,
+                onToggleSiteAllowlist = viewModel::toggleAllowlistForHost,
+                onOpenSettings = { viewModel.navigateTo(BrowserDestination.SETTINGS) },
+                onDismiss = { showShieldSheet = false }
+            )
+        }
+
+        if (showMenuSheet) {
+            val cleanHost = activeTab.displayHost.lowercase().removePrefix("www.")
+            val siteOverride = if (activeTab.isHome) null else siteSettings.firstOrNull {
+                it.host.equals(cleanHost, ignoreCase = true)
+            }
+            val effectiveMenuTab = activeTab.copy(
+                isDesktopMode = siteOverride?.desktopMode ?: activeTab.isDesktopMode
+            )
+            val effectiveMenuSettings = settings.copy(
+                javaScriptEnabled = siteOverride?.jsEnabled ?: settings.javaScriptEnabled,
+                forceContextMenuEnabled = siteOverride?.forceContextMenu ?: settings.forceContextMenuEnabled
+            )
+            BrowserMenuSheet(
+                activeTab = effectiveMenuTab,
+                settings = effectiveMenuSettings,
+                extensions = extensions,
+                canReopenClosedTab = canReopenClosedTab,
+                isDarkTheme = isDarkTheme,
+                isBookmarked = isBookmarked,
+                isSiteAllowlisted = isSiteAllowlisted,
+                callbacks = menuCallbacks,
+                onDismiss = { showMenuSheet = false }
+            )
+        }
+
+        activeExtensionPopup?.let { (ext, openOptions) ->
+            ExtensionPopupSheet(
+                extension = ext,
+                openOptions = openOptions,
+                activeTabUrl = activeTab.url,
+                activeTabTitle = activeTab.title,
+                onOpenTab = { url -> viewModel.openUrlInNewTab(url, incognito = false) },
+                onSendMessageToActiveTab = viewModel::sendExtensionMessageToActiveTab,
+                onDismiss = { activeExtensionPopup = null }
+            )
+        }
+
+        if (showResourcesSheet) {
+            GrabberAndResourcesSheet(
+                title = if (resourcesMediaOnly) "Media Grabber" else "Page Resources",
+                resources = activeTab.capturedResources,
+                mediaOnlyDefault = resourcesMediaOnly,
+                onDownloadUrl = { url -> viewModel.startDownload(url) },
+                onOpenInNewTab = { url -> viewModel.openUrlInNewTab(url, incognito = false) },
+                onMessage = viewModel::notifyMessage,
+                onDismiss = { showResourcesSheet = false }
+            )
+        }
+
+        if (showDnsDialog) {
+            CustomDnsDialog(
+                currentProvider = settings.dnsProvider,
+                currentCustomUrl = settings.customDnsUrl,
+                currentHost = if (activeTab.isHome) null else activeTab.displayHost,
+                onSaveDns = { provider, customUrl ->
+                    viewModel.setDnsConfig(provider, customUrl)
+                    viewModel.notifyMessage("Custom DNS set to ${provider.label}")
+                },
+                onDismiss = { showDnsDialog = false }
+            )
+        }
+
+        if (showTranslateDialog) {
+            TranslatePageDialog(
+                onSelectLanguage = { langCode -> viewModel.translateCurrentPage(langCode) },
+                onDismiss = { showTranslateDialog = false }
+            )
+        }
+
+        if (showCookiesDialog) {
+            ImportCookiesDialog(
+                host = activeTab.displayHost,
+                onImport = { raw -> viewModel.importCookiesForCurrentSite(raw) },
+                onDismiss = { showCookiesDialog = false }
+            )
+        }
+
+        if (showAboutDialog) {
+            AboutBrowserDialog(
+                totalAdsBlocked = settings.totalAdsBlocked,
+                onDismiss = { showAboutDialog = false }
+            )
+        }
+
+        if (showClearDataDialog) {
+            AlertDialog(
+                onDismissRequest = { showClearDataDialog = false },
+                title = { Text("Clear Browsing Data?") },
+                text = {
+                    Text("This will clear your browsing history, cookies, and cached web files. Bookmarks and downloads stay intact.")
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            viewModel.clearAllBrowsingData()
+                            showClearDataDialog = false
+                        }
+                    ) {
+                        Text("Clear All", color = MaterialTheme.colorScheme.error)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showClearDataDialog = false }) { Text("Cancel") }
+                }
+            )
+        }
+
+        pendingLinkAction?.let { linkAction ->
+            AlertDialog(
+                onDismissRequest = { pendingLinkAction = null },
+                title = {
+                    Text(text = if (linkAction.isImage) "Image Options" else "Link Options")
+                },
+                text = {
+                    Text(
+                        text = linkAction.url,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                confirmButton = {
+                    Column {
+                        TextButton(
+                            onClick = {
+                                viewModel.openUrlInNewTab(linkAction.url, incognito = false)
+                                pendingLinkAction = null
+                            }
+                        ) { Text("Open in New Tab") }
+                        TextButton(
+                            onClick = {
+                                viewModel.openUrlInNewTab(linkAction.url, incognito = true)
+                                pendingLinkAction = null
+                            }
+                        ) { Text("Open in Private Tab") }
+                        TextButton(
+                            onClick = {
+                                viewModel.startDownload(linkAction.url)
+                                pendingLinkAction = null
+                            }
+                        ) { Text(if (linkAction.isImage) "Download Image" else "Download Link") }
+                        TextButton(
+                            onClick = {
+                                copyToClipboard(context, "URL", linkAction.url)
+                                viewModel.notifyMessage("Link copied to clipboard")
+                                pendingLinkAction = null
+                            }
+                        ) { Text("Copy Link") }
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingLinkAction = null }) { Text("Cancel") }
+                }
+            )
+        }
+    }
+}
+
+private fun copyToClipboard(context: Context, label: String, text: String) {
+    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    cb.setPrimaryClip(ClipData.newPlainText(label, text))
+}
+
+private fun extractLinksFromClipboard(context: Context): List<String> {
+    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    val clip = cb.primaryClip ?: return emptyList()
+    val regex = Regex("""https?://[^\s<>"']+""")
+    val urls = mutableListOf<String>()
+    for (i in 0 until clip.itemCount) {
+        val text = clip.getItemAt(i).coerceToText(context)?.toString() ?: continue
+        regex.findAll(text).forEach { match ->
+            urls.add(match.value.trimEnd('.', ',', ')', ']'))
+        }
+    }
+    return urls.distinct()
+}
+
+private fun pinShortcutToHomescreen(
+    context: Context,
+    title: String,
+    url: String,
+    onMessage: (String) -> Unit
+) {
+    if (!ShortcutManagerCompat.isRequestPinShortcutSupported(context)) {
+        onMessage("Your home screen launcher does not support pinned shortcuts")
+        return
+    }
+    val shortcut = ShortcutInfoCompat.Builder(context, "aa_pin_${url.hashCode()}")
+        .setShortLabel(title.take(24))
+        .setLongLabel(title.take(48))
+        .setIcon(IconCompat.createWithResource(context, R.mipmap.ic_launcher))
+        .setIntent(
+            Intent(Intent.ACTION_VIEW, Uri.parse(url), context, MainActivity::class.java)
+        )
+        .build()
+    ShortcutManagerCompat.requestPinShortcut(context, shortcut, null)
+    onMessage("Shortcut requested for \"$title\"")
+}
+
+private fun openUrlInExternalBrowser(
+    context: Context,
+    url: String,
+    chooserTitle: String,
+    onMessage: (String) -> Unit
+) {
+    runCatching {
+        val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+        val matches = context.packageManager.queryIntentActivities(
+            viewIntent,
+            PackageManager.MATCH_DEFAULT_ONLY
+        ).filter { it.activityInfo.packageName != context.packageName }
+
+        if (matches.isEmpty()) {
+            context.startActivity(Intent.createChooser(viewIntent, chooserTitle))
+        } else {
+            val targetedIntents = matches.map { info ->
+                Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                    setPackage(info.activityInfo.packageName)
+                }
+            }
+            val chooser = Intent.createChooser(targetedIntents.first(), chooserTitle).apply {
+                if (targetedIntents.size > 1) {
+                    putExtra(Intent.EXTRA_INITIAL_INTENTS, targetedIntents.drop(1).toTypedArray())
+                }
+            }
+            context.startActivity(chooser)
+        }
+    }.onFailure {
+        onMessage("No external browser available")
+    }
+}
+
+private fun openUrlInNativeApp(
+    context: Context,
+    url: String,
+    onMessage: (String) -> Unit
+) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val nonBrowserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_REQUIRE_NON_BROWSER)
+        }
+        try {
+            context.startActivity(nonBrowserIntent)
+        } catch (_: ActivityNotFoundException) {
+            onMessage("No installed native app handles this link")
+        }
+    } else {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+        val browserPackages = context.packageManager.queryIntentActivities(
+            Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com")),
+            PackageManager.MATCH_DEFAULT_ONLY
+        ).map { it.activityInfo.packageName }.toSet()
+
+        val nativeMatch = context.packageManager.queryIntentActivities(
+            intent,
+            PackageManager.MATCH_DEFAULT_ONLY
+        ).firstOrNull {
+            it.activityInfo.packageName != context.packageName &&
+                !browserPackages.contains(it.activityInfo.packageName)
+        }
+
+        if (nativeMatch != null) {
+            context.startActivity(intent.apply { setPackage(nativeMatch.activityInfo.packageName) })
+        } else {
+            onMessage("No installed native app handles this link")
+        }
+    }
+}
+
+private fun enterPictureInPicture(context: Context, onMessage: (String) -> Unit) {
+    val activity = context as? Activity
+    if (activity == null) {
+        onMessage("Picture-in-Picture unavailable")
+        return
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        runCatching {
+            activity.enterPictureInPictureMode(PictureInPictureParams.Builder().build())
+        }.onFailure {
+            onMessage("Picture-in-Picture failed: ${it.localizedMessage ?: "Unsupported"}")
+        }
+    } else {
+        onMessage("Picture-in-Picture requires Android 8.0+")
+    }
+}
