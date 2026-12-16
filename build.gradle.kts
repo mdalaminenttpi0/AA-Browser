@@ -1,5 +1,7 @@
+import java.io.File
 import java.util.Base64
 import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.TaskAction
@@ -22,11 +24,50 @@ abstract class DecodeDebugKeystoreTask : DefaultTask() {
   fun decode() {
     val outFile = keystoreFile.get().asFile
     if (outFile.exists()) return
+    outFile.parentFile?.mkdirs()
+
     val inFile = base64File.get().asFile
-    if (!inFile.exists()) return
-    val cleaned = inFile.readText().replace(Regex("\\s+"), "")
-    if (cleaned.isNotEmpty()) {
-      outFile.writeBytes(Base64.getDecoder().decode(cleaned))
+    if (inFile.exists()) {
+      val cleaned = inFile.readText().replace(Regex("\\s+"), "")
+      if (cleaned.isNotEmpty()) {
+        outFile.writeBytes(Base64.getDecoder().decode(cleaned))
+        return
+      }
+    }
+
+    val isWindows = System.getProperty("os.name").lowercase().contains("win")
+    val exeName = if (isWindows) "keytool.exe" else "keytool"
+    val javaHomeKeytool = File(System.getProperty("java.home"), "bin/$exeName")
+    val keytoolCmd = if (javaHomeKeytool.exists()) javaHomeKeytool.absolutePath else exeName
+
+    val process =
+      ProcessBuilder(
+          keytoolCmd,
+          "-genkeypair",
+          "-v",
+          "-keystore",
+          outFile.absolutePath,
+          "-storepass",
+          "android",
+          "-alias",
+          "androiddebugkey",
+          "-keypass",
+          "android",
+          "-keyalg",
+          "RSA",
+          "-keysize",
+          "2048",
+          "-validity",
+          "10000",
+          "-dname",
+          "CN=Android Debug,O=Android,C=US",
+        )
+        .redirectErrorStream(true)
+        .start()
+    val output = process.inputStream.bufferedReader().readText()
+    val exitCode = process.waitFor()
+    if (exitCode != 0 || !outFile.exists()) {
+      throw GradleException("Failed to create debug.keystore via keytool (exit=$exitCode): $output")
     }
   }
 }
@@ -40,9 +81,9 @@ val decodeDebugKeystore =
 subprojects {
   tasks
     .matching {
-      it.name == "validateSigningDebug" ||
-        it.name == "validateSigningDebugAndroidTest" ||
-        it.name == "preDebugBuild"
+      (it.name.startsWith("validateSigning") && it.name.contains("Debug")) ||
+        it.name == "preDebugBuild" ||
+        it.name == "signDebugBundle"
     }
     .configureEach { dependsOn(decodeDebugKeystore) }
 }
