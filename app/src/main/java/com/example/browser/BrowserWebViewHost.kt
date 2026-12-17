@@ -92,6 +92,7 @@ class WebViewPool {
         context: Context,
         tab: BrowserTab,
         backgroundPlay: Boolean,
+        beforeInitialLoad: (WebView) -> Unit = {},
         configure: (WebView) -> Unit
     ): WebView {
         markUsed(tab.id)
@@ -115,6 +116,8 @@ class WebViewPool {
             )
         }
         configure(webView)
+        // Apply WebSettings (including Desktop User-Agent and viewport flags) BEFORE initial loadUrl/restoreState
+        beforeInitialLoad(webView)
         views[tab.id] = webView
         updateActiveStates(tab.id, backgroundPlay)
 
@@ -132,6 +135,8 @@ class WebViewPool {
     internal fun setAppliedConfig(tabId: String, config: AppliedWebConfig) {
         appliedConfigs[tabId] = config
     }
+
+    internal fun getAppliedConfig(tabId: String): AppliedWebConfig? = appliedConfigs[tabId]
 
     internal fun hasAppliedConfig(tabId: String, config: AppliedWebConfig): Boolean {
         return appliedConfigs[tabId] == config
@@ -479,10 +484,27 @@ fun BrowserWebViewHost(
                 }
                 if (tab.hasRenderCrash) return@AndroidView
 
+                val currentHost = tab.displayHost.lowercase().removePrefix("www.")
+                val siteOverride = latestSiteSettings.firstOrNull {
+                    it.host.equals(currentHost, ignoreCase = true)
+                }
+
                 val webView = pool.getOrCreate(
                     context = container.context,
                     tab = tab,
-                    backgroundPlay = latestSettings.backgroundPlayEnabled
+                    backgroundPlay = latestSettings.backgroundPlayEnabled,
+                    beforeInitialLoad = { wv ->
+                        applyWebSettingsIfChanged(
+                            pool = pool,
+                            tabId = tab.id,
+                            webView = wv,
+                            settings = latestSettings,
+                            siteOverride = siteOverride,
+                            isIncognito = tab.isIncognito,
+                            isDesktopMode = tab.isDesktopMode,
+                            isDarkTheme = latestDark
+                        )
+                    }
                 ) { wv ->
                     wv.addJavascriptInterface(
                         AABrowseJsBridge(
@@ -628,17 +650,46 @@ fun BrowserWebViewHost(
                         ): Boolean {
                             val target = request?.url ?: return false
                             val scheme = target.scheme?.lowercase() ?: return false
-                            return scheme != "http" &&
+                            if (scheme != "http" &&
                                 scheme != "https" &&
                                 scheme != "file" &&
                                 scheme != "about" &&
                                 scheme != "data" &&
                                 scheme != "blob"
+                            ) {
+                                return true
+                            }
+                            if (request.isForMainFrame && !request.isRedirect) {
+                                val targetStr = target.toString()
+                                val targetHost = target.host?.lowercase()?.removePrefix("www.")
+                                val override = targetHost?.let { h ->
+                                    latestSiteSettings.firstOrNull { it.host.equals(h, ignoreCase = true) }
+                                }
+                                val desktopActive = override?.desktopMode ?: latestTab.isDesktopMode
+                                if (desktopActive) {
+                                    val rewritten = rewriteUrlForDesktopMode(targetStr, desktopMode = true)
+                                    if (rewritten != targetStr) {
+                                        view?.loadUrl(rewritten)
+                                        return true
+                                    }
+                                }
+                            }
+                            return false
                         }
 
                         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                             val safeUrl = url ?: return
                             if (safeUrl == "about:blank") return
+                            val pageHost = runCatching {
+                                Uri.parse(safeUrl).host?.lowercase()?.removePrefix("www.")
+                            }.getOrNull()
+                            val siteOverride = pageHost?.let { host ->
+                                latestSiteSettings.firstOrNull { it.host.equals(host, ignoreCase = true) }
+                            }
+                            val desktopActive = siteOverride?.desktopMode ?: latestTab.isDesktopMode
+                            if (desktopActive) {
+                                view?.evaluateJavascript(DESKTOP_MODE_JS, null)
+                            }
                             if (latestSettings.backgroundPlayEnabled) {
                                 view?.evaluateJavascript(buildBackgroundPlayJs(true), null)
                             }
@@ -723,6 +774,9 @@ fun BrowserWebViewHost(
                                 }
                             }
 
+                            if (desktopActiveModeForUrl(safeUrl, latestTab, latestSiteSettings)) {
+                                view?.evaluateJavascript(DESKTOP_MODE_JS, null)
+                            }
                             if (latestTab.isMuted) {
                                 view?.evaluateJavascript(buildMuteJs(true), null)
                             }
@@ -784,11 +838,6 @@ fun BrowserWebViewHost(
                             onHideFullscreenView()
                         }
                     }
-                }
-
-                val currentHost = tab.displayHost.lowercase().removePrefix("www.")
-                val siteOverride = latestSiteSettings.firstOrNull {
-                    it.host.equals(currentHost, ignoreCase = true)
                 }
 
                 applyWebSettingsIfChanged(
@@ -923,10 +972,11 @@ private fun applyWebSettingsIfChanged(
     ws.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
     ws.cacheMode = if (desired.isIncognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
 
-    val desktopUa =
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    val desktopUa = DESKTOP_USER_AGENT
     if (desired.isDesktopMode) {
         if (ws.userAgentString != desktopUa) ws.userAgentString = desktopUa
+        ws.useWideViewPort = true
+        ws.loadWithOverviewMode = true
     } else if (ws.userAgentString == desktopUa) {
         ws.userAgentString = null
     }
@@ -936,6 +986,16 @@ private fun applyWebSettingsIfChanged(
     }
 
     pool.setAppliedConfig(tabId, desired)
+}
+
+private fun desktopActiveModeForUrl(
+    url: String,
+    tab: BrowserTab,
+    siteSettings: List<SiteSettingEntity>
+): Boolean {
+    val host = runCatching { Uri.parse(url).host?.lowercase()?.removePrefix("www.") }.getOrNull()
+    val override = host?.let { h -> siteSettings.firstOrNull { it.host.equals(h, ignoreCase = true) } }
+    return override?.desktopMode ?: tab.isDesktopMode
 }
 
 fun executeWebViewCommand(
@@ -1039,8 +1099,91 @@ fun executeWebViewCommand(
                 null
             )
         }
+        is WebViewCommand.ApplyDesktopModeAndReload -> {
+            pool.get(cmd.tabId)?.let { wv ->
+                val ws = wv.settings
+                ws.userAgentString = if (cmd.desktopMode) DESKTOP_USER_AGENT else null
+                ws.useWideViewPort = true
+                ws.loadWithOverviewMode = true
+                pool.getAppliedConfig(cmd.tabId)?.let { prev ->
+                    pool.setAppliedConfig(cmd.tabId, prev.copy(isDesktopMode = cmd.desktopMode))
+                }
+                val currentUrl = wv.url.orEmpty()
+                if (cmd.targetUrl.isNotBlank() && cmd.targetUrl != HOME_URL && cmd.targetUrl != currentUrl) {
+                    wv.loadUrl(cmd.targetUrl)
+                } else {
+                    wv.reload()
+                }
+            }
+        }
     }
 }
+
+private const val DESKTOP_USER_AGENT =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+private val DESKTOP_MODE_JS = """
+    (function() {
+        try {
+            window.__aaDesktopMode = true;
+            function applyDesktopViewport() {
+                if (!window.__aaDesktopMode) return;
+                var head = document.head || document.documentElement;
+                if (!head) return;
+                var metas = document.querySelectorAll('meta[name="viewport" i]');
+                if (metas.length === 0) {
+                    var m = document.createElement('meta');
+                    m.name = 'viewport';
+                    m.content = 'width=1280';
+                    head.appendChild(m);
+                } else {
+                    for (var i = 0; i < metas.length; i++) {
+                        var cur = metas[i].getAttribute('content') || '';
+                        if (cur.indexOf('width=1280') === -1) {
+                            metas[i].setAttribute('content', 'width=1280');
+                        }
+                    }
+                }
+            }
+            applyDesktopViewport();
+            if (!window.__aaDesktopViewportHooked) {
+                window.__aaDesktopViewportHooked = true;
+                document.addEventListener('DOMContentLoaded', applyDesktopViewport, true);
+                var target = document.head || document.documentElement;
+                if (window.MutationObserver && target) {
+                    var mo = new MutationObserver(function() {
+                        if (window.__aaDesktopMode) applyDesktopViewport();
+                    });
+                    mo.observe(target, { childList: true, attributes: true, attributeFilter: ['content'] });
+                }
+                try {
+                    if (navigator.userAgentData) {
+                        var origUad = navigator.userAgentData;
+                        Object.defineProperty(navigator, 'userAgentData', {
+                            configurable: true,
+                            get: function() {
+                                if (!window.__aaDesktopMode) return origUad;
+                                return {
+                                    brands: origUad.brands,
+                                    mobile: false,
+                                    platform: 'Windows',
+                                    getHighEntropyValues: function(hints) {
+                                        return origUad.getHighEntropyValues ? origUad.getHighEntropyValues(hints).then(function(v) {
+                                            return Object.assign({}, v, { mobile: false, platform: 'Windows' });
+                                        }) : Promise.resolve({ mobile: false, platform: 'Windows' });
+                                    },
+                                    toJSON: function() {
+                                        return { brands: origUad.brands, mobile: false, platform: 'Windows' };
+                                    }
+                                };
+                            }
+                        });
+                    }
+                } catch (_) {}
+            }
+        } catch (_) {}
+    })();
+""".trimIndent()
 
 private fun matchesUrlPattern(url: String, pattern: String): Boolean {
     val clean = pattern.trim()

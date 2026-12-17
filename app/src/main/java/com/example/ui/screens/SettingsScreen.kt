@@ -471,8 +471,8 @@ fun SettingsScreen(
                         HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
 
                         SettingsSwitchRow(
-                            title = "Desktop Site by Default",
-                            subtitle = "Request desktop viewport for new tabs",
+                            title = "Desktop Mode by Default",
+                            subtitle = "Open websites in Desktop Mode (turn off for Mobile Mode)",
                             checked = settings.desktopModeDefault,
                             onCheckedChange = onSetDesktopModeDefault,
                             testTag = "switch_desktop_default"

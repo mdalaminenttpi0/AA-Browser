@@ -329,6 +329,7 @@ fun AdblockFiltersScreen(
 fun SiteSettingsScreen(
     currentHost: String?,
     siteSettings: List<SiteSettingEntity>,
+    defaultDesktopMode: Boolean = true,
     onUpsertSiteSetting: (SiteSettingEntity) -> Unit,
     onDeleteSiteSetting: (String) -> Unit,
     onBack: () -> Unit
@@ -442,7 +443,7 @@ fun SiteSettingsScreen(
                                 SiteToggleRow("Enable JavaScript", site.jsEnabled ?: true) {
                                     onUpsertSiteSetting(site.copy(jsEnabled = it, updatedAt = System.currentTimeMillis()))
                                 }
-                                SiteToggleRow("Request Desktop Site", site.desktopMode ?: false) {
+                                SiteToggleRow("Desktop Mode (off = Mobile)", site.desktopMode ?: defaultDesktopMode) {
                                     onUpsertSiteSetting(site.copy(desktopMode = it, updatedAt = System.currentTimeMillis()))
                                 }
                                 SiteToggleRow("Force Context Menu", site.forceContextMenu ?: false) {

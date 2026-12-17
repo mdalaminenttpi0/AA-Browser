@@ -7,6 +7,7 @@ import com.example.adblock.BlockedRequestLog
 import com.example.data.local.BookmarkEntity
 import com.example.data.local.HistoryEntity
 import com.example.data.prefs.SearchEngine
+import java.net.URI
 import java.net.URLEncoder
 import java.util.UUID
 
@@ -62,7 +63,7 @@ data class BrowserTab(
     val canGoBack: Boolean = false,
     val canGoForward: Boolean = false,
     val isIncognito: Boolean = false,
-    val isDesktopMode: Boolean = false,
+    val isDesktopMode: Boolean = true,
     val blockedCount: Int = 0,
     val blockedLogs: List<BlockedRequestLog> = emptyList(),
     val capturedResources: List<CapturedResource> = emptyList(),
@@ -103,10 +104,10 @@ val DEFAULT_SPEED_DIAL_FOLDERS = listOf(
     SpeedDialSeedFolder(
         title = "Media",
         items = listOf(
-            SpeedDialItem("YouTube", "https://m.youtube.com", "Videos", "Y", 0xFFFF0000),
+            SpeedDialItem("YouTube", "https://www.youtube.com", "Videos", "Y", 0xFFFF0000),
             SpeedDialItem("Spotify", "https://open.spotify.com", "Music", "S", 0xFF1DB954),
-            SpeedDialItem("Twitch", "https://m.twitch.tv", "Streams", "T", 0xFF9146FF),
-            SpeedDialItem("SoundCloud", "https://m.soundcloud.com", "Audio", "C", 0xFFFF5500)
+            SpeedDialItem("Twitch", "https://www.twitch.tv", "Streams", "T", 0xFF9146FF),
+            SpeedDialItem("SoundCloud", "https://soundcloud.com", "Audio", "C", 0xFFFF5500)
         )
     ),
     SpeedDialSeedFolder(
@@ -121,7 +122,7 @@ val DEFAULT_SPEED_DIAL_FOLDERS = listOf(
     SpeedDialSeedFolder(
         title = "Learning",
         items = listOf(
-            SpeedDialItem("Wikipedia", "https://en.m.wikipedia.org", "Encyclopedia", "W", 0xFF3366CC),
+            SpeedDialItem("Wikipedia", "https://en.wikipedia.org", "Encyclopedia", "W", 0xFF3366CC),
             SpeedDialItem("MDN Docs", "https://developer.mozilla.org", "Web Docs", "M", 0xFF111827),
             SpeedDialItem("Khan", "https://www.khanacademy.org", "Courses", "K", 0xFF14BF96),
             SpeedDialItem("Coursera", "https://www.coursera.org", "Study", "C", 0xFF0056D2)
@@ -140,10 +141,10 @@ val DEFAULT_SPEED_DIAL_FOLDERS = listOf(
 
 val DEFAULT_SPEED_DIALS = listOf(
     SpeedDialItem("Google", "https://www.google.com", "Search", "G", 0xFF4285F4),
-    SpeedDialItem("YouTube", "https://m.youtube.com", "Videos", "Y", 0xFFFF0000),
+    SpeedDialItem("YouTube", "https://www.youtube.com", "Videos", "Y", 0xFFFF0000),
     SpeedDialItem("GitHub", "https://github.com", "Code & Repos", "G", 0xFF24292E),
     SpeedDialItem("DuckDuckGo", "https://duckduckgo.com", "Private Search", "D", 0xFFDE5833),
-    SpeedDialItem("Wikipedia", "https://en.m.wikipedia.org", "Encyclopedia", "W", 0xFF3366CC),
+    SpeedDialItem("Wikipedia", "https://en.wikipedia.org", "Encyclopedia", "W", 0xFF3366CC),
     SpeedDialItem("Translate", "https://translate.google.com", "Translate", "T", 0xFF1A73E8),
     SpeedDialItem("WhatsApp", "https://web.whatsapp.com", "Messaging", "W", 0xFF25D366),
     SpeedDialItem("BBC News", "https://www.bbc.com/news", "World News", "B", 0xFFBB1919),
@@ -179,6 +180,36 @@ fun resolveInputToUrl(rawInput: String, searchEngine: SearchEngine): String {
         val encoded = URLEncoder.encode(trimmed, "UTF-8")
         searchEngine.searchUrlTemplate.replace("%s", encoded)
     }
+}
+
+fun rewriteUrlForDesktopMode(url: String, desktopMode: Boolean): String {
+    if (!desktopMode || url == HOME_URL || url.isBlank()) return url
+    val parsed = runCatching { URI(url) }.getOrNull() ?: return url
+    val scheme = parsed.scheme?.lowercase() ?: return url
+    if (scheme != "http" && scheme != "https") return url
+    val oldHost = parsed.host ?: return url
+    val host = oldHost.lowercase()
+
+    val newHost = when {
+        host == "m.youtube.com" -> "www.youtube.com"
+        host == "m.facebook.com" || host == "mbasic.facebook.com" || host == "touch.facebook.com" -> "www.facebook.com"
+        host == "mobile.twitter.com" || host == "mobile.x.com" -> "x.com"
+        host == "m.twitch.tv" -> "www.twitch.tv"
+        host == "m.soundcloud.com" -> "soundcloud.com"
+        host == "m.imdb.com" -> "www.imdb.com"
+        host == "m.reddit.com" -> "www.reddit.com"
+        host.endsWith(".m.wikipedia.org") -> host.replace(".m.wikipedia.org", ".wikipedia.org")
+        host == "m.wikipedia.org" -> "en.wikipedia.org"
+        else -> return url
+    }
+    val schemePrefixEnd = url.indexOf("://")
+    if (schemePrefixEnd == -1) return url
+    val authorityStart = schemePrefixEnd + 3
+    val authorityEnd = url.indexOfAny(charArrayOf('/', '?', '#'), startIndex = authorityStart)
+        .let { if (it == -1) url.length else it }
+    val authority = url.substring(authorityStart, authorityEnd)
+    val updatedAuthority = authority.replaceFirst(Regex("(?i)${Regex.escape(oldHost)}"), newHost)
+    return url.substring(0, authorityStart) + updatedAuthority + url.substring(authorityEnd)
 }
 
 fun classifyResourceUrl(url: String): ResourceCategory {

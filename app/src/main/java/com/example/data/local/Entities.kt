@@ -9,7 +9,7 @@ data class TabEntity(
     val url: String,
     val title: String,
     val sortOrder: Int,
-    val isDesktopMode: Boolean = false,
+    val isDesktopMode: Boolean = true,
     val lastAccessedAt: Long = System.currentTimeMillis()
 )
 

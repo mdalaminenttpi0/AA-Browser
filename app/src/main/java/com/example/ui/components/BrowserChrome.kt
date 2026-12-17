@@ -1206,7 +1206,7 @@ fun BrowserMenuSheet(
             MenuCheckItem(Icons.Rounded.DarkMode, "Dark mode", isDarkTheme) {
                 callbacks.onToggleDarkMode(it)
             }
-            MenuCheckItem(Icons.Rounded.DesktopWindows, "Request desktop site", activeTab.isDesktopMode) {
+            MenuCheckItem(Icons.Rounded.DesktopWindows, "Desktop mode (off = Mobile)", activeTab.isDesktopMode) {
                 callbacks.onToggleDesktopMode(it)
             }
             MenuCheckItem(Icons.Rounded.Javascript, "Enable JavaScript", settings.javaScriptEnabled) {

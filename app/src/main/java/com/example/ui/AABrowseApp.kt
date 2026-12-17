@@ -1117,6 +1117,7 @@ fun AABrowseApp(
                             SiteSettingsScreen(
                                 currentHost = if (activeTab.isHome) null else activeTab.displayHost.lowercase().removePrefix("www."),
                                 siteSettings = siteSettings,
+                                defaultDesktopMode = settings.desktopModeDefault,
                                 onUpsertSiteSetting = viewModel::upsertSiteSetting,
                                 onDeleteSiteSetting = viewModel::deleteSiteSetting,
                                 onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }

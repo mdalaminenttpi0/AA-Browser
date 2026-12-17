@@ -215,6 +215,8 @@ class BrowserLogicTest {
         assertTrue(defaults.showNavForward)
         assertTrue(defaults.showNavHome)
         assertTrue(defaults.showNavDownload)
+        assertTrue(defaults.desktopModeDefault)
+        assertTrue(com.example.browser.BrowserTab().isDesktopMode)
         assertEquals(BrowserIconEffect.NORMAL, defaults.iconEffect)
         assertTrue(
             BrowserIconEffect.entries.containsAll(
@@ -275,7 +277,32 @@ class BrowserLogicTest {
             com.example.ui.components.resolveDialColor(custom)
         )
         assertNull(com.example.ui.components.resolveDialGlyph("https://example.org"))
-        assertNotNull(com.example.ui.components.resolveDialGlyph("https://m.youtube.com/watch?v=123"))
+        assertNotNull(com.example.ui.components.resolveDialGlyph("https://www.youtube.com/watch?v=123"))
+        assertTrue(com.example.browser.DEFAULT_SPEED_DIALS.none { it.url.contains("://m.") || it.url.contains(".m.") })
+    }
+
+    @Test
+    fun desktopMode_rewritesMobileSubdomainsToDesktopOnlyWhenEnabled() {
+        assertEquals(
+            "https://www.youtube.com/watch?v=abc",
+            com.example.browser.rewriteUrlForDesktopMode("https://m.youtube.com/watch?v=abc", desktopMode = true)
+        )
+        assertEquals(
+            "https://en.wikipedia.org/wiki/Android",
+            com.example.browser.rewriteUrlForDesktopMode("https://en.m.wikipedia.org/wiki/Android", desktopMode = true)
+        )
+        assertEquals(
+            "https://www.facebook.com/login",
+            com.example.browser.rewriteUrlForDesktopMode("https://m.facebook.com/login", desktopMode = true)
+        )
+        assertEquals(
+            "https://x.com/home",
+            com.example.browser.rewriteUrlForDesktopMode("https://mobile.x.com/home", desktopMode = true)
+        )
+        assertEquals(
+            "https://m.youtube.com/watch?v=abc",
+            com.example.browser.rewriteUrlForDesktopMode("https://m.youtube.com/watch?v=abc", desktopMode = false)
+        )
     }
 
     @Test

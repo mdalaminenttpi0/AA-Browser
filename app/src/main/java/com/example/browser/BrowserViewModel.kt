@@ -79,6 +79,11 @@ sealed interface WebViewCommand {
     data class SetBackgroundPlay(val activeTabId: String, val enabled: Boolean) : WebViewCommand
     data class AutofillLogin(val tabId: String, val username: String, val password: String) : WebViewCommand
     data class DispatchExtensionMessage(val tabId: String, val extId: String, val messageJson: String) : WebViewCommand
+    data class ApplyDesktopModeAndReload(
+        val tabId: String,
+        val desktopMode: Boolean,
+        val targetUrl: String
+    ) : WebViewCommand
     data object ClearAllWebData : WebViewCommand
 }
 
@@ -268,14 +273,24 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     private fun restoreTabs() {
         viewModelScope.launch(Dispatchers.IO) {
+            val loadedSettings = prefsRepo.settingsFlow.first()
+            updateTab(initialBlankTabId) { tab ->
+                if (tab.isHome && !tab.isLoading) {
+                    tab.copy(isDesktopMode = loadedSettings.desktopModeDefault)
+                } else {
+                    tab
+                }
+            }
+
             val saved = repository.loadSavedTabs()
             if (saved.isNotEmpty()) {
                 val restored = saved.map {
+                    val isHomeTab = it.url == HOME_URL || it.url.isBlank()
                     BrowserTab(
                         id = it.id,
                         url = it.url,
                         title = it.title,
-                        isDesktopMode = it.isDesktopMode,
+                        isDesktopMode = if (isHomeTab) loadedSettings.desktopModeDefault else it.isDesktopMode,
                         lastAccessedAt = it.lastAccessedAt
                     )
                 }
@@ -292,7 +307,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         _activeTabId.value = savedHome.id
                     } else {
                         val initialHome = current.firstOrNull { it.id == initialBlankTabId && it.isHome }
-                            ?: BrowserTab(isDesktopMode = settings.value.desktopModeDefault)
+                            ?: BrowserTab(isDesktopMode = loadedSettings.desktopModeDefault)
                         _tabs.value = (restored + initialHome).distinctBy { it.id }
                         _activeTabId.value = initialHome.id
                     }
@@ -336,12 +351,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun submitOmniboxInput(rawInput: String) {
-        val resolved = resolveInputToUrl(rawInput, settings.value.searchEngine)
+        val rawResolved = resolveInputToUrl(rawInput, settings.value.searchEngine)
         val tab = currentTab()
+        val effectiveDesktop = effectiveDesktopModeFor(rawResolved, tab.isDesktopMode)
+        val resolved = rewriteUrlForDesktopMode(rawResolved, effectiveDesktop)
         updateTab(tab.id) {
             it.copy(
                 url = resolved,
                 title = if (resolved == HOME_URL) "New Tab" else it.title,
+                isDesktopMode = effectiveDesktop,
                 isLoading = resolved != HOME_URL,
                 progress = if (resolved == HOME_URL) 0 else 10,
                 hasRenderCrash = false,
@@ -353,18 +371,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         if (resolved != HOME_URL) {
-            _webViewCommands.tryEmit(WebViewCommand.LoadUrl(tab.id, resolved))
+            _webViewCommands.tryEmit(WebViewCommand.ApplyDesktopModeAndReload(tab.id, effectiveDesktop, resolved))
         }
         persistTabs()
     }
 
     fun openUrlInNewTab(url: String, incognito: Boolean = false, switchToTab: Boolean = true) {
-        val resolved = if (url == HOME_URL) HOME_URL else resolveInputToUrl(url, settings.value.searchEngine)
+        val rawResolved = if (url == HOME_URL) HOME_URL else resolveInputToUrl(url, settings.value.searchEngine)
+        val effectiveDesktop = effectiveDesktopModeFor(rawResolved, settings.value.desktopModeDefault)
+        val resolved = rewriteUrlForDesktopMode(rawResolved, effectiveDesktop)
         val newTab = BrowserTab(
             url = resolved,
             title = if (resolved == HOME_URL) if (incognito) "Private Tab" else "New Tab" else resolved,
             isIncognito = incognito,
-            isDesktopMode = settings.value.desktopModeDefault,
+            isDesktopMode = effectiveDesktop,
             isLoading = resolved != HOME_URL,
             progress = if (resolved == HOME_URL) 0 else 10
         )
@@ -404,11 +424,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         val capped = urls.distinct().take(10)
-        val newTabs = capped.map { url ->
+        val newTabs = capped.map { rawUrl ->
+            val effectiveDesktop = effectiveDesktopModeFor(rawUrl, settings.value.desktopModeDefault)
+            val resolved = rewriteUrlForDesktopMode(rawUrl, effectiveDesktop)
             BrowserTab(
-                url = url,
-                title = url,
-                isDesktopMode = settings.value.desktopModeDefault,
+                url = resolved,
+                title = resolved,
+                isDesktopMode = effectiveDesktop,
                 isLoading = true,
                 progress = 10
             )
@@ -418,6 +440,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         newTabs.forEach { _webViewCommands.tryEmit(WebViewCommand.LoadUrl(it.id, it.url)) }
         persistTabs()
         _snackbarMessages.tryEmit("Opened ${newTabs.size} tab(s) from clipboard")
+    }
+
+    private fun effectiveDesktopModeFor(url: String, fallbackDesktopMode: Boolean): Boolean {
+        if (url == HOME_URL || url.isBlank()) return fallbackDesktopMode
+        val host = runCatching { Uri.parse(url).host?.lowercase()?.removePrefix("www.") }.getOrNull()
+        val override = host?.let { h ->
+            siteSettings.value.firstOrNull { it.host.equals(h, ignoreCase = true) }
+        }
+        return override?.desktopMode ?: fallbackDesktopMode
     }
 
     fun selectTab(tabId: String) {
@@ -508,6 +539,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             it.copy(
                 url = HOME_URL,
                 title = if (it.isIncognito) "Private Tab" else "New Tab",
+                isDesktopMode = settings.value.desktopModeDefault,
                 isLoading = false,
                 progress = 0,
                 canGoBack = false,
@@ -561,11 +593,23 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun toggleDesktopModeForActiveTab() {
         val tab = currentTab()
-        val next = !tab.isDesktopMode
-        updateTab(tab.id) { it.copy(isDesktopMode = next) }
+        val cleanHost = tab.displayHost.lowercase().removePrefix("www.")
+        val existingOverride = if (tab.isHome) null else {
+            siteSettings.value.firstOrNull { it.host.equals(cleanHost, ignoreCase = true) }
+        }
+        val currentEffective = existingOverride?.desktopMode ?: tab.isDesktopMode
+        val next = !currentEffective
+        val nextUrl = if (tab.isHome) tab.url else rewriteUrlForDesktopMode(tab.url, next)
+
+        updateTab(tab.id) {
+            it.copy(
+                isDesktopMode = next,
+                url = nextUrl,
+                isLoading = !tab.isHome,
+                progress = if (tab.isHome) 0 else 15
+            )
+        }
         if (!tab.isHome) {
-            val cleanHost = tab.displayHost.lowercase().removePrefix("www.")
-            val existingOverride = siteSettings.value.firstOrNull { it.host.equals(cleanHost, ignoreCase = true) }
             if (existingOverride?.desktopMode != null) {
                 viewModelScope.launch(Dispatchers.IO) {
                     repository.upsertSiteSetting(
@@ -573,9 +617,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
             }
-            _webViewCommands.tryEmit(WebViewCommand.Reload(tab.id))
+            _webViewCommands.tryEmit(
+                WebViewCommand.ApplyDesktopModeAndReload(tab.id, next, nextUrl)
+            )
         }
         persistTabs()
+        _snackbarMessages.tryEmit(if (next) "Desktop Mode enabled" else "Mobile Mode enabled")
     }
 
     fun toggleMuteForActiveTab() {
@@ -1108,7 +1155,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
             val tab = currentTab()
             if (!tab.isHome && tab.displayHost.equals(setting.host, ignoreCase = true)) {
-                _webViewCommands.tryEmit(WebViewCommand.Reload(tab.id))
+                val targetDesktop = setting.desktopMode ?: tab.isDesktopMode
+                val targetUrl = rewriteUrlForDesktopMode(tab.url, targetDesktop)
+                updateTab(tab.id) { it.copy(isDesktopMode = targetDesktop, url = targetUrl) }
+                _webViewCommands.tryEmit(
+                    WebViewCommand.ApplyDesktopModeAndReload(tab.id, targetDesktop, targetUrl)
+                )
             }
         }
     }
@@ -1588,7 +1640,31 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
     fun setForceDarkWebContent(enabled: Boolean) = viewModelScope.launch { prefsRepo.setForceDarkWebContent(enabled) }
-    fun setDesktopModeDefault(enabled: Boolean) = viewModelScope.launch { prefsRepo.setDesktopModeDefault(enabled) }
+    fun setDesktopModeDefault(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setDesktopModeDefault(enabled)
+        val activeId = _activeTabId.value
+        val overrides = siteSettings.value
+        var reloadCmd: WebViewCommand.ApplyDesktopModeAndReload? = null
+        _tabs.update { list ->
+            list.map { tab ->
+                val cleanHost = tab.displayHost.lowercase().removePrefix("www.")
+                val hasSiteOverride = !tab.isHome && overrides.any {
+                    it.host.equals(cleanHost, ignoreCase = true) && it.desktopMode != null
+                }
+                if (hasSiteOverride) {
+                    tab
+                } else {
+                    val nextUrl = if (tab.isHome) tab.url else rewriteUrlForDesktopMode(tab.url, enabled)
+                    if (tab.id == activeId && !tab.isHome && (tab.isDesktopMode != enabled || tab.url != nextUrl)) {
+                        reloadCmd = WebViewCommand.ApplyDesktopModeAndReload(tab.id, enabled, nextUrl)
+                    }
+                    tab.copy(isDesktopMode = enabled, url = nextUrl)
+                }
+            }
+        }
+        reloadCmd?.let { _webViewCommands.tryEmit(it) }
+        persistTabs()
+    }
     fun setBackgroundPlayEnabled(enabled: Boolean) = viewModelScope.launch {
         prefsRepo.setBackgroundPlayEnabled(enabled)
         _webViewCommands.tryEmit(WebViewCommand.SetBackgroundPlay(currentTab().id, enabled))
