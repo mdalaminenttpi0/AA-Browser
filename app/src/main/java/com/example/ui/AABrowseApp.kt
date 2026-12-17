@@ -884,6 +884,9 @@ fun AABrowseApp(
                                                 },
                                                 onRenderProcessCrashed = { crashedTabId ->
                                                     viewModel.recoverFromRendererCrash(crashedTabId)
+                                                },
+                                                onPullToRefresh = {
+                                                    viewModel.reloadPage()
                                                 }
                                             )
                                         }

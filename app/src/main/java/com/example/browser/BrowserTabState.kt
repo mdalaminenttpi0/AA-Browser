@@ -251,3 +251,26 @@ fun computeOmniboxSuggestions(
 
     return results
 }
+
+data class VisibleTabStripSlice(
+    val visibleTabs: List<BrowserTab>,
+    val overflowCount: Int
+)
+
+fun computeVisibleTabStrip(
+    tabs: List<BrowserTab>,
+    activeTabId: String,
+    maxVisibleTabs: Int
+): VisibleTabStripSlice {
+    if (tabs.isEmpty() || maxVisibleTabs <= 0 || tabs.size <= maxVisibleTabs) {
+        return VisibleTabStripSlice(visibleTabs = tabs, overflowCount = 0)
+    }
+    val activeIdx = tabs.indexOfFirst { it.id == activeTabId }.let { if (it >= 0) it else tabs.lastIndex }
+    val half = maxVisibleTabs / 2
+    val maxStart = (tabs.size - maxVisibleTabs).coerceAtLeast(0)
+    val start = (activeIdx - half).coerceIn(0, maxStart)
+    return VisibleTabStripSlice(
+        visibleTabs = tabs.subList(start, start + maxVisibleTabs),
+        overflowCount = tabs.size - maxVisibleTabs
+    )
+}

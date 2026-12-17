@@ -546,6 +546,18 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun reloadPage() {
+        val tab = currentTab()
+        if (tab.isHome) return
+        if (tab.hasRenderCrash) {
+            updateTab(tab.id) { it.copy(hasRenderCrash = false, isLoading = true, progress = 15) }
+            _webViewCommands.tryEmit(WebViewCommand.LoadUrl(tab.id, tab.url))
+        } else {
+            updateTab(tab.id) { it.copy(isLoading = true, progress = 15) }
+            _webViewCommands.tryEmit(WebViewCommand.Reload(tab.id))
+        }
+    }
+
     fun toggleDesktopModeForActiveTab() {
         val tab = currentTab()
         val next = !tab.isDesktopMode

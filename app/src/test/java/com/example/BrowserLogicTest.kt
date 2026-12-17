@@ -311,4 +311,29 @@ class BrowserLogicTest {
         assertEquals(3, csvRows.size)
         assertEquals(listOf("Alice, B.", "Lead", "98"), csvRows[1])
     }
+
+    @Test
+    fun tabStrip_computeVisibleTabStrip_boundsOverflowAndKeepsActiveTabVisible() {
+        val tabs = (1..15).map { idx ->
+            com.example.browser.BrowserTab(id = "t$idx", url = "https://site$idx.example", title = "Site $idx")
+        }
+        val fitAll = com.example.browser.computeVisibleTabStrip(tabs.take(6), activeTabId = "t3", maxVisibleTabs = 10)
+        assertEquals(6, fitAll.visibleTabs.size)
+        assertEquals(0, fitAll.overflowCount)
+
+        val clampedStart = com.example.browser.computeVisibleTabStrip(tabs, activeTabId = "t1", maxVisibleTabs = 8)
+        assertEquals(8, clampedStart.visibleTabs.size)
+        assertEquals(7, clampedStart.overflowCount)
+        assertTrue(clampedStart.visibleTabs.any { it.id == "t1" })
+
+        val centeredMid = com.example.browser.computeVisibleTabStrip(tabs, activeTabId = "t9", maxVisibleTabs = 8)
+        assertEquals(8, centeredMid.visibleTabs.size)
+        assertEquals(7, centeredMid.overflowCount)
+        assertTrue(centeredMid.visibleTabs.any { it.id == "t9" })
+
+        val clampedEnd = com.example.browser.computeVisibleTabStrip(tabs, activeTabId = "t15", maxVisibleTabs = 8)
+        assertEquals(8, clampedEnd.visibleTabs.size)
+        assertEquals(7, clampedEnd.overflowCount)
+        assertTrue(clampedEnd.visibleTabs.any { it.id == "t15" })
+    }
 }

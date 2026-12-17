@@ -9,7 +9,9 @@ import android.os.Build
 import android.os.Bundle
 import android.print.PrintAttributes
 import android.print.PrintManager
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
@@ -21,15 +23,38 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.annotation.RequiresApi
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlin.math.abs
+import kotlinx.coroutines.delay
 import com.example.adblock.AdBlockEngine
 import com.example.adblock.BlockedRequestLog
 import com.example.data.local.CosmeticRuleEntity
@@ -230,6 +255,123 @@ class WebViewPool {
     }
 }
 
+private class PullToRefreshWebContainer(context: Context) : FrameLayout(context) {
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private val density = resources.displayMetrics.density
+    private val triggerThresholdPx = 72f * density
+    private val maxPullPx = 116f * density
+
+    var pullEnabled: Boolean = true
+    var isRefreshing: Boolean = false
+    var onPullFractionChanged: (Float) -> Unit = {}
+    var onRefreshTriggered: () -> Unit = {}
+
+    private var startedAtTop = false
+    private var isDragging = false
+    private var downX = 0f
+    private var downY = 0f
+    private var dragStartY = 0f
+    private var currentPullPx = 0f
+
+    private fun findWebView(): WebView? {
+        for (i in 0 until childCount) {
+            val child = getChildAt(i)
+            if (child is WebView) return child
+        }
+        return null
+    }
+
+    private fun hasVerticalScrollAbove(): Boolean {
+        val wv = findWebView() ?: return true
+        return wv.scrollY > 0 || wv.canScrollVertically(-1)
+    }
+
+    private fun resetPullState() {
+        startedAtTop = false
+        isDragging = false
+        currentPullPx = 0f
+        onPullFractionChanged(0f)
+    }
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                isDragging = false
+                currentPullPx = 0f
+                downX = ev.x
+                downY = ev.y
+                startedAtTop = pullEnabled && !isRefreshing && !hasVerticalScrollAbove()
+                return false
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (isDragging) {
+                    resetPullState()
+                } else {
+                    startedAtTop = false
+                }
+                return false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!pullEnabled || isRefreshing || !startedAtTop || ev.pointerCount > 1) {
+                    return false
+                }
+                val dx = ev.x - downX
+                val dy = ev.y - downY
+                if (dy < -touchSlop) {
+                    startedAtTop = false
+                    return false
+                }
+                if (dy > touchSlop * 1.4f && dy > abs(dx) * 1.35f) {
+                    if (!hasVerticalScrollAbove()) {
+                        isDragging = true
+                        dragStartY = ev.y
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        return true
+                    } else {
+                        startedAtTop = false
+                    }
+                }
+                return false
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                startedAtTop = false
+                isDragging = false
+                return false
+            }
+        }
+        return false
+    }
+
+    override fun onTouchEvent(ev: MotionEvent): Boolean {
+        if (!isDragging) return super.onTouchEvent(ev)
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_MOVE -> {
+                if (ev.pointerCount > 1 || !pullEnabled) {
+                    resetPullState()
+                    return false
+                }
+                val rawDelta = (ev.y - dragStartY).coerceAtLeast(0f)
+                currentPullPx = (rawDelta * 0.52f).coerceIn(0f, maxPullPx)
+                onPullFractionChanged((currentPullPx / triggerThresholdPx).coerceIn(0f, 1.35f))
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                val shouldRefresh = currentPullPx >= triggerThresholdPx && pullEnabled && !isRefreshing
+                resetPullState()
+                if (shouldRefresh) {
+                    onRefreshTriggered()
+                }
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                resetPullState()
+                return true
+            }
+        }
+        return super.onTouchEvent(ev)
+    }
+}
+
 private class AABrowseJsBridge(
     private val tabId: String,
     private val onElementPicked: (tabId: String, host: String, selector: String) -> Unit,
@@ -285,6 +427,7 @@ fun BrowserWebViewHost(
     onShowFullscreenView: (View, WebChromeClient.CustomViewCallback) -> Unit,
     onHideFullscreenView: () -> Unit,
     onRenderProcessCrashed: (String) -> Unit,
+    onPullToRefresh: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val latestSettings by rememberUpdatedState(settings)
@@ -299,13 +442,36 @@ fun BrowserWebViewHost(
     val latestExtDnrPatterns by rememberUpdatedState(cachedExtDnrPatterns)
     val latestDark by rememberUpdatedState(isDarkTheme)
     val latestTab by rememberUpdatedState(activeTab)
+    val latestOnPullToRefresh by rememberUpdatedState(onPullToRefresh)
+
+    var pullFraction by remember(activeTab.id) { mutableFloatStateOf(0f) }
+    var pullRefreshing by remember(activeTab.id) { mutableStateOf(false) }
+
+    LaunchedEffect(pullRefreshing) {
+        if (pullRefreshing) {
+            delay(450L)
+            val startMs = System.currentTimeMillis()
+            while (latestTab.isLoading && System.currentTimeMillis() - startMs < 4500L) {
+                delay(120L)
+            }
+            pullRefreshing = false
+        }
+    }
 
     Box(modifier = modifier.fillMaxSize()) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
-            factory = { ctx -> FrameLayout(ctx) },
+            factory = { ctx -> PullToRefreshWebContainer(ctx) },
             update = { container ->
                 val tab = latestTab
+                container.pullEnabled = !tab.isHome && !tab.isElementPickerActive && !tab.hasRenderCrash
+                container.isRefreshing = pullRefreshing
+                container.onPullFractionChanged = { fraction -> pullFraction = fraction }
+                container.onRefreshTriggered = {
+                    pullFraction = 0f
+                    pullRefreshing = true
+                    latestOnPullToRefresh()
+                }
                 if (tab.hasRenderCrash) return@AndroidView
 
                 val webView = pool.getOrCreate(
@@ -638,6 +804,80 @@ fun BrowserWebViewHost(
                 }
             }
         )
+
+        val showIndicator = pullRefreshing || pullFraction > 0.04f
+        val animatedScale by animateFloatAsState(
+            targetValue = when {
+                pullRefreshing -> 1f
+                pullFraction > 0.04f -> (0.65f + 0.35f * pullFraction.coerceIn(0f, 1f))
+                else -> 0f
+            },
+            animationSpec = tween(durationMillis = 150),
+            label = "pull_refresh_scale"
+        )
+        val density = LocalDensity.current
+        val indicatorOffsetPx = with(density) {
+            if (pullRefreshing) {
+                18.dp.toPx()
+            } else {
+                (-40).dp.toPx() + 92.dp.toPx() * pullFraction.coerceIn(0f, 1.2f)
+            }
+        }
+        if (showIndicator || animatedScale > 0.05f) {
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shadowElevation = 6.dp,
+                tonalElevation = 4.dp,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 4.dp)
+                    .size(40.dp)
+                    .graphicsLayer {
+                        translationY = indicatorOffsetPx
+                        scaleX = animatedScale
+                        scaleY = animatedScale
+                    }
+                    .alpha(if (showIndicator) 1f else animatedScale)
+                    .testTag("webview_pull_refresh_indicator")
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    if (pullRefreshing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(22.dp),
+                            strokeWidth = 2.5.dp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    } else {
+                        val ready = pullFraction >= 1f
+                        CircularProgressIndicator(
+                            progress = { (pullFraction * 0.85f).coerceIn(0.05f, 0.88f) },
+                            modifier = Modifier.size(26.dp),
+                            strokeWidth = 2.2.dp,
+                            color = if (ready) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            tint = if (ready) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier
+                                .size(15.dp)
+                                .graphicsLayer {
+                                    rotationZ = pullFraction * 280f
+                                }
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
