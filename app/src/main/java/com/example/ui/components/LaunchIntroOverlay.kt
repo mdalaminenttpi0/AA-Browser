@@ -1,12 +1,11 @@
 package com.example.ui.components
 
-import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.media.AudioAttributes
 import android.media.MediaPlayer
-import android.view.Surface
+import android.os.Handler
+import android.os.Looper
 import android.view.TextureView
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
@@ -22,14 +21,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -42,8 +39,6 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
 import kotlinx.coroutines.delay
 
-private val IntroBackdropColor = Color(0xFF160B0E)
-
 @Composable
 fun LaunchIntroOverlay(
     onFinished: () -> Unit,
@@ -52,18 +47,25 @@ fun LaunchIntroOverlay(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val latestOnFinished by rememberUpdatedState(onFinished)
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
     var completed by remember { mutableStateOf(false) }
     var mediaPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
-    var surfaceRef by remember { mutableStateOf<Surface?>(null) }
-    var videoWidth by remember { mutableIntStateOf(0) }
-    var videoHeight by remember { mutableIntStateOf(0) }
+    var rendererRef by remember { mutableStateOf<TransparentVideoSurfaceRenderer?>(null) }
 
     fun finishOnce() {
         if (!completed) {
             completed = true
             latestOnFinished()
         }
+    }
+
+    fun releasePlayback() {
+        runCatching { mediaPlayer?.stop() }
+        runCatching { mediaPlayer?.release() }
+        mediaPlayer = null
+        rendererRef?.release()
+        rendererRef = null
     }
 
     // Failsafe timeout so slow/broken video decoders never block entry to the home page
@@ -88,27 +90,14 @@ fun LaunchIntroOverlay(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            runCatching { mediaPlayer?.stop() }
-            runCatching { mediaPlayer?.release() }
-            mediaPlayer = null
-            runCatching { surfaceRef?.release() }
-            surfaceRef = null
+            releasePlayback()
         }
     }
 
+    // Transparent overlay: only the keyed-out foreground text, heart, and sparkles are drawn over the home page
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    listOf(
-                        Color(0xFF1D0E12),
-                        IntroBackdropColor,
-                        Color(0xFF12080B)
-                    )
-                )
-            )
-            // Absorb taps while splash intro is active
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -120,7 +109,6 @@ fun LaunchIntroOverlay(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
                 TextureView(ctx).apply {
-                    val textureView = this
                     isOpaque = false
                     surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                         override fun onSurfaceTextureAvailable(
@@ -128,48 +116,59 @@ fun LaunchIntroOverlay(
                             width: Int,
                             height: Int
                         ) {
-                            val surface = Surface(surfaceTexture)
-                            surfaceRef = surface
-                            runCatching {
-                                val afd = context.resources.openRawResourceFd(R.raw.launch_intro)
-                                val mp = MediaPlayer().apply {
-                                    setAudioAttributes(
-                                        AudioAttributes.Builder()
-                                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                                            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                                            .build()
-                                    )
-                                    setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
-                                    afd.close()
-                                    setSurface(surface)
-                                    setOnVideoSizeChangedListener { _, vw, vh ->
-                                        videoWidth = vw
-                                        videoHeight = vh
-                                        applyAdaptiveVideoMatrix(textureView, vw, vh)
+                            releasePlayback()
+                            var activeRenderer: TransparentVideoSurfaceRenderer? = null
+                            activeRenderer = TransparentVideoSurfaceRenderer(
+                                outputSurfaceTexture = surfaceTexture,
+                                initialWidth = width,
+                                initialHeight = height,
+                                onVideoSurfaceReady = { videoSurface ->
+                                    mainHandler.post {
+                                        if (completed || rendererRef !== activeRenderer) {
+                                            return@post
+                                        }
+                                        runCatching {
+                                            val afd = context.resources.openRawResourceFd(R.raw.launch_intro)
+                                            val mp = MediaPlayer().apply {
+                                                setAudioAttributes(
+                                                    AudioAttributes.Builder()
+                                                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                                                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                                                        .build()
+                                                )
+                                                setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+                                                afd.close()
+                                                setSurface(videoSurface)
+                                                setOnVideoSizeChangedListener { _, vw, vh ->
+                                                    activeRenderer?.updateVideoSize(vw, vh)
+                                                }
+                                                setOnPreparedListener { prepared ->
+                                                    activeRenderer?.updateVideoSize(
+                                                        prepared.videoWidth,
+                                                        prepared.videoHeight
+                                                    )
+                                                    prepared.start()
+                                                }
+                                                setOnCompletionListener {
+                                                    finishOnce()
+                                                }
+                                                setOnErrorListener { _, _, _ ->
+                                                    finishOnce()
+                                                    true
+                                                }
+                                                prepareAsync()
+                                            }
+                                            mediaPlayer = mp
+                                        }.onFailure {
+                                            finishOnce()
+                                        }
                                     }
-                                    setOnPreparedListener { prepared ->
-                                        videoWidth = prepared.videoWidth
-                                        videoHeight = prepared.videoHeight
-                                        applyAdaptiveVideoMatrix(
-                                            textureView,
-                                            prepared.videoWidth,
-                                            prepared.videoHeight
-                                        )
-                                        prepared.start()
-                                    }
-                                    setOnCompletionListener {
-                                        finishOnce()
-                                    }
-                                    setOnErrorListener { _, _, _ ->
-                                        finishOnce()
-                                        true
-                                    }
-                                    prepareAsync()
+                                },
+                                onGlError = {
+                                    mainHandler.post { finishOnce() }
                                 }
-                                mediaPlayer = mp
-                            }.onFailure {
-                                finishOnce()
-                            }
+                            )
+                            rendererRef = activeRenderer
                         }
 
                         override fun onSurfaceTextureSizeChanged(
@@ -177,27 +176,16 @@ fun LaunchIntroOverlay(
                             width: Int,
                             height: Int
                         ) {
-                            if (videoWidth > 0 && videoHeight > 0) {
-                                applyAdaptiveVideoMatrix(textureView, videoWidth, videoHeight)
-                            }
+                            rendererRef?.updateViewSize(width, height)
                         }
 
                         override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
-                            runCatching { mediaPlayer?.stop() }
-                            runCatching { mediaPlayer?.release() }
-                            mediaPlayer = null
-                            runCatching { surfaceRef?.release() }
-                            surfaceRef = null
+                            releasePlayback()
                             return true
                         }
 
                         override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) = Unit
                     }
-                }
-            },
-            update = { view ->
-                if (videoWidth > 0 && videoHeight > 0) {
-                    applyAdaptiveVideoMatrix(view, videoWidth, videoHeight)
                 }
             }
         )
@@ -222,37 +210,4 @@ fun LaunchIntroOverlay(
             )
         }
     }
-}
-
-private fun applyAdaptiveVideoMatrix(
-    textureView: TextureView,
-    videoWidth: Int,
-    videoHeight: Int
-) {
-    val viewW = textureView.width.toFloat()
-    val viewH = textureView.height.toFloat()
-    if (viewW <= 0f || viewH <= 0f || videoWidth <= 0 || videoHeight <= 0) return
-
-    val vidW = videoWidth.toFloat()
-    val vidH = videoHeight.toFloat()
-
-    val scaleXFit = viewW / vidW
-    val scaleYFit = viewH / vidH
-    val fitScale = minOf(scaleXFit, scaleYFit)
-    val fillScale = maxOf(scaleXFit, scaleYFit)
-
-    // Fill edge-to-edge on portrait screens with <=12% crop so couple names never clip;
-    // adapt cleanly with aspect-fit on taller/wider/landscape screens.
-    val targetScale = if (viewH >= viewW && (fillScale / scaleXFit) <= 1.12f) {
-        fillScale
-    } else {
-        fitScale
-    }
-
-    val sx = (vidW * targetScale) / viewW
-    val sy = (vidH * targetScale) / viewH
-    val matrix = Matrix().apply {
-        setScale(sx, sy, viewW / 2f, viewH / 2f)
-    }
-    textureView.setTransform(matrix)
 }

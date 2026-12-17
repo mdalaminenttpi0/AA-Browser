@@ -74,12 +74,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.prefs.AnimationStyle
+import com.example.data.prefs.BrowserIconEffect
 import com.example.data.prefs.BrowserSettings
 import com.example.data.prefs.CornerStyle
 import com.example.data.prefs.TextStyleOption
 import com.example.data.prefs.ThemeAccent
 import com.example.data.prefs.ThemeMode
 import com.example.data.prefs.WallpaperStyle
+import com.example.ui.components.AABrowseBrandMark
+import com.example.ui.components.BrowserIconEffectPickerRow
 import com.example.ui.components.WallpaperBackdrop
 import com.example.ui.theme.LocalBrowserColors
 import com.example.ui.theme.fontFamiliesForOption
@@ -182,6 +185,7 @@ fun ThemeStudioScreen(
     onSetWallpaperBlur: (Float) -> Unit,
     onSetAnimatedWallpaper: (Boolean) -> Unit,
     onSetAnimationStyle: (AnimationStyle) -> Unit,
+    onSetIconEffect: (BrowserIconEffect) -> Unit,
     onSetUiTextScale: (Float) -> Unit,
     onSetWebTextZoom: (Int) -> Unit,
     onSetTextStyleOption: (TextStyleOption) -> Unit,
@@ -568,6 +572,23 @@ fun ThemeStudioScreen(
 
                         HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
+                        Text(
+                            text = "Browser Icon Animation",
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = "${settings.iconEffect.label} — ${settings.iconEffect.subtitle}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 2.dp, bottom = 8.dp)
+                        )
+                        BrowserIconEffectPickerRow(
+                            currentEffect = settings.iconEffect,
+                            onSelect = onSetIconEffect
+                        )
+
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -856,8 +877,12 @@ private fun LiveThemePreviewCard(
                 Row(
                     modifier = Modifier.padding(14.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    AABrowseBrandMark(
+                        effect = settings.iconEffect,
+                        size = 36.dp
+                    )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "AA browse Live Preview",
@@ -866,7 +891,7 @@ private fun LiveThemePreviewCard(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "${settings.textStyleOption.label} • ${settings.animationStyle.label} • ${(settings.uiTextScale * 100).roundToInt()}%",
+                            text = "${settings.iconEffect.label} • ${settings.textStyleOption.label} • ${(settings.uiTextScale * 100).roundToInt()}%",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,

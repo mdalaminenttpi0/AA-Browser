@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.local.ShortcutEntity
 import com.example.data.prefs.BrowserSettings
+import com.example.ui.components.AABrowseBrandMark
 import com.example.ui.components.AddOrEditSpeedDialDialog
 import com.example.ui.components.FolderContentsDialog
 import com.example.ui.components.SpeedDialCircleAvatar
@@ -83,6 +84,7 @@ fun NewTabHomePage(
     onMoveShortcutOrder: (itemId: Long, delta: Int) -> Unit,
     onDeleteShortcut: (Long) -> Unit,
     onResetSpeedDials: () -> Unit,
+    onOpenIconEffects: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val semantic = LocalBrowserColors.current
@@ -185,7 +187,34 @@ fun NewTabHomePage(
                             }
                         }
                     } else {
-                        Spacer(modifier = Modifier.size(1.dp))
+                        Surface(
+                            onClick = onOpenIconEffects,
+                            color = Color(0x88111827),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.24f)),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("home_icon_effect_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(start = 6.dp, end = 10.dp, top = 4.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                AABrowseBrandMark(
+                                    effect = settings.iconEffect,
+                                    size = 26.dp,
+                                    seed = 7
+                                )
+                                Text(
+                                    text = settings.iconEffect.label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                    maxLines = 1
+                                )
+                            }
+                        }
                     }
 
                     IconButton(
@@ -339,7 +368,9 @@ fun NewTabHomePage(
                                             SpeedDialCircleAvatar(
                                                 item = entity,
                                                 folderChildren = children,
-                                                size = iconSize
+                                                size = iconSize,
+                                                iconEffect = settings.iconEffect,
+                                                effectSeed = entity.id.toInt()
                                             )
                                             if (editMode) {
                                                 Box(

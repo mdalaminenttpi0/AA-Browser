@@ -46,6 +46,15 @@ enum class AnimationStyle(val label: String, val subtitle: String) {
     SPRING("Expressive", "Bouncy springs & slide motion")
 }
 
+enum class BrowserIconEffect(val label: String, val subtitle: String) {
+    NORMAL("Normal", "Clean classic browser icons"),
+    FIRE("Blazing Fire", "Flickering flames & rising embers"),
+    RAIN("Rain", "Falling raindrops & splash ripples"),
+    SNOW("Snowfall", "Drifting snowflakes & frost glow"),
+    LIGHTNING("Storm", "Crackling electric lightning arcs"),
+    SPARKLE("Starlight", "Floating cosmic sparkles")
+}
+
 enum class TextStyleOption(val label: String, val sampleTag: String) {
     MODERN_SANS("Modern Sans", "Space Grotesk & Jakarta"),
     GEOMETRIC("Geometric", "Outfit Rounded"),
@@ -93,6 +102,7 @@ data class BrowserSettings(
     val wallpaperBlur: Float = 0f,
     val animatedWallpaper: Boolean = true,
     val animationStyle: AnimationStyle = AnimationStyle.SPRING,
+    val iconEffect: BrowserIconEffect = BrowserIconEffect.NORMAL,
     val uiTextScale: Float = 1.0f,
     val webTextZoom: Int = 100,
     val textStyleOption: TextStyleOption = TextStyleOption.MODERN_SANS,
@@ -133,6 +143,7 @@ class BrowserPreferencesRepository(private val context: Context) {
         val WALLPAPER_BLUR = floatPreferencesKey("wallpaper_blur")
         val ANIMATED_WALLPAPER = booleanPreferencesKey("animated_wallpaper")
         val ANIMATION_STYLE = stringPreferencesKey("animation_style")
+        val ICON_EFFECT = stringPreferencesKey("icon_effect")
         val UI_TEXT_SCALE = floatPreferencesKey("ui_text_scale")
         val WEB_TEXT_ZOOM = intPreferencesKey("web_text_zoom")
         val TEXT_STYLE_OPTION = stringPreferencesKey("text_style_option")
@@ -169,6 +180,8 @@ class BrowserPreferencesRepository(private val context: Context) {
             ?: WallpaperStyle.DEFAULT_HERO
         val animStyle = prefs[Keys.ANIMATION_STYLE]?.let { runCatching { AnimationStyle.valueOf(it) }.getOrNull() }
             ?: AnimationStyle.SPRING
+        val iconEffect = prefs[Keys.ICON_EFFECT]?.let { runCatching { BrowserIconEffect.valueOf(it) }.getOrNull() }
+            ?: BrowserIconEffect.NORMAL
         val textStyle = prefs[Keys.TEXT_STYLE_OPTION]?.let { runCatching { TextStyleOption.valueOf(it) }.getOrNull() }
             ?: TextStyleOption.MODERN_SANS
         val corners = prefs[Keys.CORNER_STYLE]?.let { runCatching { CornerStyle.valueOf(it) }.getOrNull() }
@@ -189,6 +202,7 @@ class BrowserPreferencesRepository(private val context: Context) {
             wallpaperBlur = clampWallpaperBlur(prefs[Keys.WALLPAPER_BLUR] ?: 0f),
             animatedWallpaper = prefs[Keys.ANIMATED_WALLPAPER] ?: true,
             animationStyle = animStyle,
+            iconEffect = iconEffect,
             uiTextScale = clampUiTextScale(prefs[Keys.UI_TEXT_SCALE] ?: 1.0f),
             webTextZoom = clampWebTextZoom(prefs[Keys.WEB_TEXT_ZOOM] ?: 100),
             textStyleOption = textStyle,
@@ -261,6 +275,10 @@ class BrowserPreferencesRepository(private val context: Context) {
 
     suspend fun setAnimationStyle(style: AnimationStyle) {
         context.browserDataStore.edit { it[Keys.ANIMATION_STYLE] = style.name }
+    }
+
+    suspend fun setIconEffect(effect: BrowserIconEffect) {
+        context.browserDataStore.edit { it[Keys.ICON_EFFECT] = effect.name }
     }
 
     suspend fun setUiTextScale(scale: Float) {
@@ -341,6 +359,7 @@ class BrowserPreferencesRepository(private val context: Context) {
             it[Keys.WALLPAPER_BLUR] = 0f
             it[Keys.ANIMATED_WALLPAPER] = true
             it[Keys.ANIMATION_STYLE] = AnimationStyle.SPRING.name
+            it[Keys.ICON_EFFECT] = BrowserIconEffect.NORMAL.name
             it[Keys.UI_TEXT_SCALE] = 1.0f
             it[Keys.WEB_TEXT_ZOOM] = 100
             it[Keys.TEXT_STYLE_OPTION] = TextStyleOption.MODERN_SANS.name

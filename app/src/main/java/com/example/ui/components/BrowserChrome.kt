@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddHome
 import androidx.compose.material.icons.rounded.AddToHomeScreen
 import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkAdd
@@ -138,6 +139,7 @@ import com.example.browser.computeVisibleTabStrip
 import com.example.data.local.BookmarkEntity
 import com.example.data.local.ExtensionEntity
 import com.example.data.local.HistoryEntity
+import com.example.data.prefs.BrowserIconEffect
 import com.example.data.prefs.BrowserSettings
 import com.example.data.prefs.SearchEngine
 import com.example.ui.theme.LocalBrowserColors
@@ -162,6 +164,7 @@ fun BrowserTopBar(
     isBookmarked: Boolean,
     activeDownloadCount: Int,
     focusTrigger: Int,
+    iconEffect: BrowserIconEffect = BrowserIconEffect.NORMAL,
     onSubmitInput: (String) -> Unit,
     onShieldClick: () -> Unit,
     onToggleBookmark: () -> Unit,
@@ -531,76 +534,94 @@ fun BrowserTopBar(
                                 Box(
                                     modifier = Modifier
                                         .minimumInteractiveComponentSize()
-                                        .size(26.dp)
-                                        .clip(CircleShape)
-                                        .background(
-                                            when {
-                                                activeTab.isIncognito -> semantic.privateAccent.copy(alpha = 0.22f)
-                                                !activeTab.isHome && shieldActive -> semantic.shieldGreen.copy(alpha = 0.16f)
-                                                else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
-                                            }
-                                        )
+                                        .size(28.dp)
                                         .clickable(onClick = onShieldClick)
                                         .testTag("shield_button"),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    if (activeTab.isHome && !activeTab.isIncognito) {
-                                        Text(
-                                            text = searchEngine.label.take(1).uppercase(),
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.ExtraBold,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = when {
-                                                activeTab.isIncognito -> Icons.Rounded.VisibilityOff
-                                                activeTab.isSecure && !isFocused -> Icons.Rounded.Shield
-                                                else -> Icons.Rounded.Shield
-                                            },
-                                            contentDescription = stringResource(R.string.cd_shield),
-                                            tint = when {
-                                                activeTab.isIncognito -> semantic.privateAccent
-                                                shieldActive -> semantic.shieldGreen
-                                                else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                            },
-                                            modifier = Modifier.size(14.dp)
-                                        )
+                                    BrowserIconEffectWrapper(
+                                        effect = iconEffect,
+                                        seed = 11,
+                                        modifier = Modifier.size(26.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .clip(CircleShape)
+                                                .background(
+                                                    when {
+                                                        activeTab.isIncognito -> semantic.privateAccent.copy(alpha = 0.22f)
+                                                        !activeTab.isHome && shieldActive -> semantic.shieldGreen.copy(alpha = 0.16f)
+                                                        else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                                                    }
+                                                ),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            if (activeTab.isHome && !activeTab.isIncognito) {
+                                                Text(
+                                                    text = searchEngine.label.take(1).uppercase(),
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.ExtraBold,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                            } else {
+                                                Icon(
+                                                    imageVector = when {
+                                                        activeTab.isIncognito -> Icons.Rounded.VisibilityOff
+                                                        activeTab.isSecure && !isFocused -> Icons.Rounded.Shield
+                                                        else -> Icons.Rounded.Shield
+                                                    },
+                                                    contentDescription = stringResource(R.string.cd_shield),
+                                                    tint = when {
+                                                        activeTab.isIncognito -> semantic.privateAccent
+                                                        shieldActive -> semantic.shieldGreen
+                                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                                    },
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             } else {
                                 // Compact status badge inside single-line pill so URL keeps maximum width
-                                Box(
-                                    modifier = Modifier
-                                        .size(18.dp)
-                                        .clip(CircleShape)
-                                        .background(
-                                            when {
-                                                activeTab.isIncognito -> semantic.privateAccent.copy(alpha = 0.22f)
-                                                !activeTab.isHome && shieldActive -> semantic.shieldGreen.copy(alpha = 0.16f)
-                                                else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
-                                            }
-                                        ),
-                                    contentAlignment = Alignment.Center
+                                BrowserIconEffectWrapper(
+                                    effect = iconEffect,
+                                    seed = 11,
+                                    modifier = Modifier.size(20.dp)
                                 ) {
-                                    if (activeTab.isHome && !activeTab.isIncognito) {
-                                        Text(
-                                            text = searchEngine.label.take(1).uppercase(),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.ExtraBold,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = if (activeTab.isIncognito) Icons.Rounded.VisibilityOff else Icons.Rounded.Shield,
-                                            contentDescription = null,
-                                            tint = when {
-                                                activeTab.isIncognito -> semantic.privateAccent
-                                                shieldActive -> semantic.shieldGreen
-                                                else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                            },
-                                            modifier = Modifier.size(11.dp)
-                                        )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(18.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                when {
+                                                    activeTab.isIncognito -> semantic.privateAccent.copy(alpha = 0.22f)
+                                                    !activeTab.isHome && shieldActive -> semantic.shieldGreen.copy(alpha = 0.16f)
+                                                    else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                                                }
+                                            ),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (activeTab.isHome && !activeTab.isIncognito) {
+                                            Text(
+                                                text = searchEngine.label.take(1).uppercase(),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = if (activeTab.isIncognito) Icons.Rounded.VisibilityOff else Icons.Rounded.Shield,
+                                                contentDescription = null,
+                                                tint = when {
+                                                    activeTab.isIncognito -> semantic.privateAccent
+                                                    shieldActive -> semantic.shieldGreen
+                                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                                },
+                                                modifier = Modifier.size(11.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1090,7 +1111,8 @@ data class BrowserMenuCallbacks(
     val onOpenDownloads: () -> Unit,
     val onToggleBottomToolbar: (Boolean) -> Unit,
     val onToggleSingleLineToolbar: (Boolean) -> Unit,
-    val onOpenDocumentReader: () -> Unit
+    val onOpenDocumentReader: () -> Unit,
+    val onOpenIconEffects: () -> Unit = {}
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1262,6 +1284,9 @@ fun BrowserMenuSheet(
                         callbacks.onOpenExtensionPopup(ext)
                     }
                 }
+            MenuItem(Icons.Rounded.AutoAwesome, "Browser icon animation (${settings.iconEffect.label})") {
+                onDismiss(); callbacks.onOpenIconEffects()
+            }
             MenuItem(Icons.Rounded.Palette, "Theme Studio (Wallpaper, Fonts & Animations)") {
                 onDismiss(); callbacks.onOpenThemeStudio()
             }

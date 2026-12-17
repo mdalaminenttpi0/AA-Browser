@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -67,6 +68,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.example.data.local.ShortcutEntity
+import com.example.data.prefs.BrowserIconEffect
 import kotlin.math.absoluteValue
 
 val SPEED_DIAL_SWATCHES: List<Long> = listOf(
@@ -115,67 +117,75 @@ fun resolveDialMonogram(title: String, url: String): String {
 fun SpeedDialCircleAvatar(
     item: ShortcutEntity,
     folderChildren: List<ShortcutEntity>,
-    size: Dp = 50.dp
+    size: Dp = 50.dp,
+    iconEffect: BrowserIconEffect = BrowserIconEffect.NORMAL,
+    effectSeed: Int = item.id.toInt()
 ) {
-    if (item.isFolder) {
-        Box(
-            modifier = Modifier
-                .size(size)
-                .clip(CircleShape)
-                .background(Color(0x991E293B))
-                .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
-                .padding(7.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            val preview = folderChildren.take(4)
-            if (preview.isEmpty()) {
-                Icon(
-                    imageVector = Icons.Rounded.Folder,
-                    contentDescription = null,
-                    tint = Color.White.copy(alpha = 0.85f),
-                    modifier = Modifier.size(size * 0.44f)
-                )
-            } else {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                        MiniSiteDot(preview.getOrNull(0), size * 0.30f)
-                        MiniSiteDot(preview.getOrNull(1), size * 0.30f)
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                        MiniSiteDot(preview.getOrNull(2), size * 0.30f)
-                        MiniSiteDot(preview.getOrNull(3), size * 0.30f)
+    BrowserIconEffectWrapper(
+        effect = iconEffect,
+        seed = effectSeed,
+        modifier = Modifier.size(size)
+    ) {
+        if (item.isFolder) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(CircleShape)
+                    .background(Color(0x991E293B))
+                    .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+                    .padding(7.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                val preview = folderChildren.take(4)
+                if (preview.isEmpty()) {
+                    Icon(
+                        imageVector = Icons.Rounded.Folder,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.size(size * 0.44f)
+                    )
+                } else {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                            MiniSiteDot(preview.getOrNull(0), size * 0.30f)
+                            MiniSiteDot(preview.getOrNull(1), size * 0.30f)
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                            MiniSiteDot(preview.getOrNull(2), size * 0.30f)
+                            MiniSiteDot(preview.getOrNull(3), size * 0.30f)
+                        }
                     }
                 }
             }
-        }
-    } else {
-        val bg = resolveDialColor(item)
-        val glyph = resolveDialGlyph(item.url)
-        Box(
-            modifier = Modifier
-                .size(size)
-                .clip(CircleShape)
-                .background(bg)
-                .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape),
-            contentAlignment = Alignment.Center
-        ) {
-            if (glyph != null) {
-                Icon(
-                    imageVector = glyph,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(size * 0.48f)
-                )
-            } else {
-                Text(
-                    text = resolveDialMonogram(item.title, item.url),
-                    color = Color.White,
-                    fontSize = (size.value * 0.40f).sp,
-                    fontWeight = FontWeight.Bold
-                )
+        } else {
+            val bg = resolveDialColor(item)
+            val glyph = resolveDialGlyph(item.url)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(CircleShape)
+                    .background(bg)
+                    .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                if (glyph != null) {
+                    Icon(
+                        imageVector = glyph,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(size * 0.48f)
+                    )
+                } else {
+                    Text(
+                        text = resolveDialMonogram(item.title, item.url),
+                        color = Color.White,
+                        fontSize = (size.value * 0.40f).sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
     }

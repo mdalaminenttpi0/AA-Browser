@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import com.example.browser.DnsLookupResult
 import com.example.browser.DnsResolver
 import com.example.browser.TtsUiState
+import com.example.data.prefs.BrowserIconEffect
 import com.example.data.prefs.DnsProvider
 import com.example.ui.theme.LocalBrowserColors
 import kotlinx.coroutines.launch
@@ -276,16 +277,16 @@ fun ImportCookiesDialog(
 @Composable
 fun AboutBrowserDialog(
     totalAdsBlocked: Long,
+    iconEffect: BrowserIconEffect = BrowserIconEffect.NORMAL,
     onDismiss: () -> Unit
 ) {
     val semantic = LocalBrowserColors.current
     AlertDialog(
         onDismissRequest = onDismiss,
         icon = {
-            Icon(
-                imageVector = Icons.Rounded.Shield,
-                contentDescription = null,
-                tint = semantic.shieldGreen
+            AABrowseBrandMark(
+                effect = iconEffect,
+                size = 48.dp
             )
         },
         title = { Text("AA browse") },

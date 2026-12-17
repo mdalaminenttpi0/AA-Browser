@@ -9,6 +9,7 @@ import com.example.data.local.BookmarkEntity
 import com.example.data.local.CustomAdRuleEntity
 import com.example.data.local.HistoryEntity
 import com.example.data.prefs.AnimationStyle
+import com.example.data.prefs.BrowserIconEffect
 import com.example.data.prefs.BrowserSettings
 import com.example.data.prefs.CornerStyle
 import com.example.data.prefs.TextStyleOption
@@ -214,6 +215,19 @@ class BrowserLogicTest {
         assertTrue(defaults.showNavForward)
         assertTrue(defaults.showNavHome)
         assertTrue(defaults.showNavDownload)
+        assertEquals(BrowserIconEffect.NORMAL, defaults.iconEffect)
+        assertTrue(
+            BrowserIconEffect.entries.containsAll(
+                listOf(
+                    BrowserIconEffect.NORMAL,
+                    BrowserIconEffect.FIRE,
+                    BrowserIconEffect.RAIN,
+                    BrowserIconEffect.SNOW,
+                    BrowserIconEffect.LIGHTNING,
+                    BrowserIconEffect.SPARKLE
+                )
+            )
+        )
 
         assertEquals(0.85f, clampUiTextScale(0.2f), 0.001f)
         assertEquals(1.35f, clampUiTextScale(2.5f), 0.001f)
@@ -335,5 +349,26 @@ class BrowserLogicTest {
         assertEquals(8, clampedEnd.visibleTabs.size)
         assertEquals(7, clampedEnd.overflowCount)
         assertTrue(clampedEnd.visibleTabs.any { it.id == "t15" })
+    }
+
+    @Test
+    fun transparentIntro_computeAdaptiveVideoNdcScale_adaptsAcrossAspectRatios() {
+        val portraitFill = com.example.ui.components.computeAdaptiveVideoNdcScale(
+            viewWidth = 1080,
+            viewHeight = 2000,
+            videoWidth = 1080,
+            videoHeight = 1920
+        )
+        assertEquals(1.0416666f, portraitFill.scaleX, 0.001f)
+        assertEquals(1.0f, portraitFill.scaleY, 0.001f)
+
+        val landscapeFit = com.example.ui.components.computeAdaptiveVideoNdcScale(
+            viewWidth = 2400,
+            viewHeight = 1080,
+            videoWidth = 1080,
+            videoHeight = 1920
+        )
+        assertEquals(0.253125f, landscapeFit.scaleX, 0.001f)
+        assertEquals(1.0f, landscapeFit.scaleY, 0.001f)
     }
 }

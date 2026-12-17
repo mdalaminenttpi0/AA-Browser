@@ -28,6 +28,7 @@ import com.example.data.local.TabEntity
 import com.example.data.local.UserscriptEntity
 import com.example.extensions.ChromeExtensionManager
 import com.example.data.prefs.AnimationStyle
+import com.example.data.prefs.BrowserIconEffect
 import com.example.data.prefs.BrowserSettings
 import com.example.data.prefs.CornerStyle
 import com.example.data.prefs.DnsProvider
@@ -1496,6 +1497,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun setWallpaperBlur(blur: Float) = viewModelScope.launch { prefsRepo.setWallpaperBlur(blur) }
     fun setAnimatedWallpaper(enabled: Boolean) = viewModelScope.launch { prefsRepo.setAnimatedWallpaper(enabled) }
     fun setAnimationStyle(style: AnimationStyle) = viewModelScope.launch { prefsRepo.setAnimationStyle(style) }
+    fun setIconEffect(effect: BrowserIconEffect) = viewModelScope.launch { prefsRepo.setIconEffect(effect) }
     fun setUiTextScale(scale: Float) = viewModelScope.launch { prefsRepo.setUiTextScale(scale) }
     fun setWebTextZoom(zoom: Int) = viewModelScope.launch { prefsRepo.setWebTextZoom(zoom) }
     fun setTextStyleOption(option: TextStyleOption) = viewModelScope.launch { prefsRepo.setTextStyleOption(option) }

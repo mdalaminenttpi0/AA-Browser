@@ -76,6 +76,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -116,6 +117,7 @@ import com.example.data.prefs.AnimationStyle
 import com.example.data.prefs.ThemeMode
 import com.example.extensions.ChromeExtensionManager
 import com.example.ui.components.AboutBrowserDialog
+import com.example.ui.components.BrowserIconEffectSelectorSheet
 import com.example.ui.components.BrowserMenuCallbacks
 import com.example.ui.components.BrowserMenuSheet
 import com.example.ui.components.BrowserTopBar
@@ -125,9 +127,11 @@ import com.example.ui.components.FindInPageBar
 import com.example.ui.components.GrabberAndResourcesSheet
 import com.example.ui.components.ImportCookiesDialog
 import com.example.ui.components.LaunchIntroOverlay
+import com.example.ui.components.LocalIconEffectPhase
 import com.example.ui.components.PrivacyShieldSheet
 import com.example.ui.components.TranslatePageDialog
 import com.example.ui.components.TtsMiniPlayerBar
+import com.example.ui.components.rememberSharedIconEffectPhase
 import com.example.ui.screens.AdblockFiltersScreen
 import com.example.ui.screens.DocumentReaderScreen
 import com.example.ui.screens.DownloadsScreen
@@ -236,6 +240,7 @@ fun AABrowseApp(
     var showCookiesDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
     var showClearDataDialog by remember { mutableStateOf(false) }
+    var showIconEffectSheet by remember { mutableStateOf(false) }
     var pendingExternalSource by remember { mutableStateOf(false) }
     var activeExtensionPopup by remember { mutableStateOf<Pair<ExtensionEntity, Boolean>?>(null) }
 
@@ -375,8 +380,10 @@ fun AABrowseApp(
 
     AABrowseTheme(
         settings = settings,
-        forceDarkSystemBars = showLaunchIntro && !isInPictureInPictureMode
+        forceDarkSystemBars = false
     ) {
+        val sharedIconEffectPhase = rememberSharedIconEffectPhase(settings.iconEffect)
+        CompositionLocalProvider(LocalIconEffectPhase provides sharedIconEffectPhase) {
         val isDarkTheme = LocalBrowserColors.current.isDark
 
         // Handle hardware back while launch intro video is playing
@@ -556,7 +563,8 @@ fun AABrowseApp(
                 onOpenDownloads = { viewModel.navigateTo(BrowserDestination.DOWNLOADS) },
                 onToggleBottomToolbar = viewModel::setBottomAddressBar,
                 onToggleSingleLineToolbar = viewModel::setSingleLineToolbar,
-                onOpenDocumentReader = { viewModel.openDocumentReaderEmpty() }
+                onOpenDocumentReader = { viewModel.openDocumentReaderEmpty() },
+                onOpenIconEffects = { showIconEffectSheet = true }
             )
         }
 
@@ -612,6 +620,7 @@ fun AABrowseApp(
                                             isBookmarked = isBookmarked,
                                             activeDownloadCount = activeDownloadCount,
                                             focusTrigger = omniboxFocusTrigger,
+                                            iconEffect = settings.iconEffect,
                                             onSubmitInput = { viewModel.submitOmniboxInput(it) },
                                             onShieldClick = { showShieldSheet = true },
                                             onToggleBookmark = { viewModel.toggleBookmarkForCurrentTab() },
@@ -795,7 +804,8 @@ fun AABrowseApp(
                                                 onUpdateShortcut = viewModel::updateShortcutItem,
                                                 onMoveShortcutOrder = viewModel::moveShortcutOrder,
                                                 onDeleteShortcut = viewModel::deleteShortcut,
-                                                onResetSpeedDials = viewModel::resetDefaultSpeedDials
+                                                onResetSpeedDials = viewModel::resetDefaultSpeedDials,
+                                                onOpenIconEffects = { showIconEffectSheet = true }
                                             )
                                         } else if (activeTab.hasRenderCrash) {
                                             Box(
@@ -1069,6 +1079,7 @@ fun AABrowseApp(
                                 onSetShowNavForward = viewModel::setShowNavForward,
                                 onSetShowNavHome = viewModel::setShowNavHome,
                                 onSetShowNavDownload = viewModel::setShowNavDownload,
+                                onSetIconEffect = viewModel::setIconEffect,
                                 onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
                             )
                         }
@@ -1207,6 +1218,7 @@ fun AABrowseApp(
                                 onSetWallpaperBlur = viewModel::setWallpaperBlur,
                                 onSetAnimatedWallpaper = viewModel::setAnimatedWallpaper,
                                 onSetAnimationStyle = viewModel::setAnimationStyle,
+                                onSetIconEffect = viewModel::setIconEffect,
                                 onSetUiTextScale = viewModel::setUiTextScale,
                                 onSetWebTextZoom = viewModel::setWebTextZoom,
                                 onSetTextStyleOption = viewModel::setTextStyleOption,
@@ -1353,7 +1365,16 @@ fun AABrowseApp(
         if (showAboutDialog) {
             AboutBrowserDialog(
                 totalAdsBlocked = settings.totalAdsBlocked,
+                iconEffect = settings.iconEffect,
                 onDismiss = { showAboutDialog = false }
+            )
+        }
+
+        if (showIconEffectSheet) {
+            BrowserIconEffectSelectorSheet(
+                currentEffect = settings.iconEffect,
+                onSelect = viewModel::setIconEffect,
+                onDismiss = { showIconEffectSheet = false }
             )
         }
 
@@ -1508,6 +1529,7 @@ fun AABrowseApp(
                     }
                 }
             )
+        }
         }
     }
 }

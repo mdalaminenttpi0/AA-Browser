@@ -64,9 +64,11 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.prefs.BrowserIconEffect
 import com.example.data.prefs.BrowserSettings
 import com.example.data.prefs.SearchEngine
 import com.example.data.prefs.ThemeMode
+import com.example.ui.components.BrowserIconEffectPickerRow
 import com.example.ui.theme.LocalBrowserColors
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -89,6 +91,7 @@ fun SettingsScreen(
     onSetShowNavForward: (Boolean) -> Unit,
     onSetShowNavHome: (Boolean) -> Unit,
     onSetShowNavDownload: (Boolean) -> Unit,
+    onSetIconEffect: (BrowserIconEffect) -> Unit,
     onBack: () -> Unit
 ) {
     BackHandler(onBack = onBack)
@@ -288,6 +291,23 @@ fun SettingsScreen(
                                     .testTag("settings_nav_chip_download")
                             )
                         }
+
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+                        Text(
+                            text = "Browser Icon Animation",
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = "${settings.iconEffect.label} — ${settings.iconEffect.subtitle}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 2.dp, bottom = 8.dp)
+                        )
+                        BrowserIconEffectPickerRow(
+                            currentEffect = settings.iconEffect,
+                            onSelect = onSetIconEffect
+                        )
 
                         HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
