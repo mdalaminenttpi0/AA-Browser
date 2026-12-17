@@ -370,6 +370,11 @@ private class PullToRefreshWebContainer(context: Context) : FrameLayout(context)
         }
         return super.onTouchEvent(ev)
     }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        return true
+    }
 }
 
 private class AABrowseJsBridge(
@@ -580,7 +585,7 @@ fun BrowserWebViewHost(
                                 latestSiteSettings.firstOrNull { it.host.equals(host, ignoreCase = true) }
                             }
                             val allowlisted = currentSettings.allowlistedHosts +
-                                if (siteOverride?.allowAds == true && pageHost != null) setOf(pageHost) else emptySet()
+                                if (siteOverride?.allowAds == true) setOf(pageHost) else emptySet()
 
                             val blockReason = adBlockEngine.shouldBlock(
                                 requestUrl = reqUrl,

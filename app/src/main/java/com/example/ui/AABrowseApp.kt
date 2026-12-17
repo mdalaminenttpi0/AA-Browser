@@ -48,12 +48,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Login
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.HideImage
 import androidx.compose.material.icons.rounded.Key
-import androidx.compose.material.icons.rounded.Login
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -957,7 +957,7 @@ fun AABrowseApp(
                                                     modifier = Modifier.testTag("autofill_fill_now_button")
                                                 ) {
                                                     Icon(
-                                                        imageVector = Icons.Rounded.Login,
+                                                        imageVector = Icons.AutoMirrored.Rounded.Login,
                                                         contentDescription = null,
                                                         modifier = Modifier.size(16.dp)
                                                     )
