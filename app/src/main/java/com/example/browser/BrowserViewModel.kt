@@ -1,6 +1,9 @@
 package com.example.browser
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.webkit.CookieManager
@@ -43,12 +46,16 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import java.io.File
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 
 sealed interface WebViewCommand {
     data class LoadUrl(val tabId: String, val url: String) : WebViewCommand
@@ -68,6 +75,7 @@ sealed interface WebViewCommand {
     data class ForceVideoFullscreen(val tabId: String) : WebViewCommand
     data class ToggleElementPicker(val tabId: String, val active: Boolean) : WebViewCommand
     data class SetTabMuted(val tabId: String, val muted: Boolean) : WebViewCommand
+    data class SetBackgroundPlay(val activeTabId: String, val enabled: Boolean) : WebViewCommand
     data class AutofillLogin(val tabId: String, val username: String, val password: String) : WebViewCommand
     data class DispatchExtensionMessage(val tabId: String, val extId: String, val messageJson: String) : WebViewCommand
     data object ClearAllWebData : WebViewCommand
@@ -77,6 +85,14 @@ data class PageSourceData(
     val title: String,
     val url: String,
     val html: String
+)
+
+data class PendingCredentialPrompt(
+    val host: String,
+    val url: String,
+    val username: String,
+    val password: String,
+    val existingCredentialId: Long? = null
 )
 
 class BrowserViewModel(application: Application) : AndroidViewModel(application) {
@@ -193,13 +209,38 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _readerArticle = MutableStateFlow<ReaderArticle?>(null)
     val readerArticle: StateFlow<ReaderArticle?> = _readerArticle.asStateFlow()
 
+    private val _documentReaderState = MutableStateFlow<DocumentReaderState>(DocumentReaderState.Idle)
+    val documentReaderState: StateFlow<DocumentReaderState> = _documentReaderState.asStateFlow()
+
+    private val _pendingCredentialPrompt = MutableStateFlow<PendingCredentialPrompt?>(null)
+    val pendingCredentialPrompt: StateFlow<PendingCredentialPrompt?> = _pendingCredentialPrompt.asStateFlow()
+
+    private val _loginFormTabIds = MutableStateFlow<Set<String>>(emptySet())
+    val loginFormTabIds: StateFlow<Set<String>> = _loginFormTabIds.asStateFlow()
+
+    private val initialBlankTabId = _tabs.value.first().id
     private var downloadPollerJob: Job? = null
+    private val activeDownloadJobs = ConcurrentHashMap<Long, Job>()
     private var lastRecordedHistoryUrl: Pair<String, String>? = null
 
     init {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.pauseInterruptedInAppDownloads()
+        }
         restoreTabs()
+        ensureDefaultSpeedDialsSeeded()
         startDownloadPollingIfNeeded()
         observeDownloadsForPolling()
+    }
+
+    private fun ensureDefaultSpeedDialsSeeded() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val currentSettings = prefsRepo.settingsFlow.first()
+            if (!currentSettings.speedDialSeeded) {
+                repository.seedDefaultSpeedDialsIfEmpty()
+                prefsRepo.setSpeedDialSeeded(true)
+            }
+        }
     }
 
     override fun onCleared() {
@@ -220,9 +261,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         lastAccessedAt = it.lastAccessedAt
                     )
                 }
-                _tabs.value = restored
-                _activeTabId.value = restored.maxByOrNull { it.lastAccessedAt }?.id
-                    ?: restored.first().id
+                val current = _tabs.value
+                val startupAddedTabs = current.filter { tab ->
+                    tab.id != initialBlankTabId || !tab.isHome || tab.isLoading
+                }
+                val merged = (restored + startupAddedTabs).distinctBy { it.id }
+                _tabs.value = merged
+                if (startupAddedTabs.isEmpty()) {
+                    _activeTabId.value = restored.maxByOrNull { it.lastAccessedAt }?.id
+                        ?: restored.first().id
+                }
             }
         }
     }
@@ -363,6 +411,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             _tabClosedEvents.tryEmit(closedTab.title.ifBlank { closedTab.displayHost })
         }
 
+        _loginFormTabIds.update { it - tabId }
         _webViewCommands.tryEmit(WebViewCommand.DestroyTab(tabId))
         val remaining = currentList.filterNot { it.id == tabId }
         if (remaining.isEmpty()) {
@@ -401,6 +450,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun closeAllTabs(incognitoOnly: Boolean = false) {
         val toDestroy = if (incognitoOnly) _tabs.value.filter { it.isIncognito } else _tabs.value
+        _loginFormTabIds.update { it - toDestroy.map { tab -> tab.id }.toSet() }
         toDestroy.forEach { _webViewCommands.tryEmit(WebViewCommand.DestroyTab(it.id)) }
 
         val remaining = if (incognitoOnly) _tabs.value.filterNot { it.isIncognito } else emptyList()
@@ -419,6 +469,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun goHome() {
         val tab = currentTab()
+        _loginFormTabIds.update { it - tab.id }
         _webViewCommands.tryEmit(WebViewCommand.DestroyTab(tab.id))
         updateTab(tab.id) {
             it.copy(
@@ -494,6 +545,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     // WebView callbacks
     fun onPageStarted(tabId: String, url: String, canGoBack: Boolean, canGoForward: Boolean) {
+        _loginFormTabIds.update { it - tabId }
         updateTab(tabId) {
             val urlChanged = it.url != url
             it.copy(
@@ -619,18 +671,82 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun addCustomShortcut(title: String, rawUrl: String) {
+    fun addCustomShortcut(
+        title: String,
+        rawUrl: String,
+        parentFolderId: Long? = null,
+        colorArgb: Long = 0L
+    ) {
         val resolved = resolveInputToUrl(rawUrl, settings.value.searchEngine)
         if (resolved == HOME_URL) return
-        val cleanTitle = title.trim().ifBlank { resolved }
+        val cleanTitle = title.trim().ifBlank {
+            runCatching { Uri.parse(resolved).host?.removePrefix("www.") }.getOrNull() ?: resolved
+        }
         viewModelScope.launch(Dispatchers.IO) {
-            repository.addShortcut(title = cleanTitle, url = resolved)
-            _snackbarMessages.tryEmit("Added shortcut \"$cleanTitle\"")
+            repository.addShortcut(
+                title = cleanTitle,
+                url = resolved,
+                parentFolderId = parentFolderId,
+                colorArgb = colorArgb
+            )
+            _snackbarMessages.tryEmit("Added \"$cleanTitle\" to Speed Dial")
+        }
+    }
+
+    fun createSpeedDialFolder(title: String, colorArgb: Long = 0L) {
+        val cleanTitle = title.trim().ifBlank { "Folder" }
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.createSpeedDialFolder(title = cleanTitle, colorArgb = colorArgb)
+            _snackbarMessages.tryEmit("Created folder \"$cleanTitle\"")
+        }
+    }
+
+    fun updateShortcutItem(
+        item: ShortcutEntity,
+        newTitle: String,
+        newRawUrl: String,
+        newParentFolderId: Long?,
+        newColorArgb: Long
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val resolvedUrl = if (item.isFolder) {
+                ""
+            } else {
+                val candidate = resolveInputToUrl(newRawUrl, settings.value.searchEngine)
+                if (candidate == HOME_URL) item.url else candidate
+            }
+            val cleanTitle = newTitle.trim().ifBlank { item.title }
+            repository.updateShortcut(
+                item.copy(
+                    title = cleanTitle,
+                    url = resolvedUrl,
+                    parentFolderId = if (item.isFolder) null else newParentFolderId,
+                    colorArgb = newColorArgb
+                )
+            )
+            _snackbarMessages.tryEmit("Updated \"$cleanTitle\"")
+        }
+    }
+
+    fun moveShortcutOrder(itemId: Long, delta: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.moveShortcutOrder(itemId, delta)
+        }
+    }
+
+    fun resetDefaultSpeedDials() {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.resetDefaultSpeedDials()
+            prefsRepo.setSpeedDialSeeded(true)
+            _snackbarMessages.tryEmit("Speed Dial reset to defaults")
         }
     }
 
     fun deleteShortcut(id: Long) {
-        viewModelScope.launch(Dispatchers.IO) { repository.deleteShortcut(id) }
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.deleteShortcut(id)
+            _snackbarMessages.tryEmit("Removed from Speed Dial")
+        }
     }
 
     fun deleteBookmark(id: Long) {
@@ -816,6 +932,69 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(Dispatchers.IO) { repository.deleteCredential(id) }
     }
 
+    fun onLoginFormPresence(tabId: String, hasPasswordField: Boolean) {
+        _loginFormTabIds.update { set ->
+            if (hasPasswordField) set + tabId else set - tabId
+        }
+    }
+
+    fun onLoginSubmitted(tabId: String, pageUrl: String, username: String, password: String) {
+        val tab = _tabs.value.firstOrNull { it.id == tabId }
+        if (tab?.isIncognito == true) return
+        if (password.isBlank()) return
+        if (!pageUrl.startsWith("http://", true) && !pageUrl.startsWith("https://", true)) return
+
+        val host = runCatching { Uri.parse(pageUrl).host?.lowercase()?.removePrefix("www.") }.getOrNull()
+            ?: return
+        if (host.isBlank()) return
+        val cleanUser = username.trim()
+
+        val existing = credentials.value.firstOrNull {
+            it.host.equals(host, ignoreCase = true) && it.username == cleanUser
+        }
+        if (existing != null && existing.password == password) {
+            return
+        }
+
+        _pendingCredentialPrompt.value = PendingCredentialPrompt(
+            host = host,
+            url = pageUrl,
+            username = cleanUser,
+            password = password,
+            existingCredentialId = existing?.id
+        )
+    }
+
+    fun confirmSavePendingCredential(editedHost: String, editedUsername: String, editedPassword: String) {
+        val prompt = _pendingCredentialPrompt.value ?: return
+        val cleanHost = editedHost.trim().lowercase().removePrefix("www.")
+        val cleanUser = editedUsername.trim()
+        if (cleanHost.isBlank() || cleanUser.isBlank() || editedPassword.isBlank()) {
+            _pendingCredentialPrompt.value = null
+            return
+        }
+        val entity = SavedCredentialEntity(
+            id = prompt.existingCredentialId ?: 0L,
+            host = cleanHost,
+            url = prompt.url,
+            username = cleanUser,
+            password = editedPassword,
+            updatedAt = System.currentTimeMillis()
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.saveCredential(entity)
+        }
+        _pendingCredentialPrompt.value = null
+        _snackbarMessages.tryEmit(
+            if (prompt.existingCredentialId != null) "Updated password for $cleanHost"
+            else "Saved login for $cleanHost"
+        )
+    }
+
+    fun dismissPendingCredential() {
+        _pendingCredentialPrompt.value = null
+    }
+
     fun autofillCredentialInActiveTab(credential: SavedCredentialEntity) {
         val tab = currentTab()
         if (tab.isHome) {
@@ -827,6 +1006,44 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             WebViewCommand.AutofillLogin(tab.id, credential.username, credential.password)
         )
         _snackbarMessages.tryEmit("Filled credentials for ${credential.host}")
+    }
+
+    // Document Reader (PDF, Word, Excel, PowerPoint)
+    fun openDocumentUri(uri: Uri, mimeType: String? = null, nameHint: String? = null) {
+        val displayTitle = nameHint?.takeIf { it.isNotBlank() }
+            ?: DocumentParser.resolveDisplayName(app, uri)
+        _documentReaderState.value = DocumentReaderState.Loading(displayTitle)
+        _destination.value = BrowserDestination.DOCUMENT_READER
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val resolvedMime = mimeType?.takeIf { it.isNotBlank() }
+                ?: app.contentResolver.getType(uri)
+                ?: "*/*"
+            val parsed = DocumentParser.parseUri(
+                context = app,
+                uri = uri,
+                mimeTypeHint = resolvedMime,
+                nameHint = displayTitle
+            )
+            parsed.onSuccess { doc ->
+                _documentReaderState.value = DocumentReaderState.Ready(
+                    document = doc,
+                    sourceUri = uri,
+                    mimeType = resolvedMime
+                )
+            }.onFailure { err ->
+                _documentReaderState.value = DocumentReaderState.Error(
+                    title = displayTitle,
+                    message = err.localizedMessage ?: "Unsupported or corrupted document",
+                    sourceUri = uri,
+                    mimeType = resolvedMime
+                )
+            }
+        }
+    }
+
+    fun openDocumentReaderEmpty() {
+        _destination.value = BrowserDestination.DOCUMENT_READER
     }
 
     fun addCustomAdRule(pattern: String, isWhitelist: Boolean) {
@@ -940,17 +1157,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         contentDisposition: String? = null,
         mimeType: String? = null
     ) {
-        val result = BrowserDownloadHelper.enqueueDownload(
+        val result = BrowserDownloadHelper.prepareDownloadEntity(
             context = app,
             url = url,
-            userAgent = userAgent,
             contentDisposition = contentDisposition,
             mimeType = mimeType
         )
         result.onSuccess { entity ->
             viewModelScope.launch(Dispatchers.IO) {
-                repository.insertDownload(entity)
-                startDownloadPollingIfNeeded()
+                val id = repository.insertDownload(entity)
+                launchInAppDownload(
+                    downloadId = id,
+                    entity = entity.copy(id = id),
+                    userAgent = userAgent
+                )
             }
             _snackbarMessages.tryEmit("Downloading ${entity.fileName}")
         }.onFailure { err ->
@@ -958,15 +1178,168 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun retryDownload(item: DownloadEntity) {
-        BrowserDownloadHelper.removeSystemDownload(app, item.systemDownloadId)
-        viewModelScope.launch(Dispatchers.IO) { repository.deleteDownload(item.id) }
-        startDownload(url = item.url, mimeType = item.mimeType)
+    private fun launchInAppDownload(
+        downloadId: Long,
+        entity: DownloadEntity,
+        userAgent: String?
+    ) {
+        activeDownloadJobs[downloadId]?.cancel()
+        val job = viewModelScope.launch(Dispatchers.IO) {
+            val targetFile = BrowserDownloadHelper.resolveLocalFile(app, entity)
+                ?: File(
+                    BrowserDownloadHelper.downloadsDir(app),
+                    BrowserDownloadHelper.sanitizeFileName(entity.fileName)
+                )
+            val fileUri = Uri.fromFile(targetFile).toString()
+            repository.updateDownloadProgress(
+                id = downloadId,
+                downloadedBytes = if (targetFile.exists()) targetFile.length() else entity.downloadedBytes,
+                totalBytes = entity.totalBytes,
+                status = DownloadStatus.RUNNING.name,
+                localUri = fileUri
+            )
+
+            val outcome = BrowserDownloadHelper.downloadWithResume(
+                context = app,
+                url = entity.url,
+                targetFile = targetFile,
+                userAgent = userAgent,
+                onProgress = { downloaded, total ->
+                    repository.updateDownloadProgress(
+                        id = downloadId,
+                        downloadedBytes = downloaded,
+                        totalBytes = total,
+                        status = DownloadStatus.RUNNING.name,
+                        localUri = fileUri
+                    )
+                },
+                onPaused = { savedBytes, total ->
+                    repository.updateDownloadProgress(
+                        id = downloadId,
+                        downloadedBytes = savedBytes,
+                        totalBytes = if (total > 0L) total else entity.totalBytes,
+                        status = DownloadStatus.PAUSED.name,
+                        localUri = fileUri
+                    )
+                }
+            )
+
+            outcome.onSuccess { (finalBytes, finalTotal) ->
+                repository.updateDownloadProgress(
+                    id = downloadId,
+                    downloadedBytes = finalBytes,
+                    totalBytes = finalTotal,
+                    status = DownloadStatus.SUCCESSFUL.name,
+                    localUri = fileUri
+                )
+                val latestName = repository.getDownloadByIdOnce(downloadId)?.fileName ?: targetFile.name
+                _snackbarMessages.tryEmit("Downloaded $latestName")
+            }.onFailure { err ->
+                if (err !is CancellationException) {
+                    val savedBytes = if (targetFile.exists()) targetFile.length() else entity.downloadedBytes
+                    repository.updateDownloadProgress(
+                        id = downloadId,
+                        downloadedBytes = savedBytes,
+                        totalBytes = entity.totalBytes,
+                        status = DownloadStatus.FAILED.name,
+                        localUri = fileUri
+                    )
+                    _snackbarMessages.tryEmit("Download paused/failed: ${err.localizedMessage ?: "Network error"}")
+                }
+            }
+        }
+        activeDownloadJobs[downloadId] = job
+        job.invokeOnCompletion {
+            activeDownloadJobs.remove(downloadId, job)
+        }
+    }
+
+    fun pauseDownload(item: DownloadEntity) {
+        if (item.systemDownloadId > 0L) {
+            BrowserDownloadHelper.removeSystemDownload(app, item.systemDownloadId)
+            viewModelScope.launch(Dispatchers.IO) {
+                repository.updateDownloadProgress(
+                    id = item.id,
+                    downloadedBytes = item.downloadedBytes,
+                    totalBytes = item.totalBytes,
+                    status = DownloadStatus.PAUSED.name,
+                    localUri = item.localUri
+                )
+            }
+            _snackbarMessages.tryEmit("Paused ${item.fileName}")
+            return
+        }
+        activeDownloadJobs.remove(item.id)?.cancel()
+        viewModelScope.launch(Dispatchers.IO) {
+            val latest = repository.getDownloadByIdOnce(item.id) ?: item
+            val fileLen = BrowserDownloadHelper.resolveLocalFile(app, latest)?.length() ?: latest.downloadedBytes
+            repository.updateDownloadProgress(
+                id = latest.id,
+                downloadedBytes = fileLen,
+                totalBytes = latest.totalBytes,
+                status = DownloadStatus.PAUSED.name,
+                localUri = latest.localUri
+            )
+        }
+        _snackbarMessages.tryEmit("Paused ${item.fileName}")
+    }
+
+    fun resumeDownload(item: DownloadEntity) {
+        if (item.systemDownloadId > 0L) {
+            BrowserDownloadHelper.removeSystemDownload(app, item.systemDownloadId)
+            viewModelScope.launch(Dispatchers.IO) { repository.deleteDownload(item.id) }
+            startDownload(url = item.url, mimeType = item.mimeType)
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val latest = repository.getDownloadByIdOnce(item.id) ?: item
+            launchInAppDownload(
+                downloadId = latest.id,
+                entity = latest,
+                userAgent = null
+            )
+        }
+        _snackbarMessages.tryEmit("Resuming ${item.fileName}")
+    }
+
+    fun retryDownload(item: DownloadEntity) = resumeDownload(item)
+
+    fun renameDownload(item: DownloadEntity, newName: String) {
+        val trimmed = newName.trim()
+        if (trimmed.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val runningJob = activeDownloadJobs.remove(item.id)
+            val wasRunning = runningJob?.isActive == true
+            if (wasRunning) {
+                runningJob?.cancelAndJoin()
+            }
+            val latest = repository.getDownloadByIdOnce(item.id) ?: item
+            val (finalName, finalUri) = BrowserDownloadHelper.renameDownloadFile(app, latest, trimmed)
+            repository.updateDownloadFileNameAndUri(latest.id, finalName, finalUri)
+            _snackbarMessages.tryEmit("Renamed to $finalName")
+            if (wasRunning) {
+                val updated = repository.getDownloadByIdOnce(latest.id) ?: latest.copy(
+                    fileName = finalName,
+                    localUri = finalUri
+                )
+                launchInAppDownload(updated.id, updated, null)
+            }
+        }
     }
 
     fun deleteDownload(item: DownloadEntity) {
-        BrowserDownloadHelper.removeSystemDownload(app, item.systemDownloadId)
-        viewModelScope.launch(Dispatchers.IO) { repository.deleteDownload(item.id) }
+        activeDownloadJobs.remove(item.id)?.cancel()
+        viewModelScope.launch(Dispatchers.IO) {
+            BrowserDownloadHelper.deleteDownloadFiles(app, item)
+            repository.deleteDownload(item.id)
+            _snackbarMessages.tryEmit("Deleted ${item.fileName}")
+        }
+    }
+
+    fun copyDownloadLink(item: DownloadEntity) {
+        val cb = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cb.setPrimaryClip(ClipData.newPlainText("Download URL", item.url))
+        _snackbarMessages.tryEmit("Download link copied to clipboard")
     }
 
     fun clearCompletedDownloads() {
@@ -974,6 +1347,26 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun openDownload(item: DownloadEntity) {
+        if (DocumentParser.detectDocumentKind(item.fileName, item.mimeType) != DocumentKind.UNKNOWN) {
+            val localFile = BrowserDownloadHelper.resolveLocalFile(app, item)
+            if (localFile != null && localFile.exists()) {
+                openDocumentUri(
+                    uri = Uri.fromFile(localFile),
+                    mimeType = item.mimeType,
+                    nameHint = item.fileName
+                )
+                return
+            }
+            val parsedUri = item.localUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
+            if (parsedUri != null) {
+                openDocumentUri(
+                    uri = parsedUri,
+                    mimeType = item.mimeType,
+                    nameHint = item.fileName
+                )
+                return
+            }
+        }
         if (!BrowserDownloadHelper.openDownloadedFile(app, item)) {
             _snackbarMessages.tryEmit("No app found to open ${item.fileName}")
         }
@@ -988,12 +1381,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private fun observeDownloadsForPolling() {
         viewModelScope.launch {
             downloads.collect { list ->
-                val hasActive = list.any {
-                    it.status == DownloadStatus.PENDING.name ||
-                        it.status == DownloadStatus.RUNNING.name ||
-                        it.status == DownloadStatus.PAUSED.name
+                val hasActiveLegacy = list.any {
+                    it.systemDownloadId > 0L && (
+                        it.status == DownloadStatus.PENDING.name ||
+                            it.status == DownloadStatus.RUNNING.name ||
+                            it.status == DownloadStatus.PAUSED.name
+                        )
                 }
-                if (hasActive) startDownloadPollingIfNeeded()
+                if (hasActiveLegacy) startDownloadPollingIfNeeded()
             }
         }
     }
@@ -1002,9 +1397,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (downloadPollerJob?.isActive == true) return
         downloadPollerJob = viewModelScope.launch(Dispatchers.IO) {
             while (isActive) {
-                val active = repository.getActiveDownloadsOnce()
-                if (active.isEmpty()) break
-                active.forEach { item ->
+                val activeLegacy = repository.getActiveDownloadsOnce().filter { it.systemDownloadId > 0L }
+                if (activeLegacy.isEmpty()) break
+                activeLegacy.forEach { item ->
                     val sysState = BrowserDownloadHelper.queryDownloadState(app, item.systemDownloadId)
                     if (sysState != null) {
                         repository.updateDownloadProgress(
@@ -1063,6 +1458,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun setCornerStyle(style: CornerStyle) = viewModelScope.launch { prefsRepo.setCornerStyle(style) }
     fun setSurfaceOpacity(opacity: Float) = viewModelScope.launch { prefsRepo.setSurfaceOpacity(opacity) }
     fun setBottomAddressBar(enabled: Boolean) = viewModelScope.launch { prefsRepo.setBottomAddressBar(enabled) }
+    fun setSingleLineToolbar(enabled: Boolean) = viewModelScope.launch { prefsRepo.setSingleLineToolbar(enabled) }
+    fun setShowNavBack(enabled: Boolean) = viewModelScope.launch { prefsRepo.setShowNavBack(enabled) }
+    fun setShowNavForward(enabled: Boolean) = viewModelScope.launch { prefsRepo.setShowNavForward(enabled) }
+    fun setShowNavHome(enabled: Boolean) = viewModelScope.launch { prefsRepo.setShowNavHome(enabled) }
+    fun setShowNavDownload(enabled: Boolean) = viewModelScope.launch { prefsRepo.setShowNavDownload(enabled) }
 
     fun setCustomWallpaperFromUri(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -1138,7 +1538,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
     fun setForceDarkWebContent(enabled: Boolean) = viewModelScope.launch { prefsRepo.setForceDarkWebContent(enabled) }
     fun setDesktopModeDefault(enabled: Boolean) = viewModelScope.launch { prefsRepo.setDesktopModeDefault(enabled) }
-    fun setBackgroundPlayEnabled(enabled: Boolean) = viewModelScope.launch { prefsRepo.setBackgroundPlayEnabled(enabled) }
+    fun setBackgroundPlayEnabled(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setBackgroundPlayEnabled(enabled)
+        _webViewCommands.tryEmit(WebViewCommand.SetBackgroundPlay(currentTab().id, enabled))
+        _snackbarMessages.tryEmit(
+            if (enabled) "Background play enabled — audio continues when minimized"
+            else "Background play disabled"
+        )
+    }
     fun setForceContextMenuEnabled(enabled: Boolean) = viewModelScope.launch {
         prefsRepo.setForceContextMenuEnabled(enabled)
         val tab = currentTab()

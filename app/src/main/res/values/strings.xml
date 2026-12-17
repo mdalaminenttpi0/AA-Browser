@@ -1,6 +1,6 @@
 <resources>
     <string name="app_name">AA browse</string>
-    <string name="omnibox_hint">Search or enter URL</string>
+    <string name="omnibox_hint">Search or ask anything</string>
     <string name="new_tab">New Tab</string>
     <string name="new_private_tab">New Private Tab</string>
     <string name="private_browsing">Private Browsing</string>

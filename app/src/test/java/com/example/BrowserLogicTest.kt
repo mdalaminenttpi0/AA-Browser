@@ -208,6 +208,12 @@ class BrowserLogicTest {
         assertEquals(CornerStyle.BALANCED, defaults.cornerStyle)
         assertEquals(1.0f, defaults.uiTextScale, 0.001f)
         assertEquals(100, defaults.webTextZoom)
+        assertFalse(defaults.bottomAddressBar)
+        assertTrue(defaults.singleLineToolbar)
+        assertTrue(defaults.showNavBack)
+        assertTrue(defaults.showNavForward)
+        assertTrue(defaults.showNavHome)
+        assertTrue(defaults.showNavDownload)
 
         assertEquals(0.85f, clampUiTextScale(0.2f), 0.001f)
         assertEquals(1.35f, clampUiTextScale(2.5f), 0.001f)
@@ -237,5 +243,72 @@ class BrowserLogicTest {
         assertEquals("https://kotlinlang.org", matches[0].url)
         assertEquals(SuggestionSource.HISTORY, matches[1].source)
         assertEquals("https://kotlin.jetbrains.org", matches[1].url)
+    }
+
+    @Test
+    fun speedDial_defaultsAndHelpers_resolveCleanly() {
+        assertTrue(com.example.browser.DEFAULT_SPEED_DIAL_FOLDERS.isNotEmpty())
+        assertTrue(com.example.browser.DEFAULT_SPEED_DIALS.isNotEmpty())
+        val custom = com.example.data.local.ShortcutEntity(
+            id = 10L,
+            title = "Example Site",
+            url = "https://example.org",
+            colorArgb = 0xFF4285F4
+        )
+        assertEquals("E", com.example.ui.components.resolveDialMonogram(custom.title, custom.url))
+        assertEquals(
+            androidx.compose.ui.graphics.Color(0xFF4285F4),
+            com.example.ui.components.resolveDialColor(custom)
+        )
+        assertNull(com.example.ui.components.resolveDialGlyph("https://example.org"))
+        assertNotNull(com.example.ui.components.resolveDialGlyph("https://m.youtube.com/watch?v=123"))
+    }
+
+    @Test
+    fun downloadHelper_sanitizesNamesResolvesCollisionsAndParsesContentRange() {
+        assertEquals("report_v1_.pdf", com.example.browser.BrowserDownloadHelper.sanitizeFileName("../path/report:v1?.pdf"))
+        assertEquals("fallback.bin", com.example.browser.BrowserDownloadHelper.sanitizeFileName("...", fallback = "fallback.bin"))
+
+        val tempDir = Files.createTempDirectory("aa_dl_test").toFile()
+        try {
+            File(tempDir, "archive.zip").writeText("one")
+            val next = com.example.browser.BrowserDownloadHelper.uniqueFileForName(tempDir, "archive.zip")
+            assertEquals("archive (1).zip", next.name)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+
+        assertEquals(2048L, com.example.browser.BrowserDownloadHelper.parseTotalFromContentRange("bytes 512-2047/2048"))
+        assertNull(com.example.browser.BrowserDownloadHelper.parseTotalFromContentRange("bytes 0-511/*"))
+        assertNull(com.example.browser.BrowserDownloadHelper.parseTotalFromContentRange(null))
+    }
+
+    @Test
+    fun documentParser_detectsKindsParsesCsvAndColumnRefs() {
+        assertEquals(
+            com.example.browser.DocumentKind.PDF,
+            com.example.browser.DocumentParser.detectDocumentKind("notes.pdf", null)
+        )
+        assertEquals(
+            com.example.browser.DocumentKind.WORD,
+            com.example.browser.DocumentParser.detectDocumentKind("resume.docx", null)
+        )
+        assertEquals(
+            com.example.browser.DocumentKind.EXCEL,
+            com.example.browser.DocumentParser.detectDocumentKind("budget.xlsx", null)
+        )
+        assertEquals(
+            com.example.browser.DocumentKind.POWERPOINT,
+            com.example.browser.DocumentParser.detectDocumentKind("slides.pptx", null)
+        )
+        assertEquals(0, com.example.browser.DocumentParser.columnRefToIndex("A1"))
+        assertEquals(2, com.example.browser.DocumentParser.columnRefToIndex("C14"))
+        assertEquals(26, com.example.browser.DocumentParser.columnRefToIndex("AA2"))
+
+        val csvRows = com.example.browser.DocumentParser.parseCsvText(
+            "Name,Role,Score\n\"Alice, B.\",Lead,98\nBob,Dev,92"
+        )
+        assertEquals(3, csvRows.size)
+        assertEquals(listOf("Alice, B.", "Lead", "98"), csvRows[1])
     }
 }

@@ -95,13 +95,13 @@ fun WallpaperBackdrop(
                             Brush.verticalGradient(
                                 colors = if (isDark) {
                                     listOf(
-                                        Color(0x550B0F17),
-                                        MaterialTheme.colorScheme.background.copy(alpha = 0.88f)
+                                        Color(0x280B0F17),
+                                        Color(0x550B0F17)
                                     )
                                 } else {
                                     listOf(
-                                        Color(0x33F4F7FB),
-                                        MaterialTheme.colorScheme.background.copy(alpha = 0.85f)
+                                        Color(0x14000000),
+                                        Color(0x38000000)
                                     )
                                 }
                             )
@@ -165,6 +165,9 @@ fun WallpaperBackdrop(
             val primaryOrb = MaterialTheme.colorScheme.primary
             val secondaryOrb = MaterialTheme.colorScheme.secondary
             val tertiaryOrb = MaterialTheme.colorScheme.tertiary
+            val orb1Colors = remember(primaryOrb) { listOf(primaryOrb.copy(alpha = 0.28f), Color.Transparent) }
+            val orb2Colors = remember(secondaryOrb) { listOf(secondaryOrb.copy(alpha = 0.22f), Color.Transparent) }
+            val orb3Colors = remember(tertiaryOrb) { listOf(tertiaryOrb.copy(alpha = 0.20f), Color.Transparent) }
 
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val w = size.width
@@ -176,7 +179,7 @@ fun WallpaperBackdrop(
                 )
                 drawCircle(
                     brush = Brush.radialGradient(
-                        colors = listOf(primaryOrb.copy(alpha = 0.28f), Color.Transparent),
+                        colors = orb1Colors,
                         center = orb1Center,
                         radius = w * 0.65f
                     ),
@@ -190,7 +193,7 @@ fun WallpaperBackdrop(
                 )
                 drawCircle(
                     brush = Brush.radialGradient(
-                        colors = listOf(secondaryOrb.copy(alpha = 0.22f), Color.Transparent),
+                        colors = orb2Colors,
                         center = orb2Center,
                         radius = w * 0.6f
                     ),
@@ -204,7 +207,7 @@ fun WallpaperBackdrop(
                 )
                 drawCircle(
                     brush = Brush.radialGradient(
-                        colors = listOf(tertiaryOrb.copy(alpha = 0.20f), Color.Transparent),
+                        colors = orb3Colors,
                         center = orb3Center,
                         radius = w * 0.55f
                     ),

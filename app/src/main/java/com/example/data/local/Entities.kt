@@ -56,6 +56,10 @@ data class ShortcutEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val title: String,
     val url: String,
+    val isFolder: Boolean = false,
+    val parentFolderId: Long? = null,
+    val colorArgb: Long = 0L,
+    val sortOrder: Int = 0,
     val createdAt: Long = System.currentTimeMillis()
 )
 

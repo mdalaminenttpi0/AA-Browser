@@ -99,6 +99,11 @@ data class BrowserSettings(
     val cornerStyle: CornerStyle = CornerStyle.BALANCED,
     val surfaceOpacity: Float = 0.94f,
     val bottomAddressBar: Boolean = false,
+    val singleLineToolbar: Boolean = true,
+    val showNavBack: Boolean = true,
+    val showNavForward: Boolean = true,
+    val showNavHome: Boolean = true,
+    val showNavDownload: Boolean = true,
     val searchEngine: SearchEngine = SearchEngine.DUCKDUCKGO,
     val adBlockEnabled: Boolean = true,
     val cosmeticFilterEnabled: Boolean = true,
@@ -111,7 +116,8 @@ data class BrowserSettings(
     val dnsProvider: DnsProvider = DnsProvider.SYSTEM,
     val customDnsUrl: String = "",
     val totalAdsBlocked: Long = 0L,
-    val allowlistedHosts: Set<String> = emptySet()
+    val allowlistedHosts: Set<String> = emptySet(),
+    val speedDialSeeded: Boolean = false
 )
 
 class BrowserPreferencesRepository(private val context: Context) {
@@ -133,6 +139,11 @@ class BrowserPreferencesRepository(private val context: Context) {
         val CORNER_STYLE = stringPreferencesKey("corner_style")
         val SURFACE_OPACITY = floatPreferencesKey("surface_opacity")
         val BOTTOM_ADDRESS_BAR = booleanPreferencesKey("bottom_address_bar")
+        val SINGLE_LINE_TOOLBAR = booleanPreferencesKey("single_line_toolbar")
+        val SHOW_NAV_BACK = booleanPreferencesKey("show_nav_back")
+        val SHOW_NAV_FORWARD = booleanPreferencesKey("show_nav_forward")
+        val SHOW_NAV_HOME = booleanPreferencesKey("show_nav_home")
+        val SHOW_NAV_DOWNLOAD = booleanPreferencesKey("show_nav_download")
         val SEARCH_ENGINE = stringPreferencesKey("search_engine")
         val AD_BLOCK_ENABLED = booleanPreferencesKey("ad_block_enabled")
         val COSMETIC_FILTER_ENABLED = booleanPreferencesKey("cosmetic_filter_enabled")
@@ -146,6 +157,7 @@ class BrowserPreferencesRepository(private val context: Context) {
         val CUSTOM_DNS_URL = stringPreferencesKey("custom_dns_url")
         val TOTAL_ADS_BLOCKED = longPreferencesKey("total_ads_blocked")
         val ALLOWLISTED_HOSTS = stringSetPreferencesKey("allowlisted_hosts")
+        val SPEED_DIAL_SEEDED = booleanPreferencesKey("speed_dial_seeded")
     }
 
     val settingsFlow: Flow<BrowserSettings> = context.browserDataStore.data.map { prefs ->
@@ -183,6 +195,11 @@ class BrowserPreferencesRepository(private val context: Context) {
             cornerStyle = corners,
             surfaceOpacity = clampSurfaceOpacity(prefs[Keys.SURFACE_OPACITY] ?: 0.94f),
             bottomAddressBar = prefs[Keys.BOTTOM_ADDRESS_BAR] ?: false,
+            singleLineToolbar = prefs[Keys.SINGLE_LINE_TOOLBAR] ?: true,
+            showNavBack = prefs[Keys.SHOW_NAV_BACK] ?: true,
+            showNavForward = prefs[Keys.SHOW_NAV_FORWARD] ?: true,
+            showNavHome = prefs[Keys.SHOW_NAV_HOME] ?: true,
+            showNavDownload = prefs[Keys.SHOW_NAV_DOWNLOAD] ?: true,
             searchEngine = engine,
             adBlockEnabled = prefs[Keys.AD_BLOCK_ENABLED] ?: true,
             cosmeticFilterEnabled = prefs[Keys.COSMETIC_FILTER_ENABLED] ?: true,
@@ -195,7 +212,8 @@ class BrowserPreferencesRepository(private val context: Context) {
             dnsProvider = dns,
             customDnsUrl = prefs[Keys.CUSTOM_DNS_URL] ?: "",
             totalAdsBlocked = prefs[Keys.TOTAL_ADS_BLOCKED] ?: 0L,
-            allowlistedHosts = prefs[Keys.ALLOWLISTED_HOSTS] ?: emptySet()
+            allowlistedHosts = prefs[Keys.ALLOWLISTED_HOSTS] ?: emptySet(),
+            speedDialSeeded = prefs[Keys.SPEED_DIAL_SEEDED] ?: false
         )
     }
 
@@ -269,6 +287,26 @@ class BrowserPreferencesRepository(private val context: Context) {
         context.browserDataStore.edit { it[Keys.BOTTOM_ADDRESS_BAR] = enabled }
     }
 
+    suspend fun setSingleLineToolbar(enabled: Boolean) {
+        context.browserDataStore.edit { it[Keys.SINGLE_LINE_TOOLBAR] = enabled }
+    }
+
+    suspend fun setShowNavBack(enabled: Boolean) {
+        context.browserDataStore.edit { it[Keys.SHOW_NAV_BACK] = enabled }
+    }
+
+    suspend fun setShowNavForward(enabled: Boolean) {
+        context.browserDataStore.edit { it[Keys.SHOW_NAV_FORWARD] = enabled }
+    }
+
+    suspend fun setShowNavHome(enabled: Boolean) {
+        context.browserDataStore.edit { it[Keys.SHOW_NAV_HOME] = enabled }
+    }
+
+    suspend fun setShowNavDownload(enabled: Boolean) {
+        context.browserDataStore.edit { it[Keys.SHOW_NAV_DOWNLOAD] = enabled }
+    }
+
     suspend fun applyThemePreset(
         themeMode: ThemeMode,
         oledBlackMode: Boolean,
@@ -309,6 +347,11 @@ class BrowserPreferencesRepository(private val context: Context) {
             it[Keys.CORNER_STYLE] = CornerStyle.BALANCED.name
             it[Keys.SURFACE_OPACITY] = 0.94f
             it[Keys.BOTTOM_ADDRESS_BAR] = false
+            it[Keys.SINGLE_LINE_TOOLBAR] = true
+            it[Keys.SHOW_NAV_BACK] = true
+            it[Keys.SHOW_NAV_FORWARD] = true
+            it[Keys.SHOW_NAV_HOME] = true
+            it[Keys.SHOW_NAV_DOWNLOAD] = true
         }
     }
 
@@ -380,5 +423,9 @@ class BrowserPreferencesRepository(private val context: Context) {
             val current = prefs[Keys.ALLOWLISTED_HOSTS] ?: emptySet()
             prefs[Keys.ALLOWLISTED_HOSTS] = current - normalized
         }
+    }
+
+    suspend fun setSpeedDialSeeded(seeded: Boolean) {
+        context.browserDataStore.edit { it[Keys.SPEED_DIAL_SEEDED] = seeded }
     }
 }

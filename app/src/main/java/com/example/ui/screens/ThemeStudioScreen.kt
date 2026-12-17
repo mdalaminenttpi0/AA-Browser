@@ -31,10 +31,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Animation
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ColorLens
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FormatSize
+import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Palette
@@ -185,6 +188,11 @@ fun ThemeStudioScreen(
     onSetCornerStyle: (CornerStyle) -> Unit,
     onSetSurfaceOpacity: (Float) -> Unit,
     onSetBottomAddressBar: (Boolean) -> Unit,
+    onSetSingleLineToolbar: (Boolean) -> Unit,
+    onSetShowNavBack: (Boolean) -> Unit,
+    onSetShowNavForward: (Boolean) -> Unit,
+    onSetShowNavHome: (Boolean) -> Unit,
+    onSetShowNavDownload: (Boolean) -> Unit,
     onApplyPreset: (
         ThemeMode,
         Boolean,
@@ -594,13 +602,88 @@ fun ThemeStudioScreen(
 
                         HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
-                        StudioSwitchRow(
-                            title = "Bottom Address Bar",
-                            subtitle = "Place omnibox at the bottom for easy one-handed reach",
-                            checked = settings.bottomAddressBar,
-                            onCheckedChange = onSetBottomAddressBar,
-                            testTag = "studio_bottom_bar_switch"
+                        Text(
+                            text = "Address & Navigation Bar",
+                            style = MaterialTheme.typography.titleSmall
                         )
+                        Text(
+                            text = "Place Home, Back, Forward & Download with the address bar at Top or Bottom",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 2.dp)
+                        )
+                        SingleChoiceSegmentedButtonRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp)
+                        ) {
+                            listOf(false to "Top", true to "Bottom").forEachIndexed { idx, (isBottom, label) ->
+                                SegmentedButton(
+                                    selected = settings.bottomAddressBar == isBottom,
+                                    onClick = { onSetBottomAddressBar(isBottom) },
+                                    shape = SegmentedButtonDefaults.itemShape(idx, 2),
+                                    modifier = Modifier.testTag("studio_toolbar_${label.lowercase()}")
+                                ) {
+                                    Text(label)
+                                }
+                            }
+                        }
+                        SingleChoiceSegmentedButtonRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp)
+                        ) {
+                            listOf(true to "One Line", false to "Two Rows").forEachIndexed { idx, (singleLine, label) ->
+                                SegmentedButton(
+                                    selected = settings.singleLineToolbar == singleLine,
+                                    onClick = { onSetSingleLineToolbar(singleLine) },
+                                    shape = SegmentedButtonDefaults.itemShape(idx, 2),
+                                    modifier = Modifier.testTag("studio_toolbar_layout_${if (singleLine) "single" else "two"}")
+                                ) {
+                                    Text(label)
+                                }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilterChip(
+                                selected = settings.showNavBack,
+                                onClick = { onSetShowNavBack(!settings.showNavBack) },
+                                label = { Text("Back") },
+                                leadingIcon = { Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = null) },
+                                modifier = Modifier.weight(1f)
+                            )
+                            FilterChip(
+                                selected = settings.showNavForward,
+                                onClick = { onSetShowNavForward(!settings.showNavForward) },
+                                label = { Text("Forward") },
+                                leadingIcon = { Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = null) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilterChip(
+                                selected = settings.showNavHome,
+                                onClick = { onSetShowNavHome(!settings.showNavHome) },
+                                label = { Text("Home") },
+                                leadingIcon = { Icon(Icons.Rounded.Home, contentDescription = null) },
+                                modifier = Modifier.weight(1f)
+                            )
+                            FilterChip(
+                                selected = settings.showNavDownload,
+                                onClick = { onSetShowNavDownload(!settings.showNavDownload) },
+                                label = { Text("Download") },
+                                leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
                 }
 

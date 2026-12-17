@@ -1,7 +1,8 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -16,29 +17,26 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Palette
-import androidx.compose.material.icons.rounded.QrCodeScanner
-import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.CreateNewFolder
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VisibilityOff
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -51,52 +49,75 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.R
-import com.example.browser.DEFAULT_SPEED_DIALS
-import com.example.browser.SpeedDialItem
-import com.example.data.local.BookmarkEntity
+import androidx.compose.ui.unit.sp
 import com.example.data.local.ShortcutEntity
 import com.example.data.prefs.BrowserSettings
-import com.example.data.prefs.WallpaperStyle
+import com.example.ui.components.AddOrEditSpeedDialDialog
+import com.example.ui.components.FolderContentsDialog
+import com.example.ui.components.SpeedDialCircleAvatar
+import com.example.ui.components.SpeedDialLabelShadow
 import com.example.ui.components.WallpaperBackdrop
 import com.example.ui.theme.LocalBrowserColors
-import java.util.Locale
+
+private sealed interface DialGridSlot {
+    data class Entry(val entity: ShortcutEntity) : DialGridSlot
+    data object AddButton : DialGridSlot
+}
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun NewTabHomePage(
     isIncognito: Boolean,
     settings: BrowserSettings,
-    bookmarks: List<BookmarkEntity>,
     shortcuts: List<ShortcutEntity>,
-    onSearchBarClick: () -> Unit,
-    onOpenQrScanner: () -> Unit,
     onOpenUrl: (String) -> Unit,
-    onAddShortcut: (title: String, url: String) -> Unit,
+    onAddShortcut: (title: String, url: String, parentFolderId: Long?, colorArgb: Long) -> Unit,
+    onCreateFolder: (title: String, colorArgb: Long) -> Unit,
+    onUpdateShortcut: (item: ShortcutEntity, title: String, url: String, parentFolderId: Long?, colorArgb: Long) -> Unit,
+    onMoveShortcutOrder: (itemId: Long, delta: Int) -> Unit,
     onDeleteShortcut: (Long) -> Unit,
-    onOpenShieldSheet: () -> Unit,
-    onOpenThemeStudio: () -> Unit,
+    onResetSpeedDials: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val semantic = LocalBrowserColors.current
-    val cardCorner = settings.cornerStyle.cardRadiusDp.dp
-    val cardColor = MaterialTheme.colorScheme.surface.copy(alpha = settings.surfaceOpacity)
-    var showAddShortcutDialog by remember { mutableStateOf(false) }
+
+    var editMode by remember { mutableStateOf(false) }
+    var openedFolderId by remember { mutableStateOf<Long?>(null) }
+    var editingTarget by remember { mutableStateOf<ShortcutEntity?>(null) }
+    var showAddDialog by remember { mutableStateOf(false) }
+    var addDialogInitialFolderId by remember { mutableStateOf<Long?>(null) }
+    var addDialogInitialCreateFolder by remember { mutableStateOf(false) }
+
+    val topLevelItems = remember(shortcuts) {
+        shortcuts.filter { it.parentFolderId == null }
+    }
+    val foldersList = remember(shortcuts) {
+        shortcuts.filter { it.isFolder }
+    }
+    val childrenByFolder = remember(shortcuts) {
+        shortcuts.filter { it.parentFolderId != null }.groupBy { it.parentFolderId }
+    }
+    val openedFolder = remember(shortcuts, openedFolderId) {
+        openedFolderId?.let { fId -> shortcuts.firstOrNull { it.id == fId && it.isFolder } }
+    }
 
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
-        val columns = if (maxWidth >= 700.dp) 4 else 2
+        val columns = when {
+            maxWidth >= 820.dp -> 8
+            maxWidth >= 340.dp -> 6
+            else -> 4
+        }
+        val iconSize = if (columns >= 6) 50.dp else 54.dp
 
         if (!isIncognito) {
             WallpaperBackdrop(
@@ -109,509 +130,311 @@ fun NewTabHomePage(
                 isDark = semantic.isDark,
                 modifier = Modifier.fillMaxSize()
             )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xFF10131C))
+            )
+        }
+
+        val gridSlots: List<DialGridSlot> = remember(topLevelItems) {
+            topLevelItems.map { DialGridSlot.Entry(it) } + DialGridSlot.AddButton
+        }
+        val rows = remember(gridSlots, columns) {
+            gridSlots.chunked(columns)
         }
 
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .widthIn(max = 880.dp)
+                .widthIn(max = 920.dp)
                 .align(Alignment.TopCenter),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp)
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Hero Banner Card
-            item {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape((settings.cornerStyle.cardRadiusDp + 6).dp))
-                        .border(
-                            width = 1.dp,
-                            color = if (isIncognito) {
-                                semantic.privateAccent.copy(alpha = 0.45f)
-                            } else {
-                                MaterialTheme.colorScheme.outlineVariant
-                            },
-                            shape = RoundedCornerShape((settings.cornerStyle.cardRadiusDp + 6).dp)
-                        )
-                ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.img_new_tab_hero),
-                        contentDescription = "AA browse decorative header",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(176.dp)
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(176.dp)
-                            .background(
-                                Brush.verticalGradient(
-                                    colors = listOf(Color(0x660B0F17), Color(0xE60B0F17))
-                                )
-                            )
-                            .padding(20.dp)
-                    ) {
-                        Column(
-                            modifier = Modifier.fillMaxSize(),
-                            verticalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Surface(
-                                        color = if (isIncognito) {
-                                            semantic.privateAccent.copy(alpha = 0.25f)
-                                        } else {
-                                            Color(0xFF38BDF8).copy(alpha = 0.2f)
-                                        },
-                                        shape = RoundedCornerShape(10.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = if (isIncognito) {
-                                                Icons.Rounded.VisibilityOff
-                                            } else {
-                                                Icons.Rounded.Shield
-                                            },
-                                            contentDescription = null,
-                                            tint = if (isIncognito) Color(0xFFC4B5FD) else Color(0xFF38BDF8),
-                                            modifier = Modifier
-                                                .padding(8.dp)
-                                                .size(20.dp)
-                                        )
-                                    }
-                                    Column {
-                                        Text(
-                                            text = if (isIncognito) "Private Tab" else "AA browse",
-                                            style = MaterialTheme.typography.headlineSmall,
-                                            color = Color.White,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        Text(
-                                            text = if (isIncognito) "History & cookies not saved" else "Fast, tracker-free browsing",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = Color(0xFFCBD5E1)
-                                        )
-                                    }
-                                }
-
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Surface(
-                                        onClick = onOpenThemeStudio,
-                                        color = Color.White.copy(alpha = 0.16f),
-                                        shape = CircleShape,
-                                        modifier = Modifier
-                                            .minimumInteractiveComponentSize()
-                                            .testTag("home_theme_studio_button")
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Palette,
-                                            contentDescription = "Customize theme",
-                                            tint = Color.White,
-                                            modifier = Modifier
-                                                .padding(9.dp)
-                                                .size(18.dp)
-                                        )
-                                    }
-
-                                    Surface(
-                                        onClick = onOpenShieldSheet,
-                                        color = if (settings.adBlockEnabled) {
-                                            Color(0xFF065F46).copy(alpha = 0.72f)
-                                        } else {
-                                            Color(0xFF78350F).copy(alpha = 0.72f)
-                                        },
-                                        shape = RoundedCornerShape(50),
-                                        modifier = Modifier
-                                            .minimumInteractiveComponentSize()
-                                            .testTag("home_shield_pill")
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(8.dp)
-                                                    .clip(CircleShape)
-                                                    .background(
-                                                        if (settings.adBlockEnabled) Color(0xFF34D399) else Color(0xFFFBBF24)
-                                                    )
-                                            )
-                                            Text(
-                                                text = if (settings.adBlockEnabled) "Shield On" else "Paused",
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = Color.White
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(20.dp),
-                                verticalAlignment = Alignment.Bottom
-                            ) {
-                                Column {
-                                    Text(
-                                        text = formatCompactCount(settings.totalAdsBlocked),
-                                        style = MaterialTheme.typography.headlineMedium,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Text(
-                                        text = "Ads & trackers blocked",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = Color(0xFF94A3B8)
-                                    )
-                                }
-                                Column {
-                                    val estSavedMb = (settings.totalAdsBlocked * 0.045).coerceAtLeast(0.0)
-                                    Text(
-                                        text = String.format(Locale.US, "%.1f MB", estSavedMb),
-                                        style = MaterialTheme.typography.headlineMedium,
-                                        color = Color(0xFF34D399),
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Text(
-                                        text = "Est. data saved",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = Color(0xFF94A3B8)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Search / Address prompt card with QR Scan button
-            item {
-                Surface(
-                    onClick = onSearchBarClick,
-                    shape = RoundedCornerShape(cardCorner),
-                    color = cardColor,
-                    tonalElevation = 2.dp,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .border(
-                            width = 1.dp,
-                            color = MaterialTheme.colorScheme.outlineVariant,
-                            shape = RoundedCornerShape(cardCorner)
-                        )
-                        .testTag("home_search_prompt")
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Search,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                        Text(
-                            text = "Search ${settings.searchEngine.label} or enter web address",
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.weight(1f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        IconButton(onClick = onOpenQrScanner) {
-                            Icon(
-                                imageVector = Icons.Rounded.QrCodeScanner,
-                                contentDescription = "Scan QR code",
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    }
-                }
-            }
-
-            // User-added Shortcuts Row
-            if (shortcuts.isNotEmpty()) {
-                item {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(
-                            text = "MY SHORTCUTS",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontWeight = FontWeight.Bold
-                        )
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            items(shortcuts, key = { it.id }) { sc ->
-                                Surface(
-                                    shape = RoundedCornerShape(cardCorner),
-                                    color = cardColor,
-                                    modifier = Modifier
-                                        .border(
-                                            1.dp,
-                                            MaterialTheme.colorScheme.outlineVariant,
-                                            RoundedCornerShape(cardCorner)
-                                        )
-                                        .combinedClickable(
-                                            onClick = { onOpenUrl(sc.url) },
-                                            onLongClick = { onDeleteShortcut(sc.id) }
-                                        )
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Star,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Text(
-                                            text = sc.title,
-                                            style = MaterialTheme.typography.labelLarge,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.widthIn(max = 140.dp)
-                                        )
-                                        IconButton(
-                                            onClick = { onDeleteShortcut(sc.id) }
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Close,
-                                                contentDescription = "Remove shortcut",
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Saved Bookmarks Quick Row
-            if (bookmarks.isNotEmpty()) {
-                item {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(
-                            text = "BOOKMARKS",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontWeight = FontWeight.Bold
-                        )
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            items(bookmarks.take(12), key = { it.id }) { bm ->
-                                Surface(
-                                    onClick = { onOpenUrl(bm.url) },
-                                    shape = RoundedCornerShape(cardCorner),
-                                    color = cardColor,
-                                    modifier = Modifier.border(
-                                        1.dp,
-                                        MaterialTheme.colorScheme.outlineVariant,
-                                        RoundedCornerShape(cardCorner)
-                                    )
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Bookmark,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Text(
-                                            text = bm.title,
-                                            style = MaterialTheme.typography.labelLarge,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.widthIn(max = 150.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
+            // Top-right Tune / Edit Quick Access bar (bookmarks stay hidden on Start Page)
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "QUICK ACCESS",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontWeight = FontWeight.Bold
-                    )
-                    TextButton(
-                        onClick = { showAddShortcutDialog = true },
-                        modifier = Modifier.testTag("home_add_shortcut_button")
+                    if (isIncognito) {
+                        Surface(
+                            color = semantic.privateAccent.copy(alpha = 0.22f),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, semantic.privateAccent.copy(alpha = 0.45f))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.VisibilityOff,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = "Private Tab",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color.White
+                                )
+                            }
+                        }
+                    } else {
+                        Spacer(modifier = Modifier.size(1.dp))
+                    }
+
+                    IconButton(
+                        onClick = { editMode = !editMode },
+                        modifier = Modifier.testTag("home_edit_speed_dial_button")
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Add,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
+                            imageVector = if (editMode) Icons.Rounded.Check else Icons.Rounded.Tune,
+                            contentDescription = if (editMode) "Done editing Speed Dial" else "Edit Speed Dial",
+                            tint = Color.White,
+                            modifier = Modifier.size(22.dp)
                         )
-                        Text(" Add Shortcut")
                     }
                 }
             }
 
-            val chunked = DEFAULT_SPEED_DIALS.chunked(columns)
-            items(chunked) { rowItems ->
+            // Frosted quick-edit action bar when Edit Mode is toggled on
+            item {
+                AnimatedVisibility(visible = editMode) {
+                    Surface(
+                        color = Color(0xBB111827),
+                        shape = RoundedCornerShape(18.dp),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    addDialogInitialFolderId = null
+                                    addDialogInitialCreateFolder = false
+                                    editingTarget = null
+                                    showAddDialog = true
+                                }
+                            ) {
+                                Icon(Icons.Rounded.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                Text(" Site", color = Color.White, fontSize = 12.sp)
+                            }
+                            TextButton(
+                                onClick = {
+                                    addDialogInitialFolderId = null
+                                    addDialogInitialCreateFolder = true
+                                    editingTarget = null
+                                    showAddDialog = true
+                                }
+                            ) {
+                                Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                Text(" Folder", color = Color.White, fontSize = 12.sp)
+                            }
+                            TextButton(onClick = onResetSpeedDials) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                Text(" Reset", color = Color.White, fontSize = 12.sp)
+                            }
+                            TextButton(onClick = { editMode = false }) {
+                                Text("Done", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Speed Dial Circular Grid (matching screenshot)
+            items(rows) { rowSlots ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    rowItems.forEach { item ->
-                        SpeedDialCard(
-                            item = item,
-                            onClick = { onOpenUrl(item.url) },
-                            modifier = Modifier.weight(1f)
-                        )
+                    rowSlots.forEach { slot ->
+                        when (slot) {
+                            DialGridSlot.AddButton -> {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable {
+                                            addDialogInitialFolderId = null
+                                            addDialogInitialCreateFolder = false
+                                            editingTarget = null
+                                            showAddDialog = true
+                                        }
+                                        .padding(vertical = 4.dp)
+                                        .testTag("home_add_shortcut_button")
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(iconSize)
+                                            .clip(CircleShape)
+                                            .background(Color(0x88182230))
+                                            .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Add,
+                                            contentDescription = "Add Speed Dial",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(24.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = "",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+
+                            is DialGridSlot.Entry -> {
+                                val entity = slot.entity
+                                val children = if (entity.isFolder) {
+                                    childrenByFolder[entity.id].orEmpty()
+                                } else {
+                                    emptyList()
+                                }
+
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .combinedClickable(
+                                            onClick = {
+                                                if (editMode) {
+                                                    editingTarget = entity
+                                                    showAddDialog = true
+                                                } else if (entity.isFolder) {
+                                                    openedFolderId = entity.id
+                                                } else {
+                                                    onOpenUrl(entity.url)
+                                                }
+                                            },
+                                            onLongClick = {
+                                                editingTarget = entity
+                                                showAddDialog = true
+                                            }
+                                        )
+                                        .padding(vertical = 4.dp)
+                                        .testTag("speed_dial_${entity.id}")
+                                ) {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Box(contentAlignment = Alignment.TopEnd) {
+                                            SpeedDialCircleAvatar(
+                                                item = entity,
+                                                folderChildren = children,
+                                                size = iconSize
+                                            )
+                                            if (editMode) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .offset(x = 4.dp, y = (-4).dp)
+                                                        .minimumInteractiveComponentSize()
+                                                        .size(20.dp)
+                                                        .clip(CircleShape)
+                                                        .background(MaterialTheme.colorScheme.error)
+                                                        .clickable { onDeleteShortcut(entity.id) },
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Close,
+                                                        contentDescription = "Remove ${entity.title}",
+                                                        tint = Color.White,
+                                                        modifier = Modifier.size(12.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Text(
+                                            text = entity.title,
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontSize = 11.sp,
+                                                color = Color.White,
+                                                fontWeight = FontWeight.Medium,
+                                                shadow = SpeedDialLabelShadow
+                                            ),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            textAlign = TextAlign.Center,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
-                    repeat(columns - rowItems.size) {
+
+                    repeat(columns - rowSlots.size) {
                         Spacer(modifier = Modifier.weight(1f))
                     }
                 }
             }
+
+            item {
+                Spacer(modifier = Modifier.height(24.dp))
+            }
         }
     }
 
-    if (showAddShortcutDialog) {
-        var titleInput by remember { mutableStateOf("") }
-        var urlInput by remember { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { showAddShortcutDialog = false },
-            title = { Text("Add Home Shortcut") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = titleInput,
-                        onValueChange = { titleInput = it },
-                        singleLine = true,
-                        label = { Text("Title (e.g. YouTube)") },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = urlInput,
-                        onValueChange = { urlInput = it },
-                        singleLine = true,
-                        label = { Text("Website URL") },
-                        placeholder = { Text("https://youtube.com") },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
+    openedFolder?.let { folder ->
+        val folderItems = childrenByFolder[folder.id].orEmpty()
+        FolderContentsDialog(
+            folder = folder,
+            children = folderItems,
+            onDismiss = { openedFolderId = null },
+            onOpenUrl = onOpenUrl,
+            onAddSiteToFolder = { fId ->
+                addDialogInitialFolderId = fId
+                addDialogInitialCreateFolder = false
+                editingTarget = null
+                showAddDialog = true
             },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        if (urlInput.isNotBlank()) {
-                            onAddShortcut(titleInput, urlInput)
-                            showAddShortcutDialog = false
-                        }
-                    },
-                    enabled = urlInput.isNotBlank()
-                ) {
-                    Text("Add")
-                }
+            onEditShortcut = { child ->
+                editingTarget = child
+                showAddDialog = true
             },
-            dismissButton = {
-                TextButton(onClick = { showAddShortcutDialog = false }) { Text("Cancel") }
+            onEditFolder = { f ->
+                editingTarget = f
+                showAddDialog = true
             }
         )
     }
-}
 
-@Composable
-private fun SpeedDialCard(
-    item: SpeedDialItem,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val semantic = LocalBrowserColors.current
-    val corner = semantic.cardCornerDp.dp
-    Surface(
-        modifier = modifier
-            .clip(RoundedCornerShape(corner))
-            .border(
-                width = 1.dp,
-                color = MaterialTheme.colorScheme.outlineVariant,
-                shape = RoundedCornerShape(corner)
-            )
-            .clickable(onClick = onClick)
-            .testTag("speed_dial_${item.title.lowercase().replace(" ", "_")}"),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = semantic.surfaceOpacity),
-        tonalElevation = 1.dp
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(MaterialTheme.colorScheme.primaryContainer),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = item.badgeLetter,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    fontWeight = FontWeight.Bold
-                )
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = item.title,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = item.subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-    }
-}
-
-private fun formatCompactCount(count: Long): String {
-    return when {
-        count >= 1_000_000 -> String.format(Locale.US, "%.1fM", count / 1_000_000.0)
-        count >= 1_000 -> String.format(Locale.US, "%.1fK", count / 1_000.0)
-        else -> count.toString()
+    if (showAddDialog) {
+        AddOrEditSpeedDialDialog(
+            editingItem = editingTarget,
+            initialParentFolderId = addDialogInitialFolderId,
+            initialCreateFolder = addDialogInitialCreateFolder,
+            folders = foldersList,
+            onDismiss = {
+                showAddDialog = false
+                editingTarget = null
+                addDialogInitialFolderId = null
+                addDialogInitialCreateFolder = false
+            },
+            onCreateSite = onAddShortcut,
+            onCreateFolder = onCreateFolder,
+            onUpdateItem = onUpdateShortcut,
+            onMoveOrder = onMoveShortcutOrder,
+            onDeleteItem = onDeleteShortcut
+        )
     }
 }

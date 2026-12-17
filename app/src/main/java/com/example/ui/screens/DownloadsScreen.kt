@@ -29,16 +29,20 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Downloading
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureAsPdf
-import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -82,7 +86,10 @@ fun DownloadsScreen(
     downloads: List<DownloadEntity>,
     onOpenDownload: (DownloadEntity) -> Unit,
     onShareDownload: (DownloadEntity) -> Unit,
-    onRetryDownload: (DownloadEntity) -> Unit,
+    onPauseDownload: (DownloadEntity) -> Unit,
+    onResumeDownload: (DownloadEntity) -> Unit,
+    onRenameDownload: (DownloadEntity, String) -> Unit,
+    onCopyDownloadLink: (DownloadEntity) -> Unit,
     onDeleteDownload: (DownloadEntity) -> Unit,
     onClearCompleted: () -> Unit,
     onAddUrlDownload: (String) -> Unit,
@@ -93,6 +100,9 @@ fun DownloadsScreen(
     var filter by remember { mutableStateOf(DownloadFilter.ALL) }
     var showNewDownloadDialog by remember { mutableStateOf(false) }
     var customUrl by remember { mutableStateOf("") }
+    var renameTarget by remember { mutableStateOf<DownloadEntity?>(null) }
+    var renameInput by remember { mutableStateOf("") }
+    var deleteTarget by remember { mutableStateOf<DownloadEntity?>(null) }
 
     val filtered = remember(downloads, filter) {
         when (filter) {
@@ -100,7 +110,8 @@ fun DownloadsScreen(
             DownloadFilter.ACTIVE -> downloads.filter {
                 it.status == DownloadStatus.PENDING.name ||
                     it.status == DownloadStatus.RUNNING.name ||
-                    it.status == DownloadStatus.PAUSED.name
+                    it.status == DownloadStatus.PAUSED.name ||
+                    it.status == DownloadStatus.FAILED.name
             }
             DownloadFilter.COMPLETED -> downloads.filter {
                 it.status == DownloadStatus.SUCCESSFUL.name
@@ -237,8 +248,14 @@ fun DownloadsScreen(
                                 item = item,
                                 onOpen = { onOpenDownload(item) },
                                 onShare = { onShareDownload(item) },
-                                onRetry = { onRetryDownload(item) },
-                                onDelete = { onDeleteDownload(item) }
+                                onPause = { onPauseDownload(item) },
+                                onResume = { onResumeDownload(item) },
+                                onRename = {
+                                    renameInput = item.fileName
+                                    renameTarget = item
+                                },
+                                onCopyLink = { onCopyDownloadLink(item) },
+                                onDelete = { deleteTarget = item }
                             )
                         }
                     }
@@ -294,6 +311,70 @@ fun DownloadsScreen(
             }
         )
     }
+
+    renameTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("Rename Download") },
+            text = {
+                OutlinedTextField(
+                    value = renameInput,
+                    onValueChange = { renameInput = it },
+                    singleLine = true,
+                    label = { Text("File name") },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("rename_download_input")
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val trimmed = renameInput.trim()
+                        if (trimmed.isNotEmpty()) {
+                            onRenameDownload(target, trimmed)
+                            renameTarget = null
+                        }
+                    },
+                    enabled = renameInput.isNotBlank(),
+                    modifier = Modifier.testTag("confirm_rename_download_button")
+                ) {
+                    Text("Rename")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    deleteTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text("Delete Download?") },
+            text = {
+                Text("Remove \"${target.fileName}\" from downloads and delete its local file?")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteDownload(target)
+                        deleteTarget = null
+                    },
+                    modifier = Modifier.testTag("confirm_delete_download_button")
+                ) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTarget = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -301,17 +382,19 @@ private fun DownloadRowCard(
     item: DownloadEntity,
     onOpen: () -> Unit,
     onShare: () -> Unit,
-    onRetry: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onRename: () -> Unit,
+    onCopyLink: () -> Unit,
     onDelete: () -> Unit
 ) {
     val semantic = LocalBrowserColors.current
     val status = runCatching { DownloadStatus.valueOf(item.status) }
         .getOrDefault(DownloadStatus.PENDING)
-    val isRunning = status == DownloadStatus.RUNNING ||
-        status == DownloadStatus.PENDING ||
-        status == DownloadStatus.PAUSED
+    val isInFlight = status == DownloadStatus.RUNNING || status == DownloadStatus.PENDING
+    val isPausedOrFailed = status == DownloadStatus.PAUSED || status == DownloadStatus.FAILED
+    val showProgress = isInFlight || status == DownloadStatus.PAUSED
     val isCompleted = status == DownloadStatus.SUCCESSFUL
-    val isFailed = status == DownloadStatus.FAILED
 
     val fileIcon = when {
         item.mimeType.startsWith("image/") -> Icons.Rounded.Image
@@ -342,8 +425,8 @@ private fun DownloadRowCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -357,7 +440,7 @@ private fun DownloadRowCard(
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
-                            imageVector = if (isRunning) Icons.Rounded.Downloading else fileIcon,
+                            imageVector = if (isInFlight) Icons.Rounded.Downloading else fileIcon,
                             contentDescription = null,
                             tint = statusColor,
                             modifier = Modifier.size(22.dp)
@@ -374,17 +457,25 @@ private fun DownloadRowCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Spacer(Modifier.height(2.dp))
+                    val statusLabel = when (status) {
+                        DownloadStatus.PAUSED -> "Paused"
+                        DownloadStatus.FAILED -> "Failed"
+                        DownloadStatus.PENDING -> "Queued"
+                        DownloadStatus.RUNNING -> "Downloading"
+                        DownloadStatus.SUCCESSFUL -> "Completed"
+                    }
                     val sizeLine = buildString {
+                        append(statusLabel)
                         if (item.totalBytes > 0L) {
-                            if (isRunning) {
+                            append(" · ")
+                            if (showProgress) {
                                 append("${formatBytes(item.downloadedBytes)} / ${formatBytes(item.totalBytes)}")
                             } else {
                                 append(formatBytes(item.totalBytes))
                             }
                         } else if (item.downloadedBytes > 0L) {
+                            append(" · ")
                             append(formatBytes(item.downloadedBytes))
-                        } else {
-                            append(status.name.lowercase().replaceFirstChar { it.uppercase() })
                         }
                         append(" · ")
                         append(formatTimestamp(item.createdAt))
@@ -392,44 +483,21 @@ private fun DownloadRowCard(
                     Text(
                         text = sizeLine,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = statusColor.takeIf { isPausedOrFailed } ?: MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = item.url,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (isCompleted) {
-                        IconButton(onClick = onOpen) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                                contentDescription = "Open file"
-                            )
-                        }
-                        IconButton(onClick = onShare) {
-                            Icon(
-                                imageVector = Icons.Rounded.Share,
-                                contentDescription = "Share file"
-                            )
-                        }
-                    } else if (isFailed) {
-                        IconButton(onClick = onRetry) {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = "Retry download"
-                            )
-                        }
-                    }
-                    IconButton(onClick = onDelete) {
-                        Icon(
-                            imageVector = Icons.Rounded.DeleteOutline,
-                            contentDescription = "Remove download"
-                        )
-                    }
-                }
             }
 
-            if (isRunning) {
+            if (showProgress) {
                 if (item.totalBytes > 0L) {
                     val progress = (item.downloadedBytes.toFloat() / item.totalBytes.toFloat())
                         .coerceIn(0f, 1f)
@@ -437,8 +505,93 @@ private fun DownloadRowCard(
                         progress = { progress },
                         modifier = Modifier.fillMaxWidth()
                     )
-                } else {
+                } else if (isInFlight) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+
+            // Full control strip: Resume/Pause, Open/Share, Rename, Copy link, Delete
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (isInFlight) {
+                    IconButton(
+                        onClick = onPause,
+                        modifier = Modifier.testTag("download_pause_${item.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Pause,
+                            contentDescription = "Pause download",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                } else if (isPausedOrFailed) {
+                    IconButton(
+                        onClick = onResume,
+                        modifier = Modifier.testTag("download_resume_${item.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = "Resume download",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+
+                if (isCompleted) {
+                    IconButton(
+                        onClick = onOpen,
+                        modifier = Modifier.testTag("download_open_${item.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                            contentDescription = "Open file"
+                        )
+                    }
+                    IconButton(
+                        onClick = onShare,
+                        modifier = Modifier.testTag("download_share_${item.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Share,
+                            contentDescription = "Share file"
+                        )
+                    }
+                }
+
+                IconButton(
+                    onClick = onRename,
+                    modifier = Modifier.testTag("download_rename_${item.id}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = "Rename download"
+                    )
+                }
+
+                IconButton(
+                    onClick = onCopyLink,
+                    modifier = Modifier.testTag("download_copy_link_${item.id}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Link,
+                        contentDescription = "Copy download link"
+                    )
+                }
+
+                IconButton(
+                    onClick = onDelete,
+                    modifier = Modifier.testTag("download_delete_${item.id}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = "Delete download",
+                        tint = MaterialTheme.colorScheme.error
+                    )
                 }
             }
         }

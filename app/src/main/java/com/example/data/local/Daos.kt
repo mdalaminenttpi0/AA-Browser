@@ -80,6 +80,15 @@ interface DownloadDao {
         localUri: String?
     )
 
+    @Query("SELECT * FROM downloads WHERE id = :id")
+    suspend fun getByIdOnce(id: Long): DownloadEntity?
+
+    @Query("UPDATE downloads SET fileName = :fileName, localUri = :localUri WHERE id = :id")
+    suspend fun updateFileNameAndUri(id: Long, fileName: String, localUri: String?)
+
+    @Query("UPDATE downloads SET status = 'PAUSED' WHERE systemDownloadId <= 0 AND status IN ('PENDING', 'RUNNING')")
+    suspend fun pauseInterruptedInAppDownloads()
+
     @Query("DELETE FROM downloads WHERE id = :id")
     suspend fun deleteById(id: Long)
 
@@ -89,14 +98,29 @@ interface DownloadDao {
 
 @Dao
 interface ShortcutDao {
-    @Query("SELECT * FROM shortcuts ORDER BY createdAt DESC")
+    @Query("SELECT * FROM shortcuts ORDER BY sortOrder ASC, createdAt ASC, id ASC")
     fun observeAll(): Flow<List<ShortcutEntity>>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insert(shortcut: ShortcutEntity)
+    @Query("SELECT * FROM shortcuts ORDER BY sortOrder ASC, createdAt ASC, id ASC")
+    suspend fun getAllOnce(): List<ShortcutEntity>
 
-    @Query("DELETE FROM shortcuts WHERE id = :id")
-    suspend fun deleteById(id: Long)
+    @Query("SELECT COUNT(*) FROM shortcuts")
+    suspend fun countOnce(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(shortcut: ShortcutEntity): Long
+
+    @Update
+    suspend fun update(shortcut: ShortcutEntity)
+
+    @Update
+    suspend fun updateAll(shortcuts: List<ShortcutEntity>)
+
+    @Query("DELETE FROM shortcuts WHERE id = :id OR parentFolderId = :id")
+    suspend fun deleteByIdOrChildren(id: Long)
+
+    @Query("DELETE FROM shortcuts")
+    suspend fun clearAll()
 }
 
 @Dao

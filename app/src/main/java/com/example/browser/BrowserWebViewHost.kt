@@ -76,7 +76,11 @@ class WebViewPool {
             return existing
         }
 
-        val maxLive = if (isLowRamDevice(context)) 1 else DEFAULT_MAX_LIVE_WEBVIEWS
+        val maxLive = when {
+            isLowRamDevice(context) -> if (backgroundPlay) 2 else 1
+            backgroundPlay -> 5
+            else -> DEFAULT_MAX_LIVE_WEBVIEWS
+        }
         evictOldestIfNeeded(keepTabId = tab.id, maxLive = maxLive)
 
         val webView = WebView(context).apply {
@@ -148,10 +152,49 @@ class WebViewPool {
         lastUsedOrder.add(tabId)
     }
 
+    fun onAppBackgrounded(backgroundPlay: Boolean) {
+        views.values.forEach { wv ->
+            if (backgroundPlay) {
+                wv.onResume()
+                wv.resumeTimers()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                }
+                wv.evaluateJavascript(buildBackgroundPlayJs(true), null)
+                wv.postDelayed({
+                    wv.onResume()
+                    wv.resumeTimers()
+                    wv.evaluateJavascript("window.__aaResumeBgMedia && window.__aaResumeBgMedia();", null)
+                }, 160L)
+            } else {
+                wv.onPause()
+                wv.pauseTimers()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, false)
+                }
+            }
+        }
+    }
+
+    fun onAppForegrounded(activeTabId: String, backgroundPlay: Boolean) {
+        views.values.forEach { it.resumeTimers() }
+        updateActiveStates(activeTabId, backgroundPlay)
+    }
+
+    fun applyBackgroundPlayToAll(activeTabId: String, enabled: Boolean) {
+        views.values.forEach { it.resumeTimers() }
+        updateActiveStates(activeTabId, enabled)
+        val js = buildBackgroundPlayJs(enabled)
+        views.values.forEach { wv ->
+            wv.evaluateJavascript(js, null)
+        }
+    }
+
     private fun updateActiveStates(activeTabId: String, backgroundPlay: Boolean) {
         views.forEach { (id, wv) ->
             if (id == activeTabId || backgroundPlay) {
                 wv.onResume()
+                wv.resumeTimers()
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                 }
@@ -189,11 +232,23 @@ class WebViewPool {
 
 private class AABrowseJsBridge(
     private val tabId: String,
-    private val onElementPicked: (tabId: String, host: String, selector: String) -> Unit
+    private val onElementPicked: (tabId: String, host: String, selector: String) -> Unit,
+    private val onLoginSubmittedCallback: (tabId: String, pageUrl: String, username: String, password: String) -> Unit,
+    private val onLoginFormPresenceCallback: (tabId: String, hasPasswordField: Boolean) -> Unit
 ) {
     @JavascriptInterface
     fun onElementSelected(host: String, selector: String) {
         onElementPicked(tabId, host, selector)
+    }
+
+    @JavascriptInterface
+    fun onLoginSubmitted(pageUrl: String, username: String, password: String) {
+        onLoginSubmittedCallback(tabId, pageUrl, username, password)
+    }
+
+    @JavascriptInterface
+    fun onLoginFormPresence(hasPasswordField: Boolean) {
+        onLoginFormPresenceCallback(tabId, hasPasswordField)
     }
 }
 
@@ -225,6 +280,8 @@ fun BrowserWebViewHost(
     onFindMatchesUpdated: (Int, Int) -> Unit,
     onLongPressLink: (LinkContextAction) -> Unit,
     onElementPicked: (String, String, String) -> Unit,
+    onLoginSubmitted: (String, String, String, String) -> Unit,
+    onLoginFormPresence: (String, Boolean) -> Unit,
     onShowFullscreenView: (View, WebChromeClient.CustomViewCallback) -> Unit,
     onHideFullscreenView: () -> Unit,
     onRenderProcessCrashed: (String) -> Unit,
@@ -257,9 +314,18 @@ fun BrowserWebViewHost(
                     backgroundPlay = latestSettings.backgroundPlayEnabled
                 ) { wv ->
                     wv.addJavascriptInterface(
-                        AABrowseJsBridge(tab.id) { tId, host, selector ->
-                            wv.post { onElementPicked(tId, host, selector) }
-                        },
+                        AABrowseJsBridge(
+                            tabId = tab.id,
+                            onElementPicked = { tId, host, selector ->
+                                wv.post { onElementPicked(tId, host, selector) }
+                            },
+                            onLoginSubmittedCallback = { tId, url, user, pass ->
+                                wv.post { onLoginSubmitted(tId, url, user, pass) }
+                            },
+                            onLoginFormPresenceCallback = { tId, hasPwd ->
+                                wv.post { onLoginFormPresence(tId, hasPwd) }
+                            }
+                        ),
                         "AABrowseBridge"
                     )
                     wv.addJavascriptInterface(
@@ -402,6 +468,9 @@ fun BrowserWebViewHost(
                         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                             val safeUrl = url ?: return
                             if (safeUrl == "about:blank") return
+                            if (latestSettings.backgroundPlayEnabled) {
+                                view?.evaluateJavascript(buildBackgroundPlayJs(true), null)
+                            }
                             latestExtensions.filter { it.enabled }.forEach { ext ->
                                 val js = ChromeExtensionEngine.buildInjectionPayloadForPage(
                                     ext = ext,
@@ -485,6 +554,12 @@ fun BrowserWebViewHost(
 
                             if (latestTab.isMuted) {
                                 view?.evaluateJavascript(buildMuteJs(true), null)
+                            }
+                            if (currentSettings.backgroundPlayEnabled) {
+                                view?.evaluateJavascript(buildBackgroundPlayJs(true), null)
+                            }
+                            if (safeUrl.startsWith("http://", true) || safeUrl.startsWith("https://", true)) {
+                                view?.evaluateJavascript(LOGIN_WATCHER_JS, null)
                             }
 
                             onPageFinished(
@@ -684,26 +759,29 @@ fun executeWebViewCommand(
         is WebViewCommand.SetTabMuted -> {
             pool.get(cmd.tabId)?.evaluateJavascript(buildMuteJs(cmd.muted), null)
         }
+        is WebViewCommand.SetBackgroundPlay -> {
+            pool.applyBackgroundPlayToAll(cmd.activeTabId, cmd.enabled)
+        }
         is WebViewCommand.AutofillLogin -> {
             val userEsc = JSONObject.quote(cmd.username)
             val passEsc = JSONObject.quote(cmd.password)
             val js = """
                 (function() {
                     var u = $userEsc, p = $passEsc;
-                    var passEl = document.querySelector('input[type="password"]');
-                    if (passEl) {
-                        passEl.focus();
-                        passEl.value = p;
-                        passEl.dispatchEvent(new Event('input', { bubbles: true }));
-                        passEl.dispatchEvent(new Event('change', { bubbles: true }));
+                    var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+                    function fillEl(el, val) {
+                        if (!el) return;
+                        el.focus();
+                        if (setter && setter.set) setter.set.call(el, val);
+                        else el.value = val;
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
                     }
-                    var userEl = document.querySelector('input[type="email"], input[name*="user" i], input[name*="email" i], input[name*="login" i], input[type="text"]');
-                    if (userEl) {
-                        userEl.focus();
-                        userEl.value = u;
-                        userEl.dispatchEvent(new Event('input', { bubbles: true }));
-                        userEl.dispatchEvent(new Event('change', { bubbles: true }));
-                    }
+                    var passEl = document.querySelector('input[type="password"]:not([disabled])');
+                    var scope = (passEl && passEl.form) ? passEl.form : document;
+                    var userEl = scope.querySelector('input[type="email"]:not([disabled]), input[autocomplete*="username" i]:not([disabled]), input[name*="user" i]:not([disabled]), input[name*="email" i]:not([disabled]), input[name*="login" i]:not([disabled]), input[type="tel"]:not([disabled]), input[type="text"]:not([disabled])');
+                    fillEl(userEl, u);
+                    fillEl(passEl, p);
                 })();
             """.trimIndent()
             pool.get(cmd.tabId)?.evaluateJavascript(js, null)
@@ -890,6 +968,197 @@ private fun buildMuteJs(muted: Boolean): String = """
                     e.target.muted = true;
                 }
             }, true);
+        }
+    })();
+""".trimIndent()
+
+private fun buildBackgroundPlayJs(enabled: Boolean): String = """
+    (function() {
+        window.__aaBgPlay = $enabled;
+        if (!window.__aaBgHooked) {
+            window.__aaBgHooked = true;
+            window.__aaLastUserTap = 0;
+            ['pointerdown', 'touchstart', 'keydown', 'click'].forEach(function(ev) {
+                document.addEventListener(ev, function() {
+                    window.__aaLastUserTap = Date.now();
+                }, true);
+            });
+            try {
+                var origHidden = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
+                var origVis = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState');
+                Object.defineProperty(document, 'hidden', {
+                    configurable: true,
+                    get: function() {
+                        if (window.__aaBgPlay) return false;
+                        return origHidden && origHidden.get ? origHidden.get.call(document) : false;
+                    }
+                });
+                Object.defineProperty(document, 'webkitHidden', {
+                    configurable: true,
+                    get: function() {
+                        if (window.__aaBgPlay) return false;
+                        return origHidden && origHidden.get ? origHidden.get.call(document) : false;
+                    }
+                });
+                Object.defineProperty(document, 'visibilityState', {
+                    configurable: true,
+                    get: function() {
+                        if (window.__aaBgPlay) return 'visible';
+                        return origVis && origVis.get ? origVis.get.call(document) : 'visible';
+                    }
+                });
+                Object.defineProperty(document, 'webkitVisibilityState', {
+                    configurable: true,
+                    get: function() {
+                        if (window.__aaBgPlay) return 'visible';
+                        return origVis && origVis.get ? origVis.get.call(document) : 'visible';
+                    }
+                });
+            } catch (_) {}
+
+            ['visibilitychange', 'webkitvisibilitychange', 'pagehide'].forEach(function(ev) {
+                document.addEventListener(ev, function(e) {
+                    if (window.__aaBgPlay) {
+                        e.stopImmediatePropagation();
+                    }
+                }, true);
+                window.addEventListener(ev, function(e) {
+                    if (window.__aaBgPlay) {
+                        e.stopImmediatePropagation();
+                    }
+                }, true);
+            });
+
+            document.addEventListener('play', function(e) {
+                if (e && e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
+                    e.target.__aaWantPlay = true;
+                }
+            }, true);
+
+            var origPause = HTMLMediaElement.prototype.pause;
+            HTMLMediaElement.prototype.pause = function() {
+                var sinceTap = Date.now() - (window.__aaLastUserTap || 0);
+                if (window.__aaBgPlay) {
+                    if (sinceTap > 1200 && !this.ended && this.currentTime > 0 && !this.paused) {
+                        return;
+                    }
+                }
+                this.__aaWantPlay = false;
+                return origPause.apply(this, arguments);
+            };
+
+            window.__aaResumeBgMedia = function() {
+                if (!window.__aaBgPlay) return;
+                document.querySelectorAll('video, audio').forEach(function(el) {
+                    if (el.__aaWantPlay && el.paused && !el.ended) {
+                        try { el.play(); } catch (_) {}
+                    }
+                });
+            };
+        }
+    })();
+""".trimIndent()
+
+private val LOGIN_WATCHER_JS = """
+    (function() {
+        function hasVisiblePassword() {
+            var pwds = document.querySelectorAll('input[type="password"]');
+            for (var i = 0; i < pwds.length; i++) {
+                var r = pwds[i].getBoundingClientRect();
+                if (r.width > 0 && r.height > 0) return true;
+            }
+            return false;
+        }
+        function reportPresence() {
+            if (window.AABrowseBridge && window.AABrowseBridge.onLoginFormPresence) {
+                window.AABrowseBridge.onLoginFormPresence(hasVisiblePassword());
+            }
+        }
+        reportPresence();
+
+        if (window.__aaLoginHooked) return;
+        window.__aaLoginHooked = true;
+
+        var lastUser = '';
+        var lastSentKey = '';
+        var lastSentAt = 0;
+
+        function findUsernameNear(passEl) {
+            var scope = (passEl && passEl.form) ? passEl.form : (passEl && passEl.closest('div, section, main')) || document;
+            var candidates = scope.querySelectorAll('input[type="email"], input[autocomplete*="username" i], input[name*="user" i], input[name*="email" i], input[name*="login" i], input[type="tel"], input[type="text"]');
+            for (var i = 0; i < candidates.length; i++) {
+                var v = (candidates[i].value || '').trim();
+                if (v) return v;
+            }
+            return lastUser;
+        }
+
+        document.addEventListener('input', function(e) {
+            var t = e.target;
+            if (!t || t.tagName !== 'INPUT') return;
+            var type = (t.type || 'text').toLowerCase();
+            if (type === 'email' || type === 'text' || type === 'tel') {
+                var val = (t.value || '').trim();
+                if (val) lastUser = val;
+            }
+        }, true);
+
+        function captureFromScope(root) {
+            var searchRoot = (root && root.querySelectorAll) ? root : document;
+            var pwds = searchRoot.querySelectorAll('input[type="password"]');
+            if (!pwds.length && searchRoot !== document) {
+                pwds = document.querySelectorAll('input[type="password"]');
+            }
+            for (var i = 0; i < pwds.length; i++) {
+                var pEl = pwds[i];
+                var pass = pEl.value || '';
+                if (!pass) continue;
+                var user = findUsernameNear(pEl);
+                var key = location.hostname + '|' + user + '|' + pass;
+                var now = Date.now();
+                if (key === lastSentKey && (now - lastSentAt) < 3000) return;
+                lastSentKey = key;
+                lastSentAt = now;
+                if (window.AABrowseBridge && window.AABrowseBridge.onLoginSubmitted) {
+                    window.AABrowseBridge.onLoginSubmitted(location.href, user, pass);
+                }
+                return;
+            }
+        }
+
+        document.addEventListener('submit', function(e) {
+            captureFromScope(e.target);
+        }, true);
+
+        document.addEventListener('click', function(e) {
+            var btn = e.target && e.target.closest ? e.target.closest('button, input[type="submit"], [role="button"]') : null;
+            if (btn) {
+                captureFromScope(btn.form || document);
+            }
+        }, true);
+
+        document.addEventListener('keydown', function(e) {
+            if (e.key === 'Enter' && e.target && e.target.tagName === 'INPUT') {
+                captureFromScope(e.target.form || document);
+            }
+        }, true);
+
+        document.addEventListener('focusin', function(e) {
+            if (e.target && e.target.tagName === 'INPUT') {
+                setTimeout(reportPresence, 80);
+            }
+        }, true);
+
+        if (window.MutationObserver && document.body) {
+            var obsTimer = null;
+            var mo = new MutationObserver(function() {
+                if (obsTimer) return;
+                obsTimer = setTimeout(function() {
+                    obsTimer = null;
+                    reportPresence();
+                }, 450);
+            });
+            mo.observe(document.body, { childList: true, subtree: true });
         }
     })();
 """.trimIndent()

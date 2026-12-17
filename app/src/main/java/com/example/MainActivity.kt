@@ -61,13 +61,46 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_VIEW) {
-            val url = intent.dataString
-            if (!url.isNullOrBlank() &&
-                (url.startsWith("http://", ignoreCase = true) ||
-                    url.startsWith("https://", ignoreCase = true))
-            ) {
-                viewModel.openUrlInNewTab(url, incognito = false, switchToTab = true)
+        if (intent == null) return
+        when (intent.action) {
+            Intent.ACTION_VIEW -> {
+                val uri = intent.data
+                val url = intent.dataString
+                val scheme = uri?.scheme?.lowercase()
+                when {
+                    scheme == "http" || scheme == "https" -> {
+                        if (!url.isNullOrBlank()) {
+                            viewModel.openUrlInNewTab(url, incognito = false, switchToTab = true)
+                        }
+                    }
+                    uri != null -> {
+                        viewModel.openDocumentUri(
+                            uri = uri,
+                            mimeType = intent.type
+                        )
+                    }
+                }
+            }
+            Intent.ACTION_SEND -> {
+                val streamUri = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, android.net.Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                if (streamUri != null) {
+                    viewModel.openDocumentUri(uri = streamUri, mimeType = intent.type)
+                    return
+                }
+                val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+                if (sharedText.isNotEmpty()) {
+                    val urlMatch = Regex("""https?://[^\s<>"']+""").find(sharedText)?.value
+                    viewModel.openUrlInNewTab(
+                        url = urlMatch ?: sharedText,
+                        incognito = false,
+                        switchToTab = true
+                    )
+                }
             }
         }
     }

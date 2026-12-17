@@ -83,6 +83,7 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VideoLibrary
@@ -145,6 +146,11 @@ fun BrowserTopBar(
     searchEngine: SearchEngine,
     isWideLayout: Boolean,
     isBottomToolbar: Boolean,
+    singleLineToolbar: Boolean,
+    showNavBack: Boolean,
+    showNavForward: Boolean,
+    showNavHome: Boolean,
+    showNavDownload: Boolean,
     adBlockEnabled: Boolean,
     isSiteAllowlisted: Boolean,
     isBookmarked: Boolean,
@@ -162,6 +168,8 @@ fun BrowserTopBar(
     onNewTab: () -> Unit,
     onOpenTabSwitcher: () -> Unit,
     onOpenDownloads: () -> Unit,
+    onOpenQrScanner: () -> Unit,
+    onOpenThemeStudio: () -> Unit,
     onOpenMenu: () -> Unit
 ) {
     val semantic = LocalBrowserColors.current
@@ -209,7 +217,7 @@ fun BrowserTopBar(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .then(if (isBottomToolbar) Modifier else Modifier.statusBarsPadding())
+                .then(if (isBottomToolbar) Modifier.navigationBarsPadding() else Modifier.statusBarsPadding())
         ) {
             if (isBottomToolbar) {
                 progressBar()
@@ -228,160 +236,257 @@ fun BrowserTopBar(
                     )
                 }
             }
-            if (isWideLayout) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    tabs.forEach { tab ->
-                        val selected = tab.id == activeTab.id
-                        Surface(
-                            onClick = { onSelectTab(tab.id) },
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (selected) {
-                                MaterialTheme.colorScheme.primaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
-                            },
-                            modifier = Modifier.widthIn(min = 120.dp, max = 210.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                if (tab.isIncognito) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.VisibilityOff,
-                                        contentDescription = null,
-                                        tint = semantic.privateAccent,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                }
-                                Text(
-                                    text = tab.title.ifBlank { tab.displayHost },
-                                    style = MaterialTheme.typography.labelMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .size(28.dp)
-                                        .clip(CircleShape)
-                                        .clickable { onCloseTab(tab.id) },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Close,
-                                        contentDescription = stringResource(R.string.cd_close_tab),
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    IconButton(onClick = onNewTab) {
-                        Icon(imageVector = Icons.Rounded.Add, contentDescription = stringResource(R.string.new_tab))
-                    }
-                }
-            }
 
+            // Top Tab Strip (matching screenshot across phone & tablet)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                if (isWideLayout) {
-                    IconButton(onClick = onBack, enabled = activeTab.canGoBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.cd_back))
-                    }
-                    IconButton(onClick = onForward, enabled = activeTab.canGoForward) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = stringResource(R.string.cd_forward))
-                    }
-                    IconButton(onClick = onHome) {
-                        Icon(Icons.Rounded.Home, contentDescription = stringResource(R.string.cd_home))
+                tabs.forEach { tab ->
+                    val selected = tab.id == activeTab.id
+                    Surface(
+                        onClick = { onSelectTab(tab.id) },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (selected) {
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f)
+                        } else {
+                            MaterialTheme.colorScheme.surface.copy(alpha = 0.25f)
+                        },
+                        border = if (selected) {
+                            BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                        } else {
+                            null
+                        },
+                        modifier = Modifier.widthIn(min = 88.dp, max = 148.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 8.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            when {
+                                tab.isIncognito -> Icon(
+                                    imageVector = Icons.Rounded.VisibilityOff,
+                                    contentDescription = null,
+                                    tint = semantic.privateAccent,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                tab.isHome -> Icon(
+                                    imageVector = Icons.Rounded.Home,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                else -> Icon(
+                                    imageVector = Icons.Rounded.Public,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                            Text(
+                                text = if (tab.isHome) "Start Page" else tab.title.ifBlank { tab.displayHost },
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .size(22.dp)
+                                    .clip(CircleShape)
+                                    .clickable { onCloseTab(tab.id) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = stringResource(R.string.cd_close_tab),
+                                    modifier = Modifier.size(13.dp)
+                                )
+                            }
+                        }
                     }
                 }
-
-                val shieldActive = adBlockEnabled && !isSiteAllowlisted
-                Surface(
-                    onClick = onShieldClick,
-                    shape = RoundedCornerShape(14.dp),
-                    color = if (shieldActive) {
-                        semantic.shieldGreen.copy(alpha = 0.14f)
-                    } else {
-                        MaterialTheme.colorScheme.surfaceVariant
-                    },
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("shield_button")
+                IconButton(
+                    onClick = onNewTab,
+                    modifier = Modifier.testTag("top_strip_new_tab")
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Shield,
-                            contentDescription = stringResource(R.string.cd_shield),
-                            tint = if (shieldActive) semantic.shieldGreen else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        if (activeTab.blockedCount > 0) {
-                            Text(
-                                text = activeTab.blockedCount.toString(),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (shieldActive) semantic.shieldGreen else MaterialTheme.colorScheme.onSurfaceVariant,
-                                fontWeight = FontWeight.Bold
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = stringResource(R.string.new_tab),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            val useInlineNav = isWideLayout || singleLineToolbar
+            val hideOuterButtonsForTyping = !isWideLayout && isFocused
+
+            // Address / Search Pill Bar Row (with inline Back, Forward, Home, Downloads)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        start = if (isWideLayout) 10.dp else 2.dp,
+                        end = if (isWideLayout) 6.dp else 2.dp,
+                        top = 2.dp,
+                        bottom = 6.dp
+                    ),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(if (isWideLayout) 2.dp else 0.dp)
+            ) {
+                if (useInlineNav && !hideOuterButtonsForTyping) {
+                    if (showNavBack) {
+                        IconButton(
+                            onClick = onBack,
+                            enabled = activeTab.canGoBack,
+                            modifier = Modifier.testTag("nav_back_button")
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = stringResource(R.string.cd_back),
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                    if (showNavForward) {
+                        IconButton(
+                            onClick = onForward,
+                            enabled = activeTab.canGoForward,
+                            modifier = Modifier.testTag("nav_forward_button")
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.ArrowForward,
+                                contentDescription = stringResource(R.string.cd_forward),
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                    if (showNavHome) {
+                        IconButton(
+                            onClick = onHome,
+                            modifier = Modifier.testTag("nav_home_button")
+                        ) {
+                            Icon(
+                                Icons.Rounded.Home,
+                                contentDescription = stringResource(R.string.cd_home),
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }
                 }
 
+                val shieldActive = adBlockEnabled && !isSiteAllowlisted
+                val showFullPillControls = isWideLayout || isFocused || !useInlineNav
                 Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.78f),
                     border = BorderStroke(
                         width = if (isFocused) 1.5.dp else 1.dp,
-                        color = if (isFocused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                        color = if (isFocused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
                     ),
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = 48.dp)
+                        .padding(horizontal = if (isWideLayout) 2.dp else 2.dp)
+                        .heightIn(min = 44.dp)
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 12.dp, end = 4.dp),
+                            .padding(
+                                start = if (showFullPillControls) 6.dp else 10.dp,
+                                end = if (showFullPillControls) 4.dp else 10.dp
+                            ),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Icon(
-                            imageVector = when {
-                                activeTab.isIncognito -> Icons.Rounded.VisibilityOff
-                                activeTab.isHome || isFocused -> Icons.Rounded.Search
-                                activeTab.isSecure -> Icons.Rounded.Lock
-                                else -> Icons.Rounded.Search
-                            },
-                            contentDescription = null,
-                            tint = when {
-                                activeTab.isIncognito -> semantic.privateAccent
-                                activeTab.isSecure && !isFocused -> semantic.shieldGreen
-                                else -> MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            modifier = Modifier.size(16.dp)
-                        )
+                        // Leading Search Engine / Privacy Shield badge
+                        if (showFullPillControls) {
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        when {
+                                            activeTab.isIncognito -> semantic.privateAccent.copy(alpha = 0.22f)
+                                            !activeTab.isHome && shieldActive -> semantic.shieldGreen.copy(alpha = 0.16f)
+                                            else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                                        }
+                                    )
+                                    .clickable(onClick = onShieldClick)
+                                    .testTag("shield_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (activeTab.isHome && !activeTab.isIncognito) {
+                                    Text(
+                                        text = searchEngine.label.take(1).uppercase(),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = when {
+                                            activeTab.isIncognito -> Icons.Rounded.VisibilityOff
+                                            activeTab.isSecure && !isFocused -> Icons.Rounded.Shield
+                                            else -> Icons.Rounded.Shield
+                                        },
+                                        contentDescription = stringResource(R.string.cd_shield),
+                                        tint = when {
+                                            activeTab.isIncognito -> semantic.privateAccent
+                                            shieldActive -> semantic.shieldGreen
+                                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        } else {
+                            // Compact status badge inside single-line pill so URL keeps maximum width
+                            Box(
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        when {
+                                            activeTab.isIncognito -> semantic.privateAccent.copy(alpha = 0.22f)
+                                            !activeTab.isHome && shieldActive -> semantic.shieldGreen.copy(alpha = 0.16f)
+                                            else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                                        }
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (activeTab.isHome && !activeTab.isIncognito) {
+                                    Text(
+                                        text = searchEngine.label.take(1).uppercase(),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = if (activeTab.isIncognito) Icons.Rounded.VisibilityOff else Icons.Rounded.Shield,
+                                        contentDescription = null,
+                                        tint = when {
+                                            activeTab.isIncognito -> semantic.privateAccent
+                                            shieldActive -> semantic.shieldGreen
+                                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                }
+                            }
+                        }
 
                         Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                            if (textValue.isEmpty()) {
+                            if (textValue.isEmpty() && (isFocused || activeTab.isHome)) {
                                 Text(
                                     text = stringResource(R.string.omnibox_hint),
                                     style = MaterialTheme.typography.bodyMedium,
@@ -429,7 +534,19 @@ fun BrowserTopBar(
                             ) {
                                 Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.cd_clear_url), modifier = Modifier.size(18.dp))
                             }
-                        } else if (!activeTab.isHome) {
+                        } else if (showFullPillControls && activeTab.isHome) {
+                            IconButton(
+                                onClick = onOpenQrScanner,
+                                modifier = Modifier.testTag("omnibox_qr_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.QrCodeScanner,
+                                    contentDescription = "Scan QR code",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        } else if (showFullPillControls) {
                             IconButton(
                                 onClick = onToggleBookmark,
                                 modifier = Modifier.testTag("bookmark_toggle_button")
@@ -455,11 +572,98 @@ fun BrowserTopBar(
                     }
                 }
 
-                if (isWideLayout) {
-                    TabsBadgeButton(tabCount = tabs.size, isIncognito = activeTab.isIncognito, onClick = onOpenTabSwitcher)
-                    DownloadsBadgeButton(activeCount = activeDownloadCount, onClick = onOpenDownloads)
-                    IconButton(onClick = onOpenMenu) {
+                if (hideOuterButtonsForTyping) {
+                    IconButton(
+                        onClick = { focusManager.clearFocus() },
+                        modifier = Modifier.testTag("omnibox_dismiss_focus_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Done editing address"
+                        )
+                    }
+                } else {
+                    if (useInlineNav && showNavDownload) {
+                        DownloadsBadgeButton(
+                            activeCount = activeDownloadCount,
+                            onClick = onOpenDownloads
+                        )
+                    }
+                    TabsBadgeButton(
+                        tabCount = tabs.size,
+                        isIncognito = activeTab.isIncognito,
+                        onClick = onOpenTabSwitcher
+                    )
+                    if (!useInlineNav) {
+                        IconButton(
+                            onClick = onOpenThemeStudio,
+                            modifier = Modifier.testTag("top_theme_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Palette,
+                                contentDescription = "Customize theme",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                    IconButton(onClick = onOpenMenu, modifier = Modifier.testTag("top_menu_button")) {
                         Icon(Icons.Rounded.MoreVert, contentDescription = stringResource(R.string.cd_menu))
+                    }
+                }
+            }
+
+            if (!useInlineNav && (showNavBack || showNavForward || showNavHome || showNavDownload)) {
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (showNavBack) {
+                        IconButton(
+                            onClick = onBack,
+                            enabled = activeTab.canGoBack,
+                            modifier = Modifier.testTag("nav_back_button")
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = stringResource(R.string.cd_back)
+                            )
+                        }
+                    }
+                    if (showNavForward) {
+                        IconButton(
+                            onClick = onForward,
+                            enabled = activeTab.canGoForward,
+                            modifier = Modifier.testTag("nav_forward_button")
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.ArrowForward,
+                                contentDescription = stringResource(R.string.cd_forward)
+                            )
+                        }
+                    }
+                    if (showNavHome) {
+                        IconButton(
+                            onClick = onHome,
+                            modifier = Modifier.testTag("nav_home_button")
+                        ) {
+                            Icon(
+                                Icons.Rounded.Home,
+                                contentDescription = stringResource(R.string.cd_home)
+                            )
+                        }
+                    }
+                    if (showNavDownload) {
+                        DownloadsBadgeButton(
+                            activeCount = activeDownloadCount,
+                            onClick = onOpenDownloads
+                        )
                     }
                 }
             }
@@ -761,7 +965,10 @@ data class BrowserMenuCallbacks(
     val onReadWebpageAloud: () -> Unit,
     val onForceVideoFullscreen: () -> Unit,
     val onEnterPip: () -> Unit,
-    val onOpenDownloads: () -> Unit
+    val onOpenDownloads: () -> Unit,
+    val onToggleBottomToolbar: (Boolean) -> Unit,
+    val onToggleSingleLineToolbar: (Boolean) -> Unit,
+    val onOpenDocumentReader: () -> Unit
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -864,6 +1071,12 @@ fun BrowserMenuSheet(
             MenuCheckItem(Icons.Rounded.Menu, "Force context menu (long press)", settings.forceContextMenuEnabled) {
                 callbacks.onToggleForceContextMenu(it)
             }
+            MenuCheckItem(Icons.Rounded.SwapVert, "Bottom address & navigation bar", settings.bottomAddressBar) {
+                callbacks.onToggleBottomToolbar(it)
+            }
+            MenuCheckItem(Icons.Rounded.Tune, "Single-line address & nav bar", settings.singleLineToolbar) {
+                callbacks.onToggleSingleLineToolbar(it)
+            }
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
 
@@ -906,6 +1119,9 @@ fun BrowserMenuSheet(
                 onDismiss(); callbacks.onOpenClipboardLinks()
             }
             MenuItem(Icons.Rounded.QrCodeScanner, "Scan QR code") { onDismiss(); callbacks.onScanQrCode() }
+            MenuItem(Icons.AutoMirrored.Rounded.MenuBook, "Document Reader (PDF, Word, Excel, PPT)") {
+                onDismiss(); callbacks.onOpenDocumentReader()
+            }
             MenuItem(Icons.Rounded.SaveAlt, "Saved pages") { onDismiss(); callbacks.onOpenSavedPages() }
             MenuItem(Icons.Rounded.History, "History") { onDismiss(); callbacks.onOpenHistory() }
             MenuItem(Icons.Rounded.Code, "Userscripts") { onDismiss(); callbacks.onOpenUserscripts() }

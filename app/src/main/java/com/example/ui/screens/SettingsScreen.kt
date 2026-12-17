@@ -1,6 +1,15 @@
 package com.example.ui.screens
 
+import android.app.role.RoleManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,9 +26,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteForever
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.AlertDialog
@@ -70,12 +83,25 @@ fun SettingsScreen(
     onRemoveAllowlistHost: (String) -> Unit,
     onClearAllBrowsingData: () -> Unit,
     onOpenThemeStudio: () -> Unit,
+    onSetBottomAddressBar: (Boolean) -> Unit,
+    onSetSingleLineToolbar: (Boolean) -> Unit,
+    onSetShowNavBack: (Boolean) -> Unit,
+    onSetShowNavForward: (Boolean) -> Unit,
+    onSetShowNavHome: (Boolean) -> Unit,
+    onSetShowNavDownload: (Boolean) -> Unit,
     onBack: () -> Unit
 ) {
     BackHandler(onBack = onBack)
 
     var showClearDialog by remember { mutableStateOf(false) }
     val semantic = LocalBrowserColors.current
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var isDefaultBrowser by remember { mutableStateOf(checkIsDefaultBrowser(context)) }
+    val defaultBrowserLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        isDefaultBrowser = checkIsDefaultBrowser(context)
+    }
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -155,6 +181,113 @@ fun SettingsScreen(
                             onCheckedChange = onSetForceDarkWebContent,
                             testTag = "switch_dark_web_pages"
                         )
+
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+
+                        Text(
+                            text = "Address & Navigation Bar",
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = "Place Home, Back, Forward & Download with the address bar at Top or Bottom",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 2.dp)
+                        )
+                        SingleChoiceSegmentedButtonRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp)
+                        ) {
+                            listOf(false to "Top", true to "Bottom").forEachIndexed { index, (isBottom, label) ->
+                                SegmentedButton(
+                                    selected = settings.bottomAddressBar == isBottom,
+                                    onClick = { onSetBottomAddressBar(isBottom) },
+                                    shape = SegmentedButtonDefaults.itemShape(index = index, count = 2),
+                                    modifier = Modifier.testTag("settings_toolbar_${label.lowercase()}")
+                                ) {
+                                    Text(label)
+                                }
+                            }
+                        }
+
+                        SingleChoiceSegmentedButtonRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp)
+                        ) {
+                            listOf(true to "One Line", false to "Two Rows").forEachIndexed { index, (singleLine, label) ->
+                                SegmentedButton(
+                                    selected = settings.singleLineToolbar == singleLine,
+                                    onClick = { onSetSingleLineToolbar(singleLine) },
+                                    shape = SegmentedButtonDefaults.itemShape(index = index, count = 2),
+                                    modifier = Modifier.testTag("settings_toolbar_layout_${if (singleLine) "single" else "two"}")
+                                ) {
+                                    Text(label)
+                                }
+                            }
+                        }
+
+                        Text(
+                            text = "Toolbar Buttons",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 10.dp, bottom = 4.dp)
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilterChip(
+                                selected = settings.showNavBack,
+                                onClick = { onSetShowNavBack(!settings.showNavBack) },
+                                label = { Text("Back") },
+                                leadingIcon = {
+                                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = null)
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("settings_nav_chip_back")
+                            )
+                            FilterChip(
+                                selected = settings.showNavForward,
+                                onClick = { onSetShowNavForward(!settings.showNavForward) },
+                                label = { Text("Forward") },
+                                leadingIcon = {
+                                    Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = null)
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("settings_nav_chip_forward")
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilterChip(
+                                selected = settings.showNavHome,
+                                onClick = { onSetShowNavHome(!settings.showNavHome) },
+                                label = { Text("Home") },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.Home, contentDescription = null)
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("settings_nav_chip_home")
+                            )
+                            FilterChip(
+                                selected = settings.showNavDownload,
+                                onClick = { onSetShowNavDownload(!settings.showNavDownload) },
+                                label = { Text("Download") },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.Download, contentDescription = null)
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("settings_nav_chip_download")
+                            )
+                        }
 
                         HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
@@ -327,6 +460,55 @@ fun SettingsScreen(
                     }
                 }
 
+                // Default Browser & External Links Card
+                item {
+                    SettingsSectionCard(title = "Default Browser & External Links") {
+                        Surface(
+                            onClick = {
+                                launchDefaultBrowserSettings(context, defaultBrowserLauncher::launch)
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (isDefaultBrowser) {
+                                semantic.shieldGreen.copy(alpha = 0.14f)
+                            } else {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_default_browser_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.OpenInBrowser,
+                                    contentDescription = null,
+                                    tint = if (isDefaultBrowser) semantic.shieldGreen else MaterialTheme.colorScheme.primary
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (isDefaultBrowser) "AA browse is Default Browser" else "Set as Default Browser",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = "Open links clicked in other apps directly with AA browse",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+
                 // Browsing Data Card
                 item {
                     SettingsSectionCard(title = "Data & Storage") {
@@ -446,5 +628,37 @@ private fun SettingsSwitchRow(
             onCheckedChange = onCheckedChange,
             modifier = Modifier.testTag(testTag)
         )
+    }
+}
+
+private fun checkIsDefaultBrowser(context: Context): Boolean {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val rm = context.getSystemService(RoleManager::class.java)
+        if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_BROWSER)) {
+            return rm.isRoleHeld(RoleManager.ROLE_BROWSER)
+        }
+    }
+    val resolve = context.packageManager.resolveActivity(
+        Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com")),
+        PackageManager.MATCH_DEFAULT_ONLY
+    )
+    return resolve?.activityInfo?.packageName == context.packageName
+}
+
+private fun launchDefaultBrowserSettings(context: Context, launchForResult: (Intent) -> Unit) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val rm = context.getSystemService(RoleManager::class.java)
+        if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_BROWSER) && !rm.isRoleHeld(RoleManager.ROLE_BROWSER)) {
+            runCatching {
+                launchForResult(rm.createRequestRoleIntent(RoleManager.ROLE_BROWSER))
+                return
+            }
+        }
+    }
+    val fallback = Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    runCatching {
+        context.startActivity(fallback)
     }
 }

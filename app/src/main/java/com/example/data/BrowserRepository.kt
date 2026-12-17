@@ -97,14 +97,114 @@ class BrowserRepository(
         localUri: String?
     ) = downloadDao.updateProgress(id, downloadedBytes, totalBytes, status, localUri)
 
+    suspend fun getDownloadByIdOnce(id: Long): DownloadEntity? = downloadDao.getByIdOnce(id)
+    suspend fun updateDownloadFileNameAndUri(id: Long, fileName: String, localUri: String?) =
+        downloadDao.updateFileNameAndUri(id, fileName, localUri)
+    suspend fun pauseInterruptedInAppDownloads() = downloadDao.pauseInterruptedInAppDownloads()
+
     suspend fun deleteDownload(id: Long) = downloadDao.deleteById(id)
     suspend fun clearCompletedDownloads() = downloadDao.clearCompleted()
 
-    suspend fun addShortcut(title: String, url: String) {
-        shortcutDao.insert(ShortcutEntity(title = title.ifBlank { url }, url = url))
+    suspend fun addShortcut(
+        title: String,
+        url: String,
+        parentFolderId: Long? = null,
+        colorArgb: Long = 0L
+    ) {
+        val nextOrder = (shortcutDao.getAllOnce().maxOfOrNull { it.sortOrder } ?: -1) + 1
+        shortcutDao.insert(
+            ShortcutEntity(
+                title = title.ifBlank { url },
+                url = url,
+                isFolder = false,
+                parentFolderId = parentFolderId,
+                colorArgb = colorArgb,
+                sortOrder = nextOrder
+            )
+        )
     }
 
-    suspend fun deleteShortcut(id: Long) = shortcutDao.deleteById(id)
+    suspend fun createSpeedDialFolder(title: String, colorArgb: Long = 0L): Long {
+        val nextOrder = (shortcutDao.getAllOnce().maxOfOrNull { it.sortOrder } ?: -1) + 1
+        return shortcutDao.insert(
+            ShortcutEntity(
+                title = title.ifBlank { "Folder" },
+                url = "",
+                isFolder = true,
+                parentFolderId = null,
+                colorArgb = colorArgb,
+                sortOrder = nextOrder
+            )
+        )
+    }
+
+    suspend fun updateShortcut(entity: ShortcutEntity) {
+        shortcutDao.update(entity)
+    }
+
+    suspend fun deleteShortcut(id: Long) = shortcutDao.deleteByIdOrChildren(id)
+
+    suspend fun moveShortcutOrder(itemId: Long, delta: Int) {
+        val all = shortcutDao.getAllOnce()
+        val target = all.firstOrNull { it.id == itemId } ?: return
+        val siblings = all.filter { it.parentFolderId == target.parentFolderId }.toMutableList()
+        val idx = siblings.indexOfFirst { it.id == itemId }
+        val newIdx = (idx + delta).coerceIn(0, siblings.lastIndex)
+        if (idx == -1 || idx == newIdx) return
+        val moved = siblings.removeAt(idx)
+        siblings.add(newIdx, moved)
+        val updated = siblings.mapIndexed { order, item -> item.copy(sortOrder = order) }
+        shortcutDao.updateAll(updated)
+    }
+
+    suspend fun seedDefaultSpeedDialsIfEmpty() {
+        if (shortcutDao.countOnce() > 0) return
+        insertDefaultSpeedDials()
+    }
+
+    suspend fun resetDefaultSpeedDials() {
+        shortcutDao.clearAll()
+        insertDefaultSpeedDials()
+    }
+
+    private suspend fun insertDefaultSpeedDials() {
+        var order = 0
+        com.example.browser.DEFAULT_SPEED_DIAL_FOLDERS.forEach { folderSeed ->
+            val folderId = shortcutDao.insert(
+                ShortcutEntity(
+                    title = folderSeed.title,
+                    url = "",
+                    isFolder = true,
+                    parentFolderId = null,
+                    sortOrder = order++
+                )
+            )
+            folderSeed.items.forEachIndexed { childIdx, item ->
+                shortcutDao.insert(
+                    ShortcutEntity(
+                        title = item.title,
+                        url = item.url,
+                        isFolder = false,
+                        parentFolderId = folderId,
+                        colorArgb = item.colorArgb,
+                        sortOrder = childIdx
+                    )
+                )
+            }
+        }
+        com.example.browser.DEFAULT_SPEED_DIALS.forEach { item ->
+            shortcutDao.insert(
+                ShortcutEntity(
+                    title = item.title,
+                    url = item.url,
+                    isFolder = false,
+                    parentFolderId = null,
+                    colorArgb = item.colorArgb,
+                    sortOrder = order++
+                )
+            )
+        }
+    }
 
     suspend fun addSavedPage(page: SavedPageEntity) = savedPageDao.insert(page)
     suspend fun deleteSavedPage(id: Long) = savedPageDao.deleteById(id)

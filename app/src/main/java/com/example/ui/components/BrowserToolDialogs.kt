@@ -2,6 +2,7 @@ package com.example.ui.components
 
 import android.content.Intent
 import android.provider.Settings
+import com.example.BuildConfig
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -290,9 +291,12 @@ fun AboutBrowserDialog(
         title = { Text("AA browse") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Version 1.0", style = MaterialTheme.typography.titleSmall)
                 Text(
-                    text = "A fast, privacy-first mobile browser featuring multi-tab management, network & cosmetic ad blocking, offline page archiving, media grabber, userscripts, password manager, reader mode, and adaptive dark mode.",
+                    text = "Version ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Text(
+                    text = "A fast, privacy-first mobile browser featuring multi-tab management, Chrome extensions, network & cosmetic ad blocking, offline page archiving, download resume/rename, PDF & Office document reader, password autofill, and Theme Studio.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

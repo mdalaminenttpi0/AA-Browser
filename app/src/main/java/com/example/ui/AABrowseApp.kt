@@ -1,18 +1,27 @@
 package com.example.ui
 
+import android.Manifest
 import android.app.Activity
 import android.app.PictureInPictureParams
 import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.view.View
 import android.webkit.WebChromeClient
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -38,18 +47,25 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.HideImage
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Login
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
@@ -71,7 +87,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -81,6 +100,7 @@ import androidx.core.graphics.drawable.IconCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.MainActivity
 import com.example.R
+import com.example.browser.BackgroundMediaService
 import com.example.browser.BrowserDestination
 import com.example.browser.BrowserViewModel
 import com.example.browser.BrowserWebViewHost
@@ -95,7 +115,6 @@ import com.example.data.prefs.AnimationStyle
 import com.example.data.prefs.ThemeMode
 import com.example.extensions.ChromeExtensionManager
 import com.example.ui.components.AboutBrowserDialog
-import com.example.ui.components.BrowserBottomBar
 import com.example.ui.components.BrowserMenuCallbacks
 import com.example.ui.components.BrowserMenuSheet
 import com.example.ui.components.BrowserTopBar
@@ -108,6 +127,7 @@ import com.example.ui.components.PrivacyShieldSheet
 import com.example.ui.components.TranslatePageDialog
 import com.example.ui.components.TtsMiniPlayerBar
 import com.example.ui.screens.AdblockFiltersScreen
+import com.example.ui.screens.DocumentReaderScreen
 import com.example.ui.screens.DownloadsScreen
 import com.example.ui.screens.ExtensionsScreen
 import com.example.ui.screens.LibraryScreen
@@ -151,11 +171,26 @@ fun AABrowseApp(
     val findCounts by viewModel.findMatchCounts.collectAsStateWithLifecycle()
     val pageSource by viewModel.pageSource.collectAsStateWithLifecycle()
     val readerArticle by viewModel.readerArticle.collectAsStateWithLifecycle()
+    val documentReaderState by viewModel.documentReaderState.collectAsStateWithLifecycle()
+    val pendingCredentialPrompt by viewModel.pendingCredentialPrompt.collectAsStateWithLifecycle()
+    val loginFormTabIds by viewModel.loginFormTabIds.collectAsStateWithLifecycle()
     val ttsState by viewModel.ttsManager.state.collectAsStateWithLifecycle()
     val canReopenClosedTab by viewModel.canReopenClosedTab.collectAsStateWithLifecycle()
 
     val activeTab = remember(tabs, activeTabId) {
         tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
+    }
+
+    var dismissedAutofillUrl by remember(activeTab.id, activeTab.url) { mutableStateOf(false) }
+    val matchingCredentials = remember(credentials, activeTab.url, activeTab.isHome) {
+        if (activeTab.isHome) emptyList()
+        else {
+            val host = activeTab.displayHost.lowercase().removePrefix("www.")
+            credentials.filter { cred ->
+                val ch = cred.host.lowercase().removePrefix("www.")
+                ch.isNotBlank() && (ch == host || host.endsWith(".$ch") || ch.endsWith(".$host"))
+            }
+        }
     }
 
     val activeDownloadCount = remember(downloads) {
@@ -205,9 +240,88 @@ fun AABrowseApp(
 
     val latestTabs by rememberUpdatedState(tabs)
     val latestActiveTab by rememberUpdatedState(activeTab)
+    val latestSettings by rememberUpdatedState(settings)
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { /* Foreground service continues gracefully even if notification is denied */ }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    val bgEnabled = latestSettings.backgroundPlayEnabled
+                    val playingTab = latestTabs.firstOrNull { !it.isHome && it.id == latestActiveTab.id }
+                        ?: latestTabs.firstOrNull { !it.isHome }
+                    if (bgEnabled && playingTab != null) {
+                        BackgroundMediaService.startOrUpdate(
+                            context = context,
+                            title = playingTab.title.ifBlank { playingTab.displayHost },
+                            host = playingTab.displayHost
+                        )
+                    }
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    webViewPool.onAppBackgrounded(latestSettings.backgroundPlayEnabled)
+                }
+                Lifecycle.Event.ON_START -> {
+                    webViewPool.onAppForegrounded(
+                        activeTabId = latestActiveTab.id,
+                        backgroundPlay = latestSettings.backgroundPlayEnabled
+                    )
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    DisposableEffect(context) {
+        val stopReceiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (intent?.action == BackgroundMediaService.ACTION_BG_PLAY_STOPPED) {
+                    viewModel.setBackgroundPlayEnabled(false)
+                    webViewPool.onAppForegrounded(
+                        activeTabId = latestActiveTab.id,
+                        backgroundPlay = false
+                    )
+                }
+            }
+        }
+        ContextCompat.registerReceiver(
+            context,
+            stopReceiver,
+            IntentFilter(BackgroundMediaService.ACTION_BG_PLAY_STOPPED),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        onDispose {
+            runCatching { context.unregisterReceiver(stopReceiver) }
+        }
+    }
+
+    val hasWebTab = tabs.any { !it.isHome }
+    LaunchedEffect(settings.backgroundPlayEnabled, activeTab.id, activeTab.isHome, activeTab.title, hasWebTab) {
+        if (settings.backgroundPlayEnabled && hasWebTab) {
+            val target = if (!activeTab.isHome) activeTab else tabs.first { !it.isHome }
+            BackgroundMediaService.startOrUpdate(
+                context = context,
+                title = target.title.ifBlank { target.displayHost },
+                host = target.displayHost
+            )
+        } else {
+            BackgroundMediaService.stop(context)
+        }
+    }
 
     DisposableEffect(Unit) {
-        onDispose { webViewPool.destroyAll() }
+        onDispose {
+            BackgroundMediaService.stop(context)
+            webViewPool.destroyAll()
+        }
     }
 
     LaunchedEffect(viewModel.webViewCommands) {
@@ -288,7 +402,15 @@ fun AABrowseApp(
                 onCloneTab = { viewModel.cloneCurrentTab() },
                 onReopenClosedTab = { viewModel.reopenLastClosedTab() },
                 onToggleMuteTab = { viewModel.toggleMuteForActiveTab() },
-                onBackgroundPlayToggle = { viewModel.setBackgroundPlayEnabled(it) },
+                onBackgroundPlayToggle = { enabled ->
+                    if (enabled &&
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                    viewModel.setBackgroundPlayEnabled(enabled)
+                },
                 onViewPageSource = {
                     pendingExternalSource = false
                     viewModel.requestPageSource()
@@ -418,7 +540,10 @@ fun AABrowseApp(
                 onEnterPip = {
                     enterPictureInPicture(context, viewModel::notifyMessage)
                 },
-                onOpenDownloads = { viewModel.navigateTo(BrowserDestination.DOWNLOADS) }
+                onOpenDownloads = { viewModel.navigateTo(BrowserDestination.DOWNLOADS) },
+                onToggleBottomToolbar = viewModel::setBottomAddressBar,
+                onToggleSingleLineToolbar = viewModel::setSingleLineToolbar,
+                onOpenDocumentReader = { viewModel.openDocumentReaderEmpty() }
             )
         }
 
@@ -454,14 +579,7 @@ fun AABrowseApp(
                                 val bottomOmnibox = settings.bottomAddressBar
 
                                 val renderAddressBar: @Composable () -> Unit = {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .then(
-                                                if (bottomOmnibox && isWideLayout) Modifier.navigationBarsPadding()
-                                                else Modifier
-                                            )
-                                    ) {
+                                    Box(modifier = Modifier.fillMaxWidth()) {
                                         BrowserTopBar(
                                             activeTab = activeTab,
                                             tabs = tabs,
@@ -470,6 +588,11 @@ fun AABrowseApp(
                                             searchEngine = settings.searchEngine,
                                             isWideLayout = isWideLayout,
                                             isBottomToolbar = bottomOmnibox,
+                                            singleLineToolbar = settings.singleLineToolbar,
+                                            showNavBack = settings.showNavBack,
+                                            showNavForward = settings.showNavForward,
+                                            showNavHome = settings.showNavHome,
+                                            showNavDownload = settings.showNavDownload,
                                             adBlockEnabled = settings.adBlockEnabled,
                                             isSiteAllowlisted = isSiteAllowlisted,
                                             isBookmarked = isBookmarked,
@@ -490,6 +613,12 @@ fun AABrowseApp(
                                             },
                                             onOpenDownloads = {
                                                 viewModel.navigateTo(BrowserDestination.DOWNLOADS)
+                                            },
+                                            onOpenQrScanner = {
+                                                viewModel.navigateTo(BrowserDestination.QR_SCANNER)
+                                            },
+                                            onOpenThemeStudio = {
+                                                viewModel.navigateTo(BrowserDestination.THEME_STUDIO)
                                             },
                                             onOpenMenu = { showMenuSheet = true }
                                         )
@@ -645,19 +774,14 @@ fun AABrowseApp(
                                             NewTabHomePage(
                                                 isIncognito = activeTab.isIncognito,
                                                 settings = settings,
-                                                bookmarks = bookmarks,
                                                 shortcuts = shortcuts,
-                                                onSearchBarClick = { omniboxFocusTrigger++ },
-                                                onOpenQrScanner = {
-                                                    viewModel.navigateTo(BrowserDestination.QR_SCANNER)
-                                                },
                                                 onOpenUrl = { url -> viewModel.submitOmniboxInput(url) },
                                                 onAddShortcut = viewModel::addCustomShortcut,
+                                                onCreateFolder = viewModel::createSpeedDialFolder,
+                                                onUpdateShortcut = viewModel::updateShortcutItem,
+                                                onMoveShortcutOrder = viewModel::moveShortcutOrder,
                                                 onDeleteShortcut = viewModel::deleteShortcut,
-                                                onOpenShieldSheet = { showShieldSheet = true },
-                                                onOpenThemeStudio = {
-                                                    viewModel.navigateTo(BrowserDestination.THEME_STUDIO)
-                                                }
+                                                onResetSpeedDials = viewModel::resetDefaultSpeedDials
                                             )
                                         } else if (activeTab.hasRenderCrash) {
                                             Box(
@@ -732,8 +856,10 @@ fun AABrowseApp(
                                                     viewModel.openUrlInNewTab(url, incognito = false)
                                                 },
                                                 onFindMatchesUpdated = viewModel::onFindMatchesUpdated,
-                                                onLongPressLink = { action -> pendingLinkAction = action },
+                                                 onLongPressLink = { action -> pendingLinkAction = action },
                                                 onElementPicked = viewModel::onElementPickedToHide,
+                                                onLoginSubmitted = viewModel::onLoginSubmitted,
+                                                onLoginFormPresence = viewModel::onLoginFormPresence,
                                                 onShowFullscreenView = { view, callback ->
                                                     fullscreenVideoView = view
                                                     customViewCallback = callback
@@ -746,6 +872,80 @@ fun AABrowseApp(
                                                     viewModel.recoverFromRendererCrash(crashedTabId)
                                                 }
                                             )
+                                        }
+                                    }
+
+                                    if (!isInPictureInPictureMode &&
+                                        !activeTab.isHome &&
+                                        !dismissedAutofillUrl &&
+                                        matchingCredentials.isNotEmpty() &&
+                                        loginFormTabIds.contains(activeTab.id)
+                                    ) {
+                                        val primaryCred = matchingCredentials.first()
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.secondaryContainer,
+                                            tonalElevation = 4.dp,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("autofill_suggestion_bar")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Key,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = "Saved login for ${primaryCred.host}",
+                                                        style = MaterialTheme.typography.labelLarge,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                    Text(
+                                                        text = primaryCred.username,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                                FilledTonalButton(
+                                                    onClick = { viewModel.autofillCredentialInActiveTab(primaryCred) },
+                                                    modifier = Modifier.testTag("autofill_fill_now_button")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Login,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                    Text("  Fill")
+                                                }
+                                                if (matchingCredentials.size > 1) {
+                                                    TextButton(
+                                                        onClick = {
+                                                            viewModel.navigateTo(BrowserDestination.PASSWORD_MANAGER)
+                                                        }
+                                                    ) {
+                                                        Text("All (${matchingCredentials.size})")
+                                                    }
+                                                }
+                                                IconButton(onClick = { dismissedAutofillUrl = true }) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Close,
+                                                        contentDescription = "Dismiss autofill"
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
 
@@ -768,25 +968,15 @@ fun AABrowseApp(
 
                                     if (!isInPictureInPictureMode && bottomOmnibox) {
                                         renderAddressBar()
-                                    }
-
-                                    if (!isInPictureInPictureMode && !isWideLayout) {
-                                        BrowserBottomBar(
-                                            canGoBack = activeTab.canGoBack,
-                                            canGoForward = activeTab.canGoForward,
-                                            tabCount = tabs.size,
-                                            isIncognito = activeTab.isIncognito,
-                                            activeDownloadCount = activeDownloadCount,
-                                            onBack = { viewModel.goBack() },
-                                            onForward = { viewModel.goForward() },
-                                            onHome = { viewModel.goHome() },
-                                            onOpenTabSwitcher = {
-                                                viewModel.navigateTo(BrowserDestination.TAB_SWITCHER)
-                                            },
-                                            onOpenDownloads = {
-                                                viewModel.navigateTo(BrowserDestination.DOWNLOADS)
-                                            },
-                                            onOpenMenu = { showMenuSheet = true }
+                                    } else if (!isInPictureInPictureMode) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .then(
+                                                    if (activeTab.isHome) Modifier
+                                                    else Modifier.background(MaterialTheme.colorScheme.surface.copy(alpha = settings.surfaceOpacity))
+                                                )
+                                                .navigationBarsPadding()
                                         )
                                     }
                                 }
@@ -816,7 +1006,10 @@ fun AABrowseApp(
                                 downloads = downloads,
                                 onOpenDownload = { viewModel.openDownload(it) },
                                 onShareDownload = { viewModel.shareDownload(it) },
-                                onRetryDownload = { viewModel.retryDownload(it) },
+                                onPauseDownload = { viewModel.pauseDownload(it) },
+                                onResumeDownload = { viewModel.resumeDownload(it) },
+                                onRenameDownload = { item, newName -> viewModel.renameDownload(item, newName) },
+                                onCopyDownloadLink = { viewModel.copyDownloadLink(it) },
                                 onDeleteDownload = { viewModel.deleteDownload(it) },
                                 onClearCompleted = { viewModel.clearCompletedDownloads() },
                                 onAddUrlDownload = { url -> viewModel.startDownload(url) },
@@ -853,6 +1046,12 @@ fun AABrowseApp(
                                 onRemoveAllowlistHost = viewModel::removeAllowlistHost,
                                 onClearAllBrowsingData = viewModel::clearAllBrowsingData,
                                 onOpenThemeStudio = { viewModel.navigateTo(BrowserDestination.THEME_STUDIO) },
+                                onSetBottomAddressBar = viewModel::setBottomAddressBar,
+                                onSetSingleLineToolbar = viewModel::setSingleLineToolbar,
+                                onSetShowNavBack = viewModel::setShowNavBack,
+                                onSetShowNavForward = viewModel::setShowNavForward,
+                                onSetShowNavHome = viewModel::setShowNavHome,
+                                onSetShowNavDownload = viewModel::setShowNavDownload,
                                 onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
                             )
                         }
@@ -935,7 +1134,9 @@ fun AABrowseApp(
                                     onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
                                 )
                             } else {
-                                viewModel.navigateTo(BrowserDestination.BROWSER)
+                                LaunchedEffect(Unit) {
+                                    viewModel.navigateTo(BrowserDestination.BROWSER)
+                                }
                             }
                         }
 
@@ -948,7 +1149,9 @@ fun AABrowseApp(
                                     onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
                                 )
                             } else {
-                                viewModel.navigateTo(BrowserDestination.BROWSER)
+                                LaunchedEffect(Unit) {
+                                    viewModel.navigateTo(BrowserDestination.BROWSER)
+                                }
                             }
                         }
 
@@ -993,8 +1196,22 @@ fun AABrowseApp(
                                 onSetCornerStyle = viewModel::setCornerStyle,
                                 onSetSurfaceOpacity = viewModel::setSurfaceOpacity,
                                 onSetBottomAddressBar = viewModel::setBottomAddressBar,
+                                onSetSingleLineToolbar = viewModel::setSingleLineToolbar,
+                                onSetShowNavBack = viewModel::setShowNavBack,
+                                onSetShowNavForward = viewModel::setShowNavForward,
+                                onSetShowNavHome = viewModel::setShowNavHome,
+                                onSetShowNavDownload = viewModel::setShowNavDownload,
                                 onApplyPreset = viewModel::applyThemePreset,
                                 onResetDefaults = viewModel::resetThemeToDefaults,
+                                onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
+                            )
+                        }
+
+                        BrowserDestination.DOCUMENT_READER -> {
+                            DocumentReaderScreen(
+                                state = documentReaderState,
+                                onOpenDocumentUri = { uri, mime -> viewModel.openDocumentUri(uri, mime) },
+                                onMessage = viewModel::notifyMessage,
                                 onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
                             )
                         }
@@ -1181,6 +1398,88 @@ fun AABrowseApp(
                 },
                 dismissButton = {
                     TextButton(onClick = { pendingLinkAction = null }) { Text("Cancel") }
+                }
+            )
+        }
+
+        pendingCredentialPrompt?.let { prompt ->
+            var hostInput by remember(prompt) { mutableStateOf(prompt.host) }
+            var userInput by remember(prompt) { mutableStateOf(prompt.username) }
+            var passInput by remember(prompt) { mutableStateOf(prompt.password) }
+            var revealPass by remember(prompt) { mutableStateOf(false) }
+            val isUpdate = prompt.existingCredentialId != null
+
+            AlertDialog(
+                onDismissRequest = viewModel::dismissPendingCredential,
+                icon = { Icon(Icons.Rounded.Key, contentDescription = null) },
+                title = {
+                    Text(if (isUpdate) "Update Saved Password?" else "Save Login Details?")
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = if (isUpdate) {
+                                "Update the saved password for ${prompt.host}?"
+                            } else {
+                                "Save your username and password for future autofill, editing, or removal in Password Manager."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedTextField(
+                            value = hostInput,
+                            onValueChange = { hostInput = it },
+                            singleLine = true,
+                            label = { Text("Website") },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = userInput,
+                            onValueChange = { userInput = it },
+                            singleLine = true,
+                            label = { Text("Username / Email") },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("save_login_username_input")
+                        )
+                        OutlinedTextField(
+                            value = passInput,
+                            onValueChange = { passInput = it },
+                            singleLine = true,
+                            visualTransformation = if (revealPass) VisualTransformation.None else PasswordVisualTransformation(),
+                            trailingIcon = {
+                                IconButton(onClick = { revealPass = !revealPass }) {
+                                    Icon(
+                                        imageVector = if (revealPass) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                        contentDescription = "Toggle password visibility"
+                                    )
+                                }
+                            },
+                            label = { Text("Password") },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("save_login_password_input")
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            viewModel.confirmSavePendingCredential(hostInput, userInput, passInput)
+                        },
+                        enabled = hostInput.isNotBlank() && userInput.isNotBlank() && passInput.isNotBlank(),
+                        modifier = Modifier.testTag("confirm_save_login_button")
+                    ) {
+                        Text(if (isUpdate) "Update" else "Save")
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = viewModel::dismissPendingCredential,
+                        modifier = Modifier.testTag("dismiss_save_login_button")
+                    ) {
+                        Text("Not now")
+                    }
                 }
             )
         }

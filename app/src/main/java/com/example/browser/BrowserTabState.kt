@@ -27,7 +27,8 @@ enum class BrowserDestination {
     READER_MODE,
     PAGE_SOURCE,
     EXTENSIONS,
-    THEME_STUDIO
+    THEME_STUDIO,
+    DOCUMENT_READER
 }
 
 enum class ResourceCategory(val label: String) {
@@ -89,18 +90,69 @@ data class SpeedDialItem(
     val title: String,
     val url: String,
     val subtitle: String,
-    val badgeLetter: String
+    val badgeLetter: String,
+    val colorArgb: Long = 0L
+)
+
+data class SpeedDialSeedFolder(
+    val title: String,
+    val items: List<SpeedDialItem>
+)
+
+val DEFAULT_SPEED_DIAL_FOLDERS = listOf(
+    SpeedDialSeedFolder(
+        title = "Media",
+        items = listOf(
+            SpeedDialItem("YouTube", "https://m.youtube.com", "Videos", "Y", 0xFFFF0000),
+            SpeedDialItem("Spotify", "https://open.spotify.com", "Music", "S", 0xFF1DB954),
+            SpeedDialItem("Twitch", "https://m.twitch.tv", "Streams", "T", 0xFF9146FF),
+            SpeedDialItem("SoundCloud", "https://m.soundcloud.com", "Audio", "C", 0xFFFF5500)
+        )
+    ),
+    SpeedDialSeedFolder(
+        title = "Tools",
+        items = listOf(
+            SpeedDialItem("Translate", "https://translate.google.com", "Languages", "G", 0xFF1A73E8),
+            SpeedDialItem("Maps", "https://www.openstreetmap.org", "Open Maps", "M", 0xFF2E7D32),
+            SpeedDialItem("Speedtest", "https://fast.com", "Internet Speed", "F", 0xFFE50914),
+            SpeedDialItem("Archive", "https://web.archive.org", "Wayback", "A", 0xFF334155)
+        )
+    ),
+    SpeedDialSeedFolder(
+        title = "Learning",
+        items = listOf(
+            SpeedDialItem("Wikipedia", "https://en.m.wikipedia.org", "Encyclopedia", "W", 0xFF3366CC),
+            SpeedDialItem("MDN Docs", "https://developer.mozilla.org", "Web Docs", "M", 0xFF111827),
+            SpeedDialItem("Khan", "https://www.khanacademy.org", "Courses", "K", 0xFF14BF96),
+            SpeedDialItem("Coursera", "https://www.coursera.org", "Study", "C", 0xFF0056D2)
+        )
+    ),
+    SpeedDialSeedFolder(
+        title = "Dev & Web",
+        items = listOf(
+            SpeedDialItem("GitHub", "https://github.com", "Code & Repos", "G", 0xFF24292E),
+            SpeedDialItem("Hacker News", "https://news.ycombinator.com", "Tech Feed", "Y", 0xFFFF6600),
+            SpeedDialItem("Chrome Store", "https://chromewebstore.google.com", "Extensions", "C", 0xFF0F9D58),
+            SpeedDialItem("CodePen", "https://codepen.io", "Sandbox", "P", 0xFF0F172A)
+        )
+    )
 )
 
 val DEFAULT_SPEED_DIALS = listOf(
-    SpeedDialItem("DuckDuckGo", "https://duckduckgo.com", "Private Search", "D"),
-    SpeedDialItem("Wikipedia", "https://en.m.wikipedia.org", "Encyclopedia", "W"),
-    SpeedDialItem("Hacker News", "https://news.ycombinator.com", "Tech Feed", "Y"),
-    SpeedDialItem("GitHub", "https://github.com", "Code & Repos", "G"),
-    SpeedDialItem("MDN Docs", "https://developer.mozilla.org", "Web Reference", "M"),
-    SpeedDialItem("BBC News", "https://www.bbc.com/news", "World News", "B"),
-    SpeedDialItem("Chrome Store", "https://chromewebstore.google.com", "Extensions", "C"),
-    SpeedDialItem("OpenStreetMap", "https://www.openstreetmap.org", "Open Maps", "O")
+    SpeedDialItem("Google", "https://www.google.com", "Search", "G", 0xFF4285F4),
+    SpeedDialItem("YouTube", "https://m.youtube.com", "Videos", "Y", 0xFFFF0000),
+    SpeedDialItem("GitHub", "https://github.com", "Code & Repos", "G", 0xFF24292E),
+    SpeedDialItem("DuckDuckGo", "https://duckduckgo.com", "Private Search", "D", 0xFFDE5833),
+    SpeedDialItem("Wikipedia", "https://en.m.wikipedia.org", "Encyclopedia", "W", 0xFF3366CC),
+    SpeedDialItem("Translate", "https://translate.google.com", "Translate", "T", 0xFF1A73E8),
+    SpeedDialItem("WhatsApp", "https://web.whatsapp.com", "Messaging", "W", 0xFF25D366),
+    SpeedDialItem("BBC News", "https://www.bbc.com/news", "World News", "B", 0xFFBB1919),
+    SpeedDialItem("Chrome Store", "https://chromewebstore.google.com", "Extensions", "C", 0xFF0F9D58),
+    SpeedDialItem("Gmail", "https://mail.google.com", "Email", "M", 0xFFEA4335),
+    SpeedDialItem("Reddit", "https://www.reddit.com", "Communities", "R", 0xFFFF4500),
+    SpeedDialItem("OpenMaps", "https://www.openstreetmap.org", "Open Maps", "O", 0xFF16A34A),
+    SpeedDialItem("Chess.com", "https://www.chess.com", "Games", "C", 0xFF7FA650),
+    SpeedDialItem("Hacker News", "https://news.ycombinator.com", "Tech Feed", "Y", 0xFFFF6600)
 )
 
 fun resolveInputToUrl(rawInput: String, searchEngine: SearchEngine): String {
