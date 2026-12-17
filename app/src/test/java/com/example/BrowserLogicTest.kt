@@ -371,4 +371,15 @@ class BrowserLogicTest {
         assertEquals(0.253125f, landscapeFit.scaleX, 0.001f)
         assertEquals(1.0f, landscapeFit.scaleY, 0.001f)
     }
+
+    @Test
+    fun appIconManager_mapsAllEffectsToUniqueAliasesAndMipmaps() {
+        val aliases = BrowserIconEffect.entries.map { com.example.browser.AppIconManager.aliasClassNameFor(it) }
+        val mipmaps = BrowserIconEffect.entries.map { com.example.browser.AppIconManager.mipmapResFor(it) }
+        assertEquals(BrowserIconEffect.entries.size, aliases.distinct().size)
+        assertEquals(BrowserIconEffect.entries.size, mipmaps.distinct().size)
+        assertEquals("com.example.AppIconNormal", com.example.browser.AppIconManager.aliasClassNameFor(BrowserIconEffect.NORMAL))
+        assertEquals("com.example.AppIconFire", com.example.browser.AppIconManager.aliasClassNameFor(BrowserIconEffect.FIRE))
+        assertEquals("com.example.AppIconRain", com.example.browser.AppIconManager.aliasClassNameFor(BrowserIconEffect.RAIN))
+    }
 }

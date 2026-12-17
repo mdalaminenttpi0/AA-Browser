@@ -599,6 +599,7 @@ fun AABrowseApp(
                             BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                                 val isWideLayout = maxWidth >= 700.dp
                                 val bottomOmnibox = settings.bottomAddressBar
+                                val introActive = showLaunchIntro && !isInPictureInPictureMode
 
                                 val renderAddressBar: @Composable () -> Unit = {
                                     Box(modifier = Modifier.fillMaxWidth()) {
@@ -649,7 +650,7 @@ fun AABrowseApp(
                                 }
 
                                 Column(modifier = Modifier.fillMaxSize()) {
-                                    if (!isInPictureInPictureMode && bottomOmnibox) {
+                                    if (!isInPictureInPictureMode && !introActive && bottomOmnibox) {
                                         Box(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -658,7 +659,11 @@ fun AABrowseApp(
                                         )
                                     }
 
-                                    if (!isInPictureInPictureMode && !bottomOmnibox) {
+                                    AnimatedVisibility(
+                                        visible = !isInPictureInPictureMode && !introActive && !bottomOmnibox,
+                                        enter = fadeIn(tween(380)),
+                                        exit = ExitTransition.None
+                                    ) {
                                         renderAddressBar()
                                     }
 
@@ -805,7 +810,8 @@ fun AABrowseApp(
                                                 onMoveShortcutOrder = viewModel::moveShortcutOrder,
                                                 onDeleteShortcut = viewModel::deleteShortcut,
                                                 onResetSpeedDials = viewModel::resetDefaultSpeedDials,
-                                                onOpenIconEffects = { showIconEffectSheet = true }
+                                                onOpenIconEffects = { showIconEffectSheet = true },
+                                                hideBrowseIcons = introActive
                                             )
                                         } else if (activeTab.hasRenderCrash) {
                                             Box(
@@ -993,9 +999,9 @@ fun AABrowseApp(
                                         )
                                     }
 
-                                    if (!isInPictureInPictureMode && bottomOmnibox) {
+                                    if (!isInPictureInPictureMode && !introActive && bottomOmnibox) {
                                         renderAddressBar()
-                                    } else if (!isInPictureInPictureMode) {
+                                    } else if (!isInPictureInPictureMode && !introActive) {
                                         Box(
                                             modifier = Modifier
                                                 .fillMaxWidth()

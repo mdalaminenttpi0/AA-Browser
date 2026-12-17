@@ -1,6 +1,9 @@
 package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -85,6 +88,7 @@ fun NewTabHomePage(
     onDeleteShortcut: (Long) -> Unit,
     onResetSpeedDials: () -> Unit,
     onOpenIconEffects: () -> Unit = {},
+    hideBrowseIcons: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val semantic = LocalBrowserColors.current
@@ -147,14 +151,20 @@ fun NewTabHomePage(
             gridSlots.chunked(columns)
         }
 
-        LazyColumn(
+        AnimatedVisibility(
+            visible = !hideBrowseIcons,
+            enter = fadeIn(tween(380)),
+            exit = ExitTransition.None,
             modifier = Modifier
                 .fillMaxSize()
                 .widthIn(max = 920.dp)
-                .align(Alignment.TopCenter),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .align(Alignment.TopCenter)
         ) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
             // Top-right Tune / Edit Quick Access bar (bookmarks stay hidden on Start Page)
             item {
                 Row(
@@ -421,6 +431,7 @@ fun NewTabHomePage(
 
             item {
                 Spacer(modifier = Modifier.height(24.dp))
+            }
             }
         }
     }

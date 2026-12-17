@@ -1497,7 +1497,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun setWallpaperBlur(blur: Float) = viewModelScope.launch { prefsRepo.setWallpaperBlur(blur) }
     fun setAnimatedWallpaper(enabled: Boolean) = viewModelScope.launch { prefsRepo.setAnimatedWallpaper(enabled) }
     fun setAnimationStyle(style: AnimationStyle) = viewModelScope.launch { prefsRepo.setAnimationStyle(style) }
-    fun setIconEffect(effect: BrowserIconEffect) = viewModelScope.launch { prefsRepo.setIconEffect(effect) }
+    fun setIconEffect(effect: BrowserIconEffect) = viewModelScope.launch {
+        prefsRepo.setIconEffect(effect)
+        AppIconManager.applyLauncherAppIcon(app, effect)
+        _snackbarMessages.tryEmit("App icon updated to ${effect.label}")
+    }
     fun setUiTextScale(scale: Float) = viewModelScope.launch { prefsRepo.setUiTextScale(scale) }
     fun setWebTextZoom(zoom: Int) = viewModelScope.launch { prefsRepo.setWebTextZoom(zoom) }
     fun setTextStyleOption(option: TextStyleOption) = viewModelScope.launch { prefsRepo.setTextStyleOption(option) }
@@ -1552,6 +1556,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun resetThemeToDefaults() = viewModelScope.launch {
         prefsRepo.resetThemeToDefaults()
+        AppIconManager.applyLauncherAppIcon(app, BrowserIconEffect.NORMAL)
         _snackbarMessages.tryEmit("Theme reset to defaults")
     }
 

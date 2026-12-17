@@ -8,6 +8,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -53,12 +54,15 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.R
 import com.example.data.prefs.BrowserIconEffect
 import kotlin.math.PI
 import kotlin.math.cos
@@ -131,29 +135,29 @@ fun AABrowseBrandMark(
         phaseOverride = phaseOverride,
         modifier = modifier.size(size)
     ) {
-        val accent = MaterialTheme.colorScheme.primary
-        val secondary = MaterialTheme.colorScheme.tertiary
+        val backdropColors = when (effect) {
+            BrowserIconEffect.NORMAL -> listOf(Color(0xFF0F172A), Color(0xFF1E293B))
+            BrowserIconEffect.FIRE -> listOf(Color(0xFF431407), Color(0xFF9A3412))
+            BrowserIconEffect.RAIN -> listOf(Color(0xFF082032), Color(0xFF0369A1))
+            BrowserIconEffect.SNOW -> listOf(Color(0xFF0F172A), Color(0xFF1E3A5F))
+            BrowserIconEffect.LIGHTNING -> listOf(Color(0xFF090D1F), Color(0xFF312E81))
+            BrowserIconEffect.SPARKLE -> listOf(Color(0xFF130926), Color(0xFF581C87))
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .clip(CircleShape)
-                .background(
-                    Brush.linearGradient(
-                        listOf(
-                            accent,
-                            secondary.copy(alpha = 0.85f)
-                        )
-                    )
-                )
+                .background(Brush.linearGradient(backdropColors))
                 .border(1.dp, Color.White.copy(alpha = 0.35f), CircleShape),
             contentAlignment = Alignment.Center
         ) {
-            Text(
-                text = "AA",
-                color = Color.White,
-                fontWeight = FontWeight.ExtraBold,
-                fontSize = (size.value * 0.38f).sp,
-                letterSpacing = (-0.5).sp
+            Image(
+                painter = painterResource(id = R.drawable.ic_aa_shield_emblem),
+                contentDescription = "AA browse app icon",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding((size.value * 0.06f).dp)
             )
         }
     }
@@ -280,12 +284,12 @@ fun BrowserIconEffectSelectorSheet(
                 )
                 Column {
                     Text(
-                        text = "Browser Icon Animation",
+                        text = "App Icon & Animation",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Choose Normal, Blazing Fire, Rain, Snowfall, Storm or Starlight",
+                        text = "Switch your home screen app icon style and live in-app icon animation",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

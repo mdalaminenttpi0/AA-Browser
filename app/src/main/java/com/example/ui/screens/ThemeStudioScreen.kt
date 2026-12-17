@@ -573,7 +573,7 @@ fun ThemeStudioScreen(
                         HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
                         Text(
-                            text = "Browser Icon Animation",
+                            text = "App Icon & Animation",
                             style = MaterialTheme.typography.titleSmall
                         )
                         Text(

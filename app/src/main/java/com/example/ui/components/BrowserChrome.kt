@@ -1284,7 +1284,7 @@ fun BrowserMenuSheet(
                         callbacks.onOpenExtensionPopup(ext)
                     }
                 }
-            MenuItem(Icons.Rounded.AutoAwesome, "Browser icon animation (${settings.iconEffect.label})") {
+            MenuItem(Icons.Rounded.AutoAwesome, "App icon & animation (${settings.iconEffect.label})") {
                 onDismiss(); callbacks.onOpenIconEffects()
             }
             MenuItem(Icons.Rounded.Palette, "Theme Studio (Wallpaper, Fonts & Animations)") {
