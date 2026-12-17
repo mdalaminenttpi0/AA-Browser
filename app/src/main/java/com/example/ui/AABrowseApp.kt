@@ -23,6 +23,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.spring
@@ -123,6 +124,7 @@ import com.example.ui.components.ExtensionPopupSheet
 import com.example.ui.components.FindInPageBar
 import com.example.ui.components.GrabberAndResourcesSheet
 import com.example.ui.components.ImportCookiesDialog
+import com.example.ui.components.LaunchIntroOverlay
 import com.example.ui.components.PrivacyShieldSheet
 import com.example.ui.components.TranslatePageDialog
 import com.example.ui.components.TtsMiniPlayerBar
@@ -150,6 +152,8 @@ import com.example.ui.theme.LocalBrowserColors
 fun AABrowseApp(
     viewModel: BrowserViewModel,
     isInPictureInPictureMode: Boolean = false,
+    showLaunchIntro: Boolean = false,
+    onLaunchIntroFinished: () -> Unit = {},
     onExitApp: (removeTask: Boolean) -> Unit = {}
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -369,11 +373,19 @@ fun AABrowseApp(
         }
     }
 
-    AABrowseTheme(settings = settings) {
+    AABrowseTheme(
+        settings = settings,
+        forceDarkSystemBars = showLaunchIntro && !isInPictureInPictureMode
+    ) {
         val isDarkTheme = LocalBrowserColors.current.isDark
 
+        // Handle hardware back while launch intro video is playing
+        BackHandler(enabled = showLaunchIntro && !isInPictureInPictureMode) {
+            onLaunchIntroFinished()
+        }
+
         // Handle hardware back when HTML5 fullscreen video is showing
-        BackHandler(enabled = fullscreenVideoView != null) {
+        BackHandler(enabled = !showLaunchIntro && fullscreenVideoView != null) {
             customViewCallback?.onCustomViewHidden()
             fullscreenVideoView = null
             customViewCallback = null
@@ -381,7 +393,8 @@ fun AABrowseApp(
 
         // Back button inside browser navigates WebView back or dismisses find bar
         BackHandler(
-            enabled = fullscreenVideoView == null &&
+            enabled = !showLaunchIntro &&
+                fullscreenVideoView == null &&
                 destination == BrowserDestination.BROWSER &&
                 (showFindBar || activeTab.isElementPickerActive || activeTab.canGoBack)
         ) {
@@ -547,10 +560,11 @@ fun AABrowseApp(
             )
         }
 
-        Scaffold(
-            contentWindowInsets = WindowInsets(0, 0, 0, 0),
-            snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
-        ) { scaffoldPadding ->
+        Box(modifier = Modifier.fillMaxSize()) {
+            Scaffold(
+                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
+            ) { scaffoldPadding ->
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -1231,6 +1245,15 @@ fun AABrowseApp(
                         )
                     }
                 }
+            }
+        }
+
+            AnimatedVisibility(
+                visible = showLaunchIntro && !isInPictureInPictureMode,
+                enter = EnterTransition.None,
+                exit = fadeOut(tween(420))
+            ) {
+                LaunchIntroOverlay(onFinished = onLaunchIntroFinished)
             }
         }
 

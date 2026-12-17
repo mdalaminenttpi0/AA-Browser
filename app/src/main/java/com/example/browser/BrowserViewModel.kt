@@ -219,6 +219,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     val loginFormTabIds: StateFlow<Set<String>> = _loginFormTabIds.asStateFlow()
 
     private val initialBlankTabId = _tabs.value.first().id
+    @Volatile
+    private var preferHomeOnColdLaunch = false
     private var downloadPollerJob: Job? = null
     private val activeDownloadJobs = ConcurrentHashMap<Long, Job>()
     private var lastRecordedHistoryUrl: Pair<String, String>? = null
@@ -231,6 +233,21 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         ensureDefaultSpeedDialsSeeded()
         startDownloadPollingIfNeeded()
         observeDownloadsForPolling()
+    }
+
+    fun openHomeTabOnLaunch() {
+        preferHomeOnColdLaunch = true
+        _destination.value = BrowserDestination.BROWSER
+        val current = _tabs.value
+        val existingHome = current.firstOrNull { it.isHome && !it.isIncognito }
+            ?: current.firstOrNull { it.isHome }
+        if (existingHome != null) {
+            _activeTabId.value = existingHome.id
+        } else {
+            val freshHome = BrowserTab(isDesktopMode = settings.value.desktopModeDefault)
+            _tabs.update { it + freshHome }
+            _activeTabId.value = freshHome.id
+        }
     }
 
     private fun ensureDefaultSpeedDialsSeeded() {
@@ -265,11 +282,26 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 val startupAddedTabs = current.filter { tab ->
                     tab.id != initialBlankTabId || !tab.isHome || tab.isLoading
                 }
-                val merged = (restored + startupAddedTabs).distinctBy { it.id }
-                _tabs.value = merged
-                if (startupAddedTabs.isEmpty()) {
-                    _activeTabId.value = restored.maxByOrNull { it.lastAccessedAt }?.id
-                        ?: restored.first().id
+                if (preferHomeOnColdLaunch && startupAddedTabs.isEmpty()) {
+                    val savedHome = restored
+                        .filter { it.isHome }
+                        .maxByOrNull { it.lastAccessedAt }
+                    if (savedHome != null) {
+                        _tabs.value = restored
+                        _activeTabId.value = savedHome.id
+                    } else {
+                        val initialHome = current.firstOrNull { it.id == initialBlankTabId && it.isHome }
+                            ?: BrowserTab(isDesktopMode = settings.value.desktopModeDefault)
+                        _tabs.value = (restored + initialHome).distinctBy { it.id }
+                        _activeTabId.value = initialHome.id
+                    }
+                } else {
+                    val merged = (restored + startupAddedTabs).distinctBy { it.id }
+                    _tabs.value = merged
+                    if (startupAddedTabs.isEmpty()) {
+                        _activeTabId.value = restored.maxByOrNull { it.lastAccessedAt }?.id
+                            ?: restored.first().id
+                    }
                 }
             }
         }

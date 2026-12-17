@@ -17,6 +17,7 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var viewModel: BrowserViewModel
     private var inPipMode by mutableStateOf(false)
+    private var showLaunchIntro by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -28,13 +29,20 @@ class MainActivity : ComponentActivity() {
         )[BrowserViewModel::class.java]
 
         if (savedInstanceState == null) {
-            handleIncomingIntent(intent)
+            if (isExternalOpenIntent(intent)) {
+                handleIncomingIntent(intent)
+            } else {
+                showLaunchIntro = true
+                viewModel.openHomeTabOnLaunch()
+            }
         }
 
         setContent {
             AABrowseApp(
                 viewModel = viewModel,
                 isInPictureInPictureMode = inPipMode,
+                showLaunchIntro = showLaunchIntro,
+                onLaunchIntroFinished = { showLaunchIntro = false },
                 onExitApp = { removeTask ->
                     if (removeTask) {
                         finishAndRemoveTask()
@@ -49,6 +57,9 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (isExternalOpenIntent(intent)) {
+            showLaunchIntro = false
+        }
         handleIncomingIntent(intent)
     }
 
@@ -58,6 +69,23 @@ class MainActivity : ComponentActivity() {
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         inPipMode = isInPictureInPictureMode
+    }
+
+    private fun isExternalOpenIntent(intent: Intent?): Boolean {
+        if (intent == null) return false
+        return when (intent.action) {
+            Intent.ACTION_VIEW -> intent.data != null
+            Intent.ACTION_SEND -> {
+                val hasStream = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, android.net.Uri::class.java) != null
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra<android.net.Uri>(Intent.EXTRA_STREAM) != null
+                }
+                hasStream || !intent.getStringExtra(Intent.EXTRA_TEXT).isNullOrBlank()
+            }
+            else -> false
+        }
     }
 
     private fun handleIncomingIntent(intent: Intent?) {

@@ -187,6 +187,7 @@ val LocalBrowserColors = staticCompositionLocalOf {
 fun AABrowseTheme(
     settings: BrowserSettings = BrowserSettings(),
     dynamicColor: Boolean = false,
+    forceDarkSystemBars: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val systemDark = isSystemInDarkTheme()
@@ -222,12 +223,13 @@ fun AABrowseTheme(
 
     val view = LocalView.current
     if (!view.isInEditMode) {
+        val useLightSystemBarIcons = !darkTheme && !forceDarkSystemBars
         SideEffect {
             val window = (view.context as? Activity)?.window
             if (window != null) {
                 val controller = WindowCompat.getInsetsController(window, view)
-                controller.isAppearanceLightStatusBars = !darkTheme
-                controller.isAppearanceLightNavigationBars = !darkTheme
+                controller.isAppearanceLightStatusBars = useLightSystemBarIcons
+                controller.isAppearanceLightNavigationBars = useLightSystemBarIcons
             }
         }
     }
