@@ -1,17 +1,22 @@
 package com.example.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -35,10 +40,12 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.ExitToApp
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddHome
-import androidx.compose.material.icons.rounded.AddToHomeScreen
 import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.InstallMobile
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Bookmark
@@ -92,9 +99,8 @@ import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VideoLibrary
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
-import androidx.compose.material.icons.rounded.VolumeOff
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Checkbox
@@ -120,6 +126,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalFocusManager
@@ -143,14 +150,15 @@ import com.example.data.prefs.BrowserIconEffect
 import com.example.data.prefs.BrowserSettings
 import com.example.data.prefs.SearchEngine
 import com.example.ui.theme.LocalBrowserColors
+import com.example.ui.theme.threeDBarBevel
+import com.example.ui.theme.threeDSphere
+import com.example.ui.theme.threeDSurface
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun BrowserTopBar(
     activeTab: BrowserTab,
     tabs: List<BrowserTab>,
-    bookmarks: List<BookmarkEntity>,
-    history: List<HistoryEntity>,
     searchEngine: SearchEngine,
     isWideLayout: Boolean,
     isBottomToolbar: Boolean,
@@ -164,7 +172,11 @@ fun BrowserTopBar(
     isBookmarked: Boolean,
     activeDownloadCount: Int,
     focusTrigger: Int,
+    isOmniboxFocused: Boolean,
+    omniboxText: String,
     iconEffect: BrowserIconEffect = BrowserIconEffect.NORMAL,
+    onOmniboxFocusChanged: (Boolean) -> Unit,
+    onOmniboxTextChanged: (String) -> Unit,
     onSubmitInput: (String) -> Unit,
     onShieldClick: () -> Unit,
     onToggleBookmark: () -> Unit,
@@ -185,21 +197,14 @@ fun BrowserTopBar(
     val focusRequester = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
 
-    var isFocused by remember { mutableStateOf(false) }
-    var textValue by remember(activeTab.id, activeTab.url) {
-        mutableStateOf(if (activeTab.isHome) "" else activeTab.url)
-    }
+    val isFocused = isOmniboxFocused
+    val textValue = omniboxText
 
     LaunchedEffect(focusTrigger) {
         if (focusTrigger > 0) {
-            textValue = if (activeTab.isHome) "" else activeTab.url
+            onOmniboxTextChanged(if (activeTab.isHome) "" else activeTab.url)
             focusRequester.requestFocus()
         }
-    }
-
-    val suggestions: List<OmniboxSuggestion> = remember(isFocused, textValue, bookmarks, history) {
-        if (!isFocused) emptyList()
-        else computeOmniboxSuggestions(textValue, bookmarks, history, limit = 5)
     }
 
     val progressBar: @Composable () -> Unit = {
@@ -221,7 +226,11 @@ fun BrowserTopBar(
         } else {
             MaterialTheme.colorScheme.surface.copy(alpha = semantic.surfaceOpacity)
         },
-        tonalElevation = 2.dp
+        tonalElevation = 2.dp,
+        modifier = Modifier.threeDBarBevel(
+            isDark = semantic.isDark,
+            highlightTop = !isBottomToolbar
+        )
     ) {
         Column(
             modifier = Modifier
@@ -230,20 +239,6 @@ fun BrowserTopBar(
         ) {
             if (isBottomToolbar) {
                 progressBar()
-            }
-
-            if (isBottomToolbar) {
-                AnimatedVisibility(visible = isFocused && (suggestions.isNotEmpty() || textValue.isNotBlank())) {
-                    OmniboxSuggestionList(
-                        query = textValue,
-                        searchEngine = searchEngine,
-                        suggestions = suggestions,
-                        onSelectUrl = { target ->
-                            focusManager.clearFocus()
-                            onSubmitInput(target)
-                        }
-                    )
-                }
             }
 
             Column(
@@ -312,19 +307,26 @@ fun BrowserTopBar(
                                 ) {
                                     Surface(
                                         shape = RoundedCornerShape(9.dp),
-                                        color = if (selected) {
-                                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.88f)
-                                        } else {
-                                            MaterialTheme.colorScheme.surface.copy(alpha = 0.25f)
-                                        },
-                                        border = if (selected) {
-                                            BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
-                                        } else {
-                                            null
-                                        },
+                                        color = Color.Transparent,
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .height(28.dp)
+                                            .then(
+                                                if (selected) {
+                                                    Modifier.threeDSurface(
+                                                        cornerRadius = 9.dp,
+                                                        baseColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.92f),
+                                                        isPressedOrSelected = true,
+                                                        extrudeDp = 2.dp,
+                                                        shadowDp = 3.dp
+                                                    )
+                                                } else {
+                                                    Modifier.background(
+                                                        MaterialTheme.colorScheme.surface.copy(alpha = 0.30f),
+                                                        RoundedCornerShape(9.dp)
+                                                    )
+                                                }
+                                            )
                                     ) {
                                         Row(
                                             modifier = Modifier
@@ -509,14 +511,17 @@ fun BrowserTopBar(
                     ) {
                         Surface(
                             shape = RoundedCornerShape(18.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.78f),
-                            border = BorderStroke(
-                                width = if (isFocused) 1.5.dp else 1.dp,
-                                color = if (isFocused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-                            ),
+                            color = Color.Transparent,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(34.dp)
+                                .threeDSurface(
+                                    cornerRadius = 18.dp,
+                                    baseColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.86f),
+                                    isPressedOrSelected = isFocused,
+                                    extrudeDp = 2.5.dp,
+                                    shadowDp = 4.dp
+                                )
                         ) {}
 
                         Row(
@@ -638,7 +643,7 @@ fun BrowserTopBar(
                                 }
                                 BasicTextField(
                                     value = if (isFocused) textValue else if (activeTab.isHome) "" else activeTab.displayHost,
-                                    onValueChange = { textValue = it },
+                                    onValueChange = onOmniboxTextChanged,
                                     singleLine = true,
                                     textStyle = MaterialTheme.typography.bodySmall.copy(
                                         color = MaterialTheme.colorScheme.onSurface
@@ -660,9 +665,9 @@ fun BrowserTopBar(
                                         .focusRequester(focusRequester)
                                         .onFocusChanged { state ->
                                             if (state.isFocused && !isFocused) {
-                                                textValue = if (activeTab.isHome) "" else activeTab.url
+                                                onOmniboxTextChanged(if (activeTab.isHome) "" else activeTab.url)
                                             }
-                                            isFocused = state.isFocused
+                                            onOmniboxFocusChanged(state.isFocused)
                                         }
                                         .testTag("omnibox_input")
                                 )
@@ -670,7 +675,7 @@ fun BrowserTopBar(
 
                             if (isFocused && textValue.isNotEmpty()) {
                                 IconButton(
-                                    onClick = { textValue = "" },
+                                    onClick = { onOmniboxTextChanged("") },
                                     modifier = Modifier.testTag("omnibox_clear_button")
                                 ) {
                                     Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.cd_clear_url), modifier = Modifier.size(17.dp))
@@ -812,17 +817,6 @@ fun BrowserTopBar(
             }
 
             if (!isBottomToolbar) {
-                AnimatedVisibility(visible = isFocused && (suggestions.isNotEmpty() || textValue.isNotBlank())) {
-                    OmniboxSuggestionList(
-                        query = textValue,
-                        searchEngine = searchEngine,
-                        suggestions = suggestions,
-                        onSelectUrl = { target ->
-                            focusManager.clearFocus()
-                            onSubmitInput(target)
-                        }
-                    )
-                }
                 progressBar()
             }
         }
@@ -830,84 +824,135 @@ fun BrowserTopBar(
 }
 
 @Composable
-private fun OmniboxSuggestionList(
+fun OmniboxSuggestionOverlay(
+    visible: Boolean,
     query: String,
     searchEngine: SearchEngine,
-    suggestions: List<OmniboxSuggestion>,
-    onSelectUrl: (String) -> Unit
+    bookmarks: List<BookmarkEntity>,
+    history: List<HistoryEntity>,
+    isBottomToolbar: Boolean,
+    isWideLayout: Boolean,
+    onSelectUrl: (String) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(MaterialTheme.colorScheme.surface)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp)
-    ) {
-        if (query.isNotBlank()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable { onSelectUrl(query) }
-                    .padding(horizontal = 10.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Search,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(18.dp)
-                )
-                Text(
-                    text = "Go / Search ${searchEngine.label}: \"${query.trim()}\"",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
+    val suggestions: List<OmniboxSuggestion> = remember(visible, query, bookmarks, history) {
+        if (!visible) emptyList()
+        else computeOmniboxSuggestions(query, bookmarks, history, limit = 5)
+    }
+    val showCard = visible && (suggestions.isNotEmpty() || query.isNotBlank())
 
-        suggestions.forEach { item ->
-            Row(
+    AnimatedVisibility(
+        visible = showCard,
+        enter = fadeIn(tween(150)),
+        exit = fadeOut(tween(120)),
+        modifier = modifier
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            Box(
                 modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.22f))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onDismiss
+                    )
+            )
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = Color.Transparent,
+                modifier = Modifier
+                    .align(if (isBottomToolbar) Alignment.BottomCenter else Alignment.TopCenter)
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable { onSelectUrl(item.url) }
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    .widthIn(max = 680.dp)
+                    .padding(horizontal = if (isWideLayout) 16.dp else 8.dp, vertical = 6.dp)
+                    .threeDSurface(
+                        cornerRadius = 16.dp,
+                        baseColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        extrudeDp = 4.dp,
+                        shadowDp = 10.dp
+                    )
+                    .testTag("omnibox_suggestions_overlay")
             ) {
-                Icon(
-                    imageVector = if (item.source == SuggestionSource.BOOKMARK) {
-                        Icons.Rounded.Bookmark
-                    } else {
-                        Icons.Rounded.History
-                    },
-                    contentDescription = null,
-                    tint = if (item.source == SuggestionSource.BOOKMARK) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                    modifier = Modifier.size(18.dp)
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = item.title,
-                        style = MaterialTheme.typography.bodyMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = item.url,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 260.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    if (query.isNotBlank()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onSelectUrl(query) }
+                                .padding(horizontal = 10.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Go / Search ${searchEngine.label}: \"${query.trim()}\"",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
+                    suggestions.forEach { item ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onSelectUrl(item.url) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (item.source == SuggestionSource.BOOKMARK) {
+                                    Icons.Rounded.Bookmark
+                                } else {
+                                    Icons.Rounded.History
+                                },
+                                contentDescription = null,
+                                tint = if (item.source == SuggestionSource.BOOKMARK) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = item.title,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = item.url,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -929,7 +974,11 @@ fun BrowserBottomBar(
     onOpenMenu: () -> Unit
 ) {
     val semantic = LocalBrowserColors.current
-    Surface(color = MaterialTheme.colorScheme.surface.copy(alpha = semantic.surfaceOpacity), tonalElevation = 4.dp) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface.copy(alpha = semantic.surfaceOpacity),
+        tonalElevation = 4.dp,
+        modifier = Modifier.threeDBarBevel(isDark = semantic.isDark, highlightTop = false)
+    ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Row(
@@ -1112,6 +1161,7 @@ data class BrowserMenuCallbacks(
     val onToggleBottomToolbar: (Boolean) -> Unit,
     val onToggleSingleLineToolbar: (Boolean) -> Unit,
     val onOpenDocumentReader: () -> Unit,
+    val onOpenHtmlPreview: () -> Unit = {},
     val onOpenIconEffects: () -> Unit = {}
 )
 
@@ -1156,7 +1206,7 @@ fun BrowserMenuSheet(
             // Media & Playback
             if (!activeTab.isHome) {
                 MenuCheckItem(
-                    icon = if (activeTab.isMuted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                    icon = if (activeTab.isMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
                     title = "Mute site audio",
                     checked = activeTab.isMuted,
                     onCheckedChange = { callbacks.onToggleMuteTab() }
@@ -1240,7 +1290,7 @@ fun BrowserMenuSheet(
                 MenuItem(Icons.Rounded.Apps, "Open in App") { onDismiss(); callbacks.onOpenInApp() }
                 MenuItem(Icons.Rounded.OpenInBrowser, "Login using external browser") { onDismiss(); callbacks.onLoginExternalBrowser() }
                 MenuItem(Icons.Rounded.Cookie, "Import cookies") { onDismiss(); callbacks.onImportCookies() }
-                MenuItem(Icons.Rounded.AddToHomeScreen, "Add to Homescreen") { onDismiss(); callbacks.onAddToHomescreen() }
+                MenuItem(Icons.Rounded.InstallMobile, "Add to Homescreen") { onDismiss(); callbacks.onAddToHomescreen() }
                 MenuItem(
                     icon = if (isBookmarked) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkAdd,
                     title = if (isBookmarked) "Remove Bookmark" else "Add Bookmark"
@@ -1265,6 +1315,9 @@ fun BrowserMenuSheet(
             MenuItem(Icons.Rounded.QrCodeScanner, "Scan QR code") { onDismiss(); callbacks.onScanQrCode() }
             MenuItem(Icons.AutoMirrored.Rounded.MenuBook, "Document Reader (PDF, Word, Excel, PPT)") {
                 onDismiss(); callbacks.onOpenDocumentReader()
+            }
+            MenuItem(Icons.Rounded.Visibility, "HTML Preview (Live Editor & Viewer)") {
+                onDismiss(); callbacks.onOpenHtmlPreview()
             }
             MenuItem(Icons.Rounded.SaveAlt, "Saved pages") { onDismiss(); callbacks.onOpenSavedPages() }
             MenuItem(Icons.Rounded.History, "History") { onDismiss(); callbacks.onOpenHistory() }
@@ -1317,9 +1370,13 @@ private fun MenuQuickTile(icon: ImageVector, label: String, onClick: () -> Unit,
     ) {
         Box(
             modifier = Modifier
-                .size(42.dp)
-                .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.primaryContainer),
+                .size(44.dp)
+                .threeDSphere(
+                    baseColor = MaterialTheme.colorScheme.primaryContainer,
+                    isDark = LocalBrowserColors.current.isDark,
+                    shadowOffsetFactor = 0.14f
+                )
+                .clip(CircleShape),
             contentAlignment = Alignment.Center
         ) {
             Icon(imageVector = icon, contentDescription = label, tint = MaterialTheme.colorScheme.onPrimaryContainer)

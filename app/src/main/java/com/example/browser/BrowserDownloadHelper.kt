@@ -132,7 +132,7 @@ object BrowserDownloadHelper {
                 throw IOException("HTTP $code")
             }
 
-            val activeConn = conn!!
+            val activeConn = conn
             val appendMode = isPartial && activeConn.responseCode == 206 && currentBytes > 0L
             if (!appendMode) {
                 currentBytes = 0L

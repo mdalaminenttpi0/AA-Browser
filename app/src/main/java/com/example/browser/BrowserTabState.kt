@@ -29,7 +29,8 @@ enum class BrowserDestination {
     PAGE_SOURCE,
     EXTENSIONS,
     THEME_STUDIO,
-    DOCUMENT_READER
+    DOCUMENT_READER,
+    HTML_PREVIEW
 }
 
 enum class ResourceCategory(val label: String) {
@@ -225,6 +226,22 @@ fun classifyResourceUrl(url: String): ResourceCategory {
         lower.endsWith(".css") -> ResourceCategory.STYLE
         else -> ResourceCategory.DOCUMENT
     }
+}
+
+fun normalizeCapturedResourceUrl(url: String): String {
+    val lower = url.lowercase()
+    if (!lower.contains("googlevideo.com/videoplayback")) return url
+    val qIdx = url.indexOf('?')
+    if (qIdx == -1) return url
+    val base = url.substring(0, qIdx)
+    val volatileKeys = setOf("range", "rn", "rbuf", "ump", "srfvp", "alr")
+    val kept = url.substring(qIdx + 1)
+        .split('&')
+        .filter { param ->
+            val key = param.substringBefore('=').lowercase()
+            key.isNotEmpty() && key !in volatileKeys
+        }
+    return if (kept.isEmpty()) base else "$base?${kept.joinToString("&")}"
 }
 
 enum class SuggestionSource {

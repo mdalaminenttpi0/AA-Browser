@@ -68,8 +68,10 @@ import com.example.data.prefs.BrowserIconEffect
 import com.example.data.prefs.BrowserSettings
 import com.example.data.prefs.SearchEngine
 import com.example.data.prefs.ThemeMode
+import androidx.compose.ui.graphics.Color
 import com.example.ui.components.BrowserIconEffectPickerRow
 import com.example.ui.theme.LocalBrowserColors
+import com.example.ui.theme.threeDSurface
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -314,9 +316,15 @@ fun SettingsScreen(
                         Surface(
                             onClick = onOpenThemeStudio,
                             shape = RoundedCornerShape(14.dp),
-                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                            color = Color.Transparent,
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .threeDSurface(
+                                    cornerRadius = 14.dp,
+                                    baseColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                                    isPressedOrSelected = true,
+                                    extrudeDp = 3.5.dp
+                                )
                                 .testTag("open_theme_studio_from_settings")
                         ) {
                             Row(
@@ -602,12 +610,18 @@ private fun SettingsSectionCard(
     title: String,
     content: @Composable () -> Unit
 ) {
+    val cornerDp = LocalBrowserColors.current.cardCornerDp.dp
     Surface(
-        shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        tonalElevation = 1.dp,
-        modifier = Modifier.fillMaxWidth()
+        shape = RoundedCornerShape(cornerDp),
+        color = Color.Transparent,
+        modifier = Modifier
+            .fillMaxWidth()
+            .threeDSurface(
+                cornerRadius = cornerDp,
+                baseColor = MaterialTheme.colorScheme.surface,
+                extrudeDp = 4.dp,
+                shadowDp = 6.dp
+            )
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Text(

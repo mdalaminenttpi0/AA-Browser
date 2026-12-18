@@ -1,11 +1,6 @@
 package com.example.ui.components
 
-import android.graphics.SurfaceTexture
-import android.media.AudioAttributes
-import android.media.MediaPlayer
-import android.os.Handler
-import android.os.Looper
-import android.view.TextureView
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
@@ -23,21 +18,25 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
 import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
 @Composable
 fun LaunchIntroOverlay(
@@ -46,55 +45,60 @@ fun LaunchIntroOverlay(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val coroutineScope = rememberCoroutineScope()
     val latestOnFinished by rememberUpdatedState(onFinished)
-    val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
     var completed by remember { mutableStateOf(false) }
-    var mediaPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
-    var rendererRef by remember { mutableStateOf<TransparentVideoSurfaceRenderer?>(null) }
+    var currentFrame by remember { mutableStateOf<DecodedIntroFrame?>(null) }
+    var playerRef by remember { mutableStateOf<TransparentVideoPlayer?>(null) }
 
     fun finishOnce() {
         if (!completed) {
             completed = true
+            playerRef?.release()
             latestOnFinished()
         }
     }
 
-    fun releasePlayback() {
-        runCatching { mediaPlayer?.stop() }
-        runCatching { mediaPlayer?.release() }
-        mediaPlayer = null
-        rendererRef?.release()
-        rendererRef = null
+    val player = remember(context) {
+        TransparentVideoPlayer(
+            context = context,
+            rawResId = R.raw.launch_intro,
+            onFrame = { frame ->
+                if (!completed) {
+                    currentFrame = frame
+                }
+            },
+            onFinished = {
+                finishOnce()
+            }
+        )
     }
+    playerRef = player
 
     // Failsafe timeout so slow/broken video decoders never block entry to the home page
     LaunchedEffect(Unit) {
+        player.start(coroutineScope)
         delay(12_000L)
         finishOnce()
     }
 
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, player) {
         val observer = LifecycleEventObserver { _, event ->
-            val mp = mediaPlayer ?: return@LifecycleEventObserver
             when (event) {
-                Lifecycle.Event.ON_PAUSE -> runCatching {
-                    if (mp.isPlaying) mp.pause()
-                }
-                Lifecycle.Event.ON_RESUME -> runCatching {
-                    if (!completed && !mp.isPlaying) mp.start()
-                }
+                Lifecycle.Event.ON_PAUSE -> player.setPaused(true)
+                Lifecycle.Event.ON_RESUME -> if (!completed) player.setPaused(false)
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            releasePlayback()
+            player.release()
         }
     }
 
-    // Transparent overlay: only the keyed-out foreground text, heart, and sparkles are drawn over the home page
+    // Transparent Compose overlay: only the keyed-out foreground text, heart, and sparkles are drawn over the home page
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -105,90 +109,30 @@ fun LaunchIntroOverlay(
             )
             .testTag("launch_intro_overlay")
     ) {
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                TextureView(ctx).apply {
-                    isOpaque = false
-                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                        override fun onSurfaceTextureAvailable(
-                            surfaceTexture: SurfaceTexture,
-                            width: Int,
-                            height: Int
-                        ) {
-                            releasePlayback()
-                            var activeRenderer: TransparentVideoSurfaceRenderer? = null
-                            activeRenderer = TransparentVideoSurfaceRenderer(
-                                outputSurfaceTexture = surfaceTexture,
-                                initialWidth = width,
-                                initialHeight = height,
-                                onVideoSurfaceReady = { videoSurface ->
-                                    mainHandler.post {
-                                        if (completed || rendererRef !== activeRenderer) {
-                                            return@post
-                                        }
-                                        runCatching {
-                                            val afd = context.resources.openRawResourceFd(R.raw.launch_intro)
-                                            val mp = MediaPlayer().apply {
-                                                setAudioAttributes(
-                                                    AudioAttributes.Builder()
-                                                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                                                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                                                        .build()
-                                                )
-                                                setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
-                                                afd.close()
-                                                setSurface(videoSurface)
-                                                setOnVideoSizeChangedListener { _, vw, vh ->
-                                                    activeRenderer?.updateVideoSize(vw, vh)
-                                                }
-                                                setOnPreparedListener { prepared ->
-                                                    activeRenderer?.updateVideoSize(
-                                                        prepared.videoWidth,
-                                                        prepared.videoHeight
-                                                    )
-                                                    prepared.start()
-                                                }
-                                                setOnCompletionListener {
-                                                    finishOnce()
-                                                }
-                                                setOnErrorListener { _, _, _ ->
-                                                    finishOnce()
-                                                    true
-                                                }
-                                                prepareAsync()
-                                            }
-                                            mediaPlayer = mp
-                                        }.onFailure {
-                                            finishOnce()
-                                        }
-                                    }
-                                },
-                                onGlError = {
-                                    mainHandler.post { finishOnce() }
-                                }
-                            )
-                            rendererRef = activeRenderer
-                        }
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val frame = currentFrame ?: return@Canvas
+            val viewW = size.width.roundToInt().coerceAtLeast(1)
+            val viewH = size.height.roundToInt().coerceAtLeast(1)
+            val ndc = computeAdaptiveVideoNdcScale(
+                viewWidth = viewW,
+                viewHeight = viewH,
+                videoWidth = frame.videoWidth,
+                videoHeight = frame.videoHeight
+            )
+            val dstW = (size.width * ndc.scaleX).roundToInt().coerceAtLeast(1)
+            val dstH = (size.height * ndc.scaleY).roundToInt().coerceAtLeast(1)
+            val dstX = ((size.width - dstW) * 0.5f).roundToInt()
+            val dstY = ((size.height - dstH) * 0.5f).roundToInt()
 
-                        override fun onSurfaceTextureSizeChanged(
-                            surfaceTexture: SurfaceTexture,
-                            width: Int,
-                            height: Int
-                        ) {
-                            rendererRef?.updateViewSize(width, height)
-                        }
-
-                        override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
-                            releasePlayback()
-                            return true
-                        }
-
-                        override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) = Unit
-                    }
-                }
-            }
-        )
+            drawImage(
+                image = frame.bitmap,
+                srcOffset = IntOffset.Zero,
+                srcSize = IntSize(frame.bitmap.width, frame.bitmap.height),
+                dstOffset = IntOffset(dstX, dstY),
+                dstSize = IntSize(dstW, dstH),
+                filterQuality = FilterQuality.Medium
+            )
+        }
 
         Surface(
             onClick = { finishOnce() },

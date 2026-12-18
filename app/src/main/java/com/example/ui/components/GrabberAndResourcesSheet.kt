@@ -16,12 +16,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -131,7 +131,7 @@ fun GrabberAndResourcesSheet(
                             ResourceCategory.MEDIA -> if (res.url.contains("mp3") || res.url.contains("m4a")) Icons.Rounded.AudioFile else Icons.Rounded.Movie
                             ResourceCategory.IMAGE -> Icons.Rounded.Image
                             ResourceCategory.SCRIPT, ResourceCategory.STYLE -> Icons.Rounded.Code
-                            ResourceCategory.DOCUMENT -> Icons.Rounded.InsertDriveFile
+                            ResourceCategory.DOCUMENT -> Icons.AutoMirrored.Rounded.InsertDriveFile
                         }
                         Surface(
                             onClick = { onOpenInNewTab(res.url); onDismiss() },

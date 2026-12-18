@@ -68,6 +68,8 @@ import com.example.ui.components.SpeedDialCircleAvatar
 import com.example.ui.components.SpeedDialLabelShadow
 import com.example.ui.components.WallpaperBackdrop
 import com.example.ui.theme.LocalBrowserColors
+import com.example.ui.theme.threeDSphere
+import com.example.ui.theme.threeDSurface
 
 private sealed interface DialGridSlot {
     data class Entry(val entity: ShortcutEntity) : DialGridSlot
@@ -174,9 +176,15 @@ fun NewTabHomePage(
                 ) {
                     if (isIncognito) {
                         Surface(
-                            color = semantic.privateAccent.copy(alpha = 0.22f),
+                            color = Color.Transparent,
                             shape = RoundedCornerShape(50),
-                            border = BorderStroke(1.dp, semantic.privateAccent.copy(alpha = 0.45f))
+                            modifier = Modifier.threeDSurface(
+                                cornerRadius = 24.dp,
+                                baseColor = semantic.privateAccent.copy(alpha = 0.36f),
+                                accentRim = semantic.privateAccent,
+                                isDark = true,
+                                extrudeDp = 3.dp
+                            )
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -199,11 +207,16 @@ fun NewTabHomePage(
                     } else {
                         Surface(
                             onClick = onOpenIconEffects,
-                            color = Color(0x88111827),
+                            color = Color.Transparent,
                             shape = RoundedCornerShape(50),
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.24f)),
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
+                                .threeDSurface(
+                                    cornerRadius = 24.dp,
+                                    baseColor = Color(0xAA111827),
+                                    isDark = true,
+                                    extrudeDp = 3.dp
+                                )
                                 .testTag("home_icon_effect_button")
                         ) {
                             Row(
@@ -245,10 +258,16 @@ fun NewTabHomePage(
             item {
                 AnimatedVisibility(visible = editMode) {
                     Surface(
-                        color = Color(0xBB111827),
+                        color = Color.Transparent,
                         shape = RoundedCornerShape(18.dp),
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f)),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .threeDSurface(
+                                cornerRadius = 18.dp,
+                                baseColor = Color(0xCC111827),
+                                isDark = true,
+                                extrudeDp = 3.5.dp
+                            )
                     ) {
                         Row(
                             modifier = Modifier
@@ -318,9 +337,8 @@ fun NewTabHomePage(
                                     Box(
                                         modifier = Modifier
                                             .size(iconSize)
-                                            .clip(CircleShape)
-                                            .background(Color(0x88182230))
-                                            .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape),
+                                            .threeDSphere(baseColor = Color(0xAA1E293B), isDark = true, shadowOffsetFactor = 0.14f)
+                                            .clip(CircleShape),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Icon(

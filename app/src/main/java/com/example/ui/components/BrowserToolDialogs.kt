@@ -1,7 +1,9 @@
 package com.example.ui.components
 
 import android.content.Intent
+import android.os.Build
 import android.provider.Settings
+import androidx.webkit.WebViewCompat
 import com.example.BuildConfig
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -281,6 +283,10 @@ fun AboutBrowserDialog(
     onDismiss: () -> Unit
 ) {
     val semantic = LocalBrowserColors.current
+    val context = LocalContext.current
+    val webViewVersion = remember(context) {
+        WebViewCompat.getCurrentWebViewPackage(context)?.versionName ?: "System WebView"
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         icon = {
@@ -297,7 +303,12 @@ fun AboutBrowserDialog(
                     style = MaterialTheme.typography.titleSmall
                 )
                 Text(
-                    text = "A fast, privacy-first mobile browser featuring multi-tab management, Chrome extensions, network & cosmetic ad blocking, offline page archiving, download resume/rename, PDF & Office document reader, password autofill, and Theme Studio.",
+                    text = "WebView Engine: Chromium $webViewVersion • Android ${Build.VERSION.RELEASE}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = "A modern, privacy-first mobile browser featuring multi-tab management, WebAuthn passkeys, BFCache instant back-forward navigation, Cloudflare challenge compatibility, network & cosmetic ad blocking, live HTML Preview, Word/PDF document reader, Torch QR scanner, download resume/rename, and Theme Studio.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

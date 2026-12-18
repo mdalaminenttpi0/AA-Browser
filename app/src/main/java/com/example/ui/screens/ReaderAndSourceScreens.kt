@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -205,6 +206,7 @@ fun ReaderModeScreen(
 @Composable
 fun PageSourceScreen(
     sourceData: PageSourceData,
+    onPreviewHtml: (PageSourceData) -> Unit = {},
     onMessage: (String) -> Unit,
     onBack: () -> Unit
 ) {
@@ -256,6 +258,14 @@ fun PageSourceScreen(
                     }
                 },
                 actions = {
+                    IconButton(
+                        onClick = { onPreviewHtml(sourceData) }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Visibility,
+                            contentDescription = "Preview HTML"
+                        )
+                    }
                     IconButton(
                         onClick = {
                             val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager

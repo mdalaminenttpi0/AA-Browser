@@ -218,6 +218,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _documentReaderState = MutableStateFlow<DocumentReaderState>(DocumentReaderState.Idle)
     val documentReaderState: StateFlow<DocumentReaderState> = _documentReaderState.asStateFlow()
 
+    private val _htmlPreviewState = MutableStateFlow(HtmlPreviewState())
+    val htmlPreviewState: StateFlow<HtmlPreviewState> = _htmlPreviewState.asStateFlow()
+
     private val _pendingCredentialPrompt = MutableStateFlow<PendingCredentialPrompt?>(null)
     val pendingCredentialPrompt: StateFlow<PendingCredentialPrompt?> = _pendingCredentialPrompt.asStateFlow()
 
@@ -1100,17 +1103,71 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _snackbarMessages.tryEmit("Filled credentials for ${credential.host}")
     }
 
-    // Document Reader (PDF, Word, Excel, PowerPoint)
+    // Document Reader (PDF, Word, Excel, PowerPoint) & HTML Preview
+    fun openHtmlPreview(
+        title: String = "HTML Preview",
+        html: String? = null,
+        baseUrl: String? = null
+    ) {
+        if (html != null) {
+            _htmlPreviewState.value = HtmlPreviewState(
+                title = title.ifBlank { "HTML Preview" },
+                html = html,
+                baseUrl = baseUrl
+            )
+        }
+        _destination.value = BrowserDestination.HTML_PREVIEW
+    }
+
+    fun updateHtmlPreviewCode(html: String) {
+        _htmlPreviewState.update { it.copy(html = html) }
+    }
+
+    fun openHtmlPreviewFromUri(uri: Uri, nameHint: String? = null) {
+        val displayTitle = nameHint?.takeIf { it.isNotBlank() }
+            ?: DocumentParser.resolveDisplayName(app, uri, fallback = "preview.html")
+        _destination.value = BrowserDestination.HTML_PREVIEW
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val maxBytes = 2 * 1024 * 1024
+                val rawBytes = app.contentResolver.openInputStream(uri)?.use { stream ->
+                    val buffer = ByteArray(8192)
+                    val out = java.io.ByteArrayOutputStream()
+                    var total = 0
+                    while (total < maxBytes) {
+                        val read = stream.read(buffer, 0, minOf(buffer.size, maxBytes - total))
+                        if (read <= 0) break
+                        out.write(buffer, 0, read)
+                        total += read
+                    }
+                    out.toByteArray()
+                } ?: error("Cannot read HTML file")
+                val htmlContent = String(rawBytes, Charsets.UTF_8)
+                _htmlPreviewState.value = HtmlPreviewState(
+                    title = displayTitle,
+                    html = htmlContent,
+                    baseUrl = null
+                )
+            }.onFailure { err ->
+                _snackbarMessages.tryEmit("Failed to open HTML: ${err.localizedMessage ?: "Error"}")
+            }
+        }
+    }
+
     fun openDocumentUri(uri: Uri, mimeType: String? = null, nameHint: String? = null) {
         val displayTitle = nameHint?.takeIf { it.isNotBlank() }
             ?: DocumentParser.resolveDisplayName(app, uri)
+        val resolvedHintMime = mimeType?.takeIf { it.isNotBlank() }
+            ?: app.contentResolver.getType(uri)
+        if (HtmlPreviewUtils.isHtmlDocument(displayTitle, resolvedHintMime)) {
+            openHtmlPreviewFromUri(uri, displayTitle)
+            return
+        }
         _documentReaderState.value = DocumentReaderState.Loading(displayTitle)
         _destination.value = BrowserDestination.DOCUMENT_READER
 
         viewModelScope.launch(Dispatchers.IO) {
-            val resolvedMime = mimeType?.takeIf { it.isNotBlank() }
-                ?: app.contentResolver.getType(uri)
-                ?: "*/*"
+            val resolvedMime = resolvedHintMime ?: "*/*"
             val parsed = DocumentParser.parseUri(
                 context = app,
                 uri = uri,
@@ -1407,8 +1464,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(Dispatchers.IO) {
             val runningJob = activeDownloadJobs.remove(item.id)
             val wasRunning = runningJob?.isActive == true
-            if (wasRunning) {
-                runningJob?.cancelAndJoin()
+            if (runningJob != null && wasRunning) {
+                runningJob.cancelAndJoin()
             }
             val latest = repository.getDownloadByIdOnce(item.id) ?: item
             val (finalName, finalUri) = BrowserDownloadHelper.renameDownloadFile(app, latest, trimmed)
@@ -1444,23 +1501,32 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun openDownload(item: DownloadEntity) {
-        if (DocumentParser.detectDocumentKind(item.fileName, item.mimeType) != DocumentKind.UNKNOWN) {
+        val isHtml = HtmlPreviewUtils.isHtmlDocument(item.fileName, item.mimeType)
+        if (isHtml || DocumentParser.detectDocumentKind(item.fileName, item.mimeType) != DocumentKind.UNKNOWN) {
             val localFile = BrowserDownloadHelper.resolveLocalFile(app, item)
             if (localFile != null && localFile.exists()) {
-                openDocumentUri(
-                    uri = Uri.fromFile(localFile),
-                    mimeType = item.mimeType,
-                    nameHint = item.fileName
-                )
+                if (isHtml) {
+                    openHtmlPreviewFromUri(Uri.fromFile(localFile), item.fileName)
+                } else {
+                    openDocumentUri(
+                        uri = Uri.fromFile(localFile),
+                        mimeType = item.mimeType,
+                        nameHint = item.fileName
+                    )
+                }
                 return
             }
             val parsedUri = item.localUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
             if (parsedUri != null) {
-                openDocumentUri(
-                    uri = parsedUri,
-                    mimeType = item.mimeType,
-                    nameHint = item.fileName
-                )
+                if (isHtml) {
+                    openHtmlPreviewFromUri(parsedUri, item.fileName)
+                } else {
+                    openDocumentUri(
+                        uri = parsedUri,
+                        mimeType = item.mimeType,
+                        nameHint = item.fileName
+                    )
+                }
                 return
             }
         }

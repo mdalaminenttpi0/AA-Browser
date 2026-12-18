@@ -53,9 +53,52 @@ internal fun parseUrlParts(rawUrl: String): ParsedUrlParts? {
 class AdBlockEngine {
 
     private val emptyBytes = ByteArray(0)
+    private val emptyJsBytes = "/* blocked */".toByteArray()
+    private val emptyJsonBytes = "{}".toByteArray()
 
-    fun createEmptyResponse(): WebResourceResponse {
-        return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(emptyBytes))
+    internal data class EmptyResponseSpec(
+        val mimeType: String,
+        val bytes: ByteArray,
+        val headers: Map<String, String>
+    )
+
+    internal fun buildEmptyResponseSpec(
+        requestUrl: String = "",
+        originHeader: String? = null
+    ): EmptyResponseSpec {
+        val cleanUrl = requestUrl.lowercase(Locale.ROOT).substringBefore('?').substringBefore('#')
+        val (mime, bytes) = when {
+            cleanUrl.endsWith(".js") || cleanUrl.endsWith(".mjs") -> "application/javascript" to emptyJsBytes
+            cleanUrl.endsWith(".json") || cleanUrl.contains("/api/") || cleanUrl.contains("/pagead/") ->
+                "application/json" to emptyJsonBytes
+            cleanUrl.endsWith(".css") -> "text/css" to emptyBytes
+            else -> "text/plain" to emptyBytes
+        }
+        val cleanOrigin = originHeader?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
+        val headers = buildMap {
+            put("Access-Control-Allow-Origin", cleanOrigin ?: "*")
+            put("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
+            put("Access-Control-Allow-Headers", "*")
+            if (cleanOrigin != null) {
+                put("Access-Control-Allow-Credentials", "true")
+            }
+        }
+        return EmptyResponseSpec(mimeType = mime, bytes = bytes, headers = headers)
+    }
+
+    fun createEmptyResponse(
+        requestUrl: String = "",
+        originHeader: String? = null
+    ): WebResourceResponse {
+        val spec = buildEmptyResponseSpec(requestUrl, originHeader)
+        return WebResourceResponse(
+            spec.mimeType,
+            "utf-8",
+            200,
+            "OK",
+            spec.headers,
+            ByteArrayInputStream(spec.bytes)
+        )
     }
 
     fun shouldBlock(
@@ -73,6 +116,15 @@ class AdBlockEngine {
 
         val reqHost = parts.host.removePrefix("www.")
         if (reqHost.isBlank()) return null
+        if (reqHost == "googlevideo.com" || reqHost.endsWith(".googlevideo.com")) return null
+        if (reqHost == "challenges.cloudflare.com" ||
+            reqHost == "cloudflare.com" ||
+            reqHost.endsWith(".cloudflare.com") ||
+            reqHost == "cloudflareinsights.com" ||
+            parts.path.startsWith("/cdn-cgi/", ignoreCase = true)
+        ) {
+            return null
+        }
         val normalizedPageHost = pageHost?.lowercase(Locale.ROOT)?.removePrefix("www.")
 
         if (normalizedPageHost != null && allowlistedHosts.any {

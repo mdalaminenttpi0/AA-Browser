@@ -23,12 +23,7 @@ enum class DocumentKind(val badge: String, val label: String) {
     UNKNOWN("FILE", "Document")
 }
 
-sealed interface WordBlock {
-    data class Heading(val level: Int, val text: String) : WordBlock
-    data class Paragraph(val text: String, val isBold: Boolean = false, val isItalic: Boolean = false) : WordBlock
-    data class BulletItem(val text: String, val ordered: Boolean = false) : WordBlock
-    data class Table(val rows: List<List<String>>) : WordBlock
-}
+// WordBlock & rich formatting models are defined in DocxRichParser.kt
 
 data class ExcelSheet(
     val name: String,
@@ -187,19 +182,13 @@ object DocumentParser {
                     if (ext == "docx" || ext == "docm" || mime?.contains("wordprocessingml") == true) {
                         parseDocxStream(displayName, stream)
                     } else if (ext == "rtf" || mime == "application/rtf") {
-                        val raw = stream.readBytes()
-                        val clean = stripRtf(String(raw, Charsets.UTF_8))
-                        val blocks = clean.lines()
-                            .map { it.trim() }
-                            .filter { it.isNotBlank() }
-                            .map { WordBlock.Paragraph(it) }
-                        ParsedDocument.WordDocument(title = displayName, blocks = blocks)
+                        DocxRichParser.parseRtfDocument(displayName, stream.readBytes())
                     } else {
                         val raw = stream.readBytes()
-                        if (isZipHeader(raw)) {
-                            parseDocxStream(displayName, ByteArrayInputStream(raw))
-                        } else {
-                            parseLegacyDocBytes(displayName, raw)
+                        when {
+                            isZipHeader(raw) -> parseDocxStream(displayName, ByteArrayInputStream(raw))
+                            isRtfHeader(raw) -> DocxRichParser.parseRtfDocument(displayName, raw)
+                            else -> parseLegacyDocBytes(displayName, raw)
                         }
                     }
                 }
@@ -279,6 +268,12 @@ object DocumentParser {
             (bytes[2] == 0x03.toByte() || bytes[2] == 0x05.toByte())
     }
 
+    private fun isRtfHeader(bytes: ByteArray): Boolean {
+        if (bytes.size < 5) return false
+        val prefix = String(bytes, 0, minOf(bytes.size, 16), Charsets.US_ASCII).trimStart()
+        return prefix.startsWith("{\\rtf")
+    }
+
     private fun readZipEntries(input: InputStream, pathPrefixFilter: (String) -> Boolean): Map<String, ByteArray> {
         val entries = linkedMapOf<String, ByteArray>()
         var totalBytes = 0L
@@ -325,180 +320,26 @@ object DocumentParser {
 
     fun parseDocxStream(title: String, input: InputStream): ParsedDocument.WordDocument {
         val entries = readZipEntries(input) { name ->
-            name == "word/document.xml"
+            name == "word/document.xml" ||
+                name == "word/styles.xml" ||
+                name == "word/numbering.xml" ||
+                name == "word/_rels/document.xml.rels" ||
+                name == "word/theme/theme1.xml" ||
+                name.startsWith("word/media/")
         }
-        val docBytes = entries["word/document.xml"]
-            ?: error("word/document.xml not found in Word file")
-
-        val blocks = mutableListOf<WordBlock>()
-        val parser = newXmlParser(docBytes)
-
-        var inParagraph = false
-        var inTable = false
-        var inTableCell = false
-        var inRunProps = false
-        var inText = false
-
-        val paraBuffer = StringBuilder()
-        var paraStyle = ""
-        var paraIsBullet = false
-        var paraBold = false
-        var paraItalic = false
-
-        var currentTableRows = mutableListOf<List<String>>()
-        var currentRowCells = mutableListOf<String>()
-        val cellBuffer = StringBuilder()
-
-        var event = parser.eventType
-        while (event != XmlPullParser.END_DOCUMENT) {
-            when (event) {
-                XmlPullParser.START_TAG -> {
-                    val tag = parser.name
-                    when (tag) {
-                        "w:tbl" -> {
-                            inTable = true
-                            currentTableRows = mutableListOf()
-                        }
-                        "w:tr" -> {
-                            if (inTable) currentRowCells = mutableListOf()
-                        }
-                        "w:tc" -> {
-                            if (inTable) {
-                                inTableCell = true
-                                cellBuffer.clear()
-                            }
-                        }
-                        "w:p" -> {
-                            inParagraph = true
-                            paraBuffer.clear()
-                            paraStyle = ""
-                            paraIsBullet = false
-                            paraBold = false
-                            paraItalic = false
-                        }
-                        "w:pStyle" -> {
-                            if (inParagraph) {
-                                paraStyle = parser.getAttributeValue(null, "w:val")
-                                    ?: parser.getAttributeValue(null, "val").orEmpty()
-                            }
-                        }
-                        "w:numPr" -> {
-                            if (inParagraph) paraIsBullet = true
-                        }
-                        "w:rPr" -> inRunProps = true
-                        "w:b" -> if (inRunProps) {
-                            val v = parser.getAttributeValue(null, "w:val")
-                            if (v != "0" && v != "false") paraBold = true
-                        }
-                        "w:i" -> if (inRunProps) {
-                            val v = parser.getAttributeValue(null, "w:val")
-                            if (v != "0" && v != "false") paraItalic = true
-                        }
-                        "w:t", "w:delText" -> inText = true
-                        "w:tab" -> {
-                            if (inTableCell) cellBuffer.append("  ")
-                            else if (inParagraph) paraBuffer.append("    ")
-                        }
-                        "w:br", "w:cr" -> {
-                            if (inTableCell) cellBuffer.append('\n')
-                            else if (inParagraph) paraBuffer.append('\n')
-                        }
-                    }
-                }
-                XmlPullParser.TEXT -> {
-                    if (inText) {
-                        val txt = parser.text.orEmpty()
-                        if (inTableCell) {
-                            cellBuffer.append(txt)
-                        } else if (inParagraph) {
-                            paraBuffer.append(txt)
-                        }
-                    }
-                }
-                XmlPullParser.END_TAG -> {
-                    val tag = parser.name
-                    when (tag) {
-                        "w:t", "w:delText" -> inText = false
-                        "w:rPr" -> inRunProps = false
-                        "w:p" -> {
-                            if (inTableCell) {
-                                val line = paraBuffer.toString().trim()
-                                if (line.isNotEmpty()) {
-                                    if (cellBuffer.isNotEmpty()) cellBuffer.append('\n')
-                                    cellBuffer.append(line)
-                                }
-                            } else if (inParagraph) {
-                                val text = paraBuffer.toString().trim()
-                                if (text.isNotEmpty()) {
-                                    val headingLevel = when {
-                                        paraStyle.equals("Title", ignoreCase = true) -> 1
-                                        paraStyle.contains("Heading1", ignoreCase = true) || paraStyle == "1" -> 1
-                                        paraStyle.contains("Heading2", ignoreCase = true) || paraStyle == "2" -> 2
-                                        paraStyle.contains("Heading", ignoreCase = true) -> 3
-                                        else -> 0
-                                    }
-                                    when {
-                                        headingLevel > 0 -> blocks.add(WordBlock.Heading(headingLevel, text))
-                                        paraIsBullet -> blocks.add(WordBlock.BulletItem(text))
-                                        else -> blocks.add(
-                                            WordBlock.Paragraph(
-                                                text = text,
-                                                isBold = paraBold,
-                                                isItalic = paraItalic
-                                            )
-                                        )
-                                    }
-                                }
-                            }
-                            inParagraph = false
-                        }
-                        "w:tc" -> {
-                            if (inTable && inTableCell) {
-                                currentRowCells.add(cellBuffer.toString().trim())
-                                inTableCell = false
-                            }
-                        }
-                        "w:tr" -> {
-                            if (inTable && currentRowCells.isNotEmpty()) {
-                                currentTableRows.add(currentRowCells.toList())
-                            }
-                        }
-                        "w:tbl" -> {
-                            if (inTable && currentTableRows.isNotEmpty()) {
-                                blocks.add(WordBlock.Table(currentTableRows.toList()))
-                            }
-                            inTable = false
-                        }
-                    }
-                }
-            }
-            event = parser.next()
-        }
-
-        val note = if (blocks.isEmpty()) "No readable text found in this Word document." else null
-        return ParsedDocument.WordDocument(title = title, blocks = blocks, note = note)
+        return DocxRichParser.parseDocxEntries(title, entries)
     }
 
     private fun parseLegacyDocBytes(title: String, bytes: ByteArray): ParsedDocument.WordDocument {
         val extracted = extractReadableTextFromBinary(bytes)
-        val blocks = extracted.map { WordBlock.Paragraph(it) }
+        val blocks = extracted.map { line ->
+            WordBlock.RichParagraph(runs = listOf(WordRun(text = line)))
+        }
         return ParsedDocument.WordDocument(
             title = title,
             blocks = blocks,
             note = "Legacy .doc binary format — displaying extracted document text."
         )
-    }
-
-    private fun stripRtf(rtf: String): String {
-        return rtf
-            .replace(Regex("""\{\\[^{}]*\}"""), " ")
-            .replace(Regex("""\\par[d]?\b"""), "\n")
-            .replace(Regex("""\\line\b"""), "\n")
-            .replace(Regex("""\\tab\b"""), "    ")
-            .replace(Regex("""\\[a-zA-Z]+-?\d*\s?"""), "")
-            .replace("{", "")
-            .replace("}", "")
-            .trim()
     }
 
     // ==================== EXCEL (.xlsx / .csv / .xls) ====================
@@ -987,7 +828,7 @@ object DocumentParser {
     // ==================== LEGACY BINARY TEXT HELPER ====================
 
     private fun extractReadableTextFromBinary(bytes: ByteArray): List<String> {
-        val segments = linkedSetOf<String>()
+        val segments = mutableListOf<String>()
 
         // Pass 1: UTF-16LE runs (common in MS Word/PowerPoint/Excel binary streams)
         val utf16Buf = StringBuilder()
@@ -1028,12 +869,12 @@ object DocumentParser {
             .take(500)
     }
 
-    private fun flushBinaryTextRun(buf: StringBuilder, out: MutableSet<String>) {
+    private fun flushBinaryTextRun(buf: StringBuilder, out: MutableList<String>) {
         if (buf.isEmpty()) return
         buf.toString()
             .split('\r', '\n')
             .map { it.trim() }
-            .filter { it.length >= 4 && it.any { c -> c.isLetterOrDigit() } }
+            .filter { it.length >= 3 && it.any { c -> c.isLetterOrDigit() } }
             .forEach { out.add(it) }
         buf.clear()
     }

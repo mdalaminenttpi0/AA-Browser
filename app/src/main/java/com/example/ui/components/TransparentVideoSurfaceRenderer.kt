@@ -1,21 +1,29 @@
 package com.example.ui.components
 
-import android.graphics.SurfaceTexture
-import android.opengl.EGL14
-import android.opengl.EGLConfig
-import android.opengl.EGLContext
-import android.opengl.EGLDisplay
-import android.opengl.EGLSurface
-import android.opengl.GLES11Ext
-import android.opengl.GLES20
-import android.os.Handler
-import android.os.HandlerThread
-import android.view.Surface
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.ImageFormat
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
+import android.media.Image
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import androidx.annotation.RawRes
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.nio.FloatBuffer
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
+import kotlin.math.max
 
 internal data class AdaptiveVideoNdcScale(
     val scaleX: Float,
@@ -54,368 +62,497 @@ internal fun computeAdaptiveVideoNdcScale(
 }
 
 /**
- * Renders an external video stream into a transparent RGBA_8888 [TextureView] [SurfaceTexture]
- * using OpenGL ES 2.0 to key out the dark video background while keeping foreground text,
- * artwork, and glowing particles vivid over the Compose content behind it.
+ * Keys out the dark video backdrop while keeping glowing gold/peach text, heart, and sparkles
+ * bright and crisp with smooth anti-aliased edges. Returns packed ARGB_8888 integer.
  */
-internal class TransparentVideoSurfaceRenderer(
-    private val outputSurfaceTexture: SurfaceTexture,
-    initialWidth: Int,
-    initialHeight: Int,
-    private val onVideoSurfaceReady: (Surface) -> Unit,
-    private val onGlError: () -> Unit
+internal fun keyOutIntroRgbPixel(r: Int, g: Int, b: Int): Int {
+    val luma = (77 * r + 150 * g + 29 * b) shr 8
+    val peak = max(r, max(g, b))
+    val intensity = (luma * 65 + peak * 35) / 100
+    if (intensity <= 56) return 0
+    if (intensity >= 102) {
+        return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    }
+
+    val t = (intensity - 56) / 46f
+    val alphaF = t * t * (3f - 2f * t)
+    val alpha = (alphaF * 255f + 0.5f).toInt().coerceIn(0, 255)
+    if (alpha == 0) return 0
+
+    val cleanR = (((r - 36).coerceAtLeast(0)) * 5 shr 2).coerceAtMost(255)
+    val cleanG = (((g - 15).coerceAtLeast(0)) * 5 shr 2).coerceAtMost(255)
+    val cleanB = (((b - 15).coerceAtLeast(0)) * 5 shr 2).coerceAtMost(255)
+
+    val finalR = (cleanR + ((r - cleanR) * alphaF).toInt()).coerceIn(0, 255)
+    val finalG = (cleanG + ((g - cleanG) * alphaF).toInt()).coerceIn(0, 255)
+    val finalB = (cleanB + ((b - cleanB) * alphaF).toInt()).coerceIn(0, 255)
+
+    return (alpha shl 24) or (finalR shl 16) or (finalG shl 8) or finalB
+}
+
+internal data class DecodedIntroFrame(
+    val bitmap: ImageBitmap,
+    val videoWidth: Int,
+    val videoHeight: Int,
+    val frameIndex: Int
+)
+
+/**
+ * Software-buffer MediaCodec decoder that converts raw H.264/AAC launch video frames into
+ * transparent ARGB [ImageBitmap] frames and PCM audio without using TextureView, SurfaceTexture,
+ * or EGL14, avoiding emulator/device SurfaceTexture EGL_BAD_ATTRIBUTE context issues.
+ */
+internal class TransparentVideoPlayer(
+    private val context: Context,
+    @RawRes private val rawResId: Int,
+    private val onFrame: (DecodedIntroFrame) -> Unit,
+    private val onFinished: () -> Unit
 ) {
-    private val renderThread = HandlerThread("AABrowseIntroGL").apply { start() }
-    private val glHandler = Handler(renderThread.looper)
+    @Volatile
+    private var paused = false
 
     @Volatile
-    private var released = false
+    private var stopped = false
 
-    @Volatile
-    private var viewWidth = initialWidth.coerceAtLeast(1)
+    private var playbackJob: Job? = null
+    private var audioJob: Job? = null
 
-    @Volatile
-    private var viewHeight = initialHeight.coerceAtLeast(1)
-
-    @Volatile
-    private var videoWidth = 0
-
-    @Volatile
-    private var videoHeight = 0
-
-    private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
-    private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
-    private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
-
-    private var programId = 0
-    private var oesTextureId = 0
-    private var positionHandle = 0
-    private var texCoordHandle = 0
-    private var texMatrixHandle = 0
-    private var samplerHandle = 0
-
-    private var videoSurfaceTexture: SurfaceTexture? = null
-    private var videoSurface: Surface? = null
-    private var hasFrame = false
-
-    private val stMatrix = FloatArray(16).apply {
-        android.opengl.Matrix.setIdentityM(this, 0)
-    }
-
-    private val quadVertices = FloatArray(8)
-    private val vertexBuffer: FloatBuffer = ByteBuffer
-        .allocateDirect(8 * 4)
-        .order(ByteOrder.nativeOrder())
-        .asFloatBuffer()
-
-    private val texCoordBuffer: FloatBuffer = ByteBuffer
-        .allocateDirect(8 * 4)
-        .order(ByteOrder.nativeOrder())
-        .asFloatBuffer()
-        .apply {
-            put(
-                floatArrayOf(
-                    0f, 0f,
-                    1f, 0f,
-                    0f, 1f,
-                    1f, 1f
-                )
-            )
-            position(0)
-        }
-
-    init {
-        glHandler.post { initGlOnThread() }
-    }
-
-    fun updateViewSize(width: Int, height: Int) {
-        if (released) return
-        viewWidth = width.coerceAtLeast(1)
-        viewHeight = height.coerceAtLeast(1)
-        glHandler.post {
-            if (!released && hasFrame) {
-                drawCurrentFrame()
+    fun start(scope: CoroutineScope) {
+        if (playbackJob != null) return
+        playbackJob = scope.launch(Dispatchers.Default) {
+            audioJob = launch(Dispatchers.IO) {
+                runCatching { decodeAndPlayAudio() }
+            }
+            val success = runCatching { decodeAndRenderVideo() }.getOrElse { err ->
+                if (err is CancellationException) throw err
+                false
+            }
+            audioJob?.cancel()
+            if (!stopped && !success) {
+                withContext(Dispatchers.Main) { onFinished() }
+            } else if (!stopped) {
+                withContext(Dispatchers.Main) { onFinished() }
             }
         }
     }
 
-    fun updateVideoSize(width: Int, height: Int) {
-        if (released) return
-        videoWidth = width
-        videoHeight = height
-        glHandler.post {
-            if (!released && hasFrame) {
-                drawCurrentFrame()
-            }
-        }
+    fun setPaused(isPaused: Boolean) {
+        paused = isPaused
     }
 
     fun release() {
-        if (released) return
-        released = true
-        val latch = CountDownLatch(1)
-        val posted = glHandler.post {
-            teardownGlOnThread()
-            latch.countDown()
-        }
-        if (posted) {
-            runCatching { latch.await(350L, TimeUnit.MILLISECONDS) }
-        }
-        runCatching { renderThread.quitSafely() }
+        stopped = true
+        audioJob?.cancel()
+        playbackJob?.cancel()
     }
 
-    private fun initGlOnThread() {
-        if (released) return
-        val ok = runCatching {
-            eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-            check(eglDisplay != EGL14.EGL_NO_DISPLAY) { "Unable to get EGLDisplay" }
+    private suspend fun waitIfPaused(): Long {
+        if (!paused) return 0L
+        val pauseStart = System.nanoTime()
+        while (paused && !stopped) {
+            delay(25L)
+        }
+        return System.nanoTime() - pauseStart
+    }
 
-            val version = IntArray(2)
-            check(EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) { "Unable to initialize EGL14" }
-
-            val configAttribs = intArrayOf(
-                EGL14.EGL_RED_SIZE, 8,
-                EGL14.EGL_GREEN_SIZE, 8,
-                EGL14.EGL_BLUE_SIZE, 8,
-                EGL14.EGL_ALPHA_SIZE, 8,
-                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-                EGL14.EGL_NONE
-            )
-            val configs = arrayOfNulls<EGLConfig>(1)
-            val numConfigs = IntArray(1)
-            check(EGL14.eglChooseConfig(eglDisplay, configAttribs, 0, configs, 0, 1, numConfigs, 0) && numConfigs[0] > 0) {
-                "Unable to choose RGBA8888 EGLConfig"
+    private suspend fun decodeAndRenderVideo(): Boolean {
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        try {
+            context.resources.openRawResourceFd(rawResId).use { afd ->
+                extractor.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
             }
-            val eglConfig = configs[0]!!
+            var videoTrackIndex = -1
+            var videoFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("video/")) {
+                    videoTrackIndex = i
+                    videoFormat = format
+                    break
+                }
+            }
+            if (videoTrackIndex < 0 || videoFormat == null) return false
 
-            val contextAttribs = intArrayOf(
-                EGL14.EGL_CONTEXT_CLIENT_VERSION, 2,
-                EGL14.EGL_NONE
-            )
-            eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, contextAttribs, 0)
-            check(eglContext != EGL14.EGL_NO_CONTEXT) { "Unable to create EGLContext" }
+            extractor.selectTrack(videoTrackIndex)
+            val mime = videoFormat.getString(MediaFormat.KEY_MIME) ?: return false
 
-            val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
-            eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, outputSurfaceTexture, surfaceAttribs, 0)
-            check(eglSurface != EGL14.EGL_NO_SURFACE) { "Unable to create EGLSurface" }
-
-            check(EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
-                "Unable to make EGL context current"
+            codec = MediaCodec.createDecoderByType(mime).apply {
+                val configured = runCatching {
+                    videoFormat.setInteger(
+                        MediaFormat.KEY_COLOR_FORMAT,
+                        MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+                    )
+                    configure(videoFormat, null, null, 0)
+                }.isSuccess
+                if (!configured) {
+                    val freshFormat = extractor.getTrackFormat(videoTrackIndex)
+                    configure(freshFormat, null, null, 0)
+                }
+                start()
             }
 
-            // Clear to full transparency immediately before first video frame decodes
-            GLES20.glViewport(0, 0, viewWidth, viewHeight)
-            GLES20.glClearColor(0f, 0f, 0f, 0f)
-            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-            EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+            val bufferInfo = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            var firstPtsUs = -1L
+            var startWallNs = 0L
+            var pausedTotalNs = 0L
 
-            programId = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER)
-            positionHandle = GLES20.glGetAttribLocation(programId, "aPosition")
-            texCoordHandle = GLES20.glGetAttribLocation(programId, "aTexCoord")
-            texMatrixHandle = GLES20.glGetUniformLocation(programId, "uTexMatrix")
-            samplerHandle = GLES20.glGetUniformLocation(programId, "uTexture")
+            // Double-buffered bitmaps so UI never reads a bitmap while the decoder writes to it
+            var argbBuffer: IntArray? = null
+            var backBitmaps: Array<Bitmap>? = null
+            var imageBitmaps: Array<ImageBitmap>? = null
+            var bufferIndex = 0
+            var rowBuffer: ByteArray? = null
+            var uRowBuffer: ByteArray? = null
+            var vRowBuffer: ByteArray? = null
 
-            val textures = IntArray(1)
-            GLES20.glGenTextures(1, textures, 0)
-            oesTextureId = textures[0]
-            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
-            GLES20.glTexParameteri(
-                GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
-                GLES20.GL_TEXTURE_MIN_FILTER,
-                GLES20.GL_LINEAR
-            )
-            GLES20.glTexParameteri(
-                GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
-                GLES20.GL_TEXTURE_MAG_FILTER,
-                GLES20.GL_LINEAR
-            )
-            GLES20.glTexParameteri(
-                GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
-                GLES20.GL_TEXTURE_WRAP_S,
-                GLES20.GL_CLAMP_TO_EDGE
-            )
-            GLES20.glTexParameteri(
-                GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
-                GLES20.GL_TEXTURE_WRAP_T,
-                GLES20.GL_CLAMP_TO_EDGE
-            )
+            while (!stopped && !outputDone && kotlinx.coroutines.currentCoroutineContext().isActive) {
+                pausedTotalNs += waitIfPaused()
+                if (stopped) break
 
-            val inputSt = SurfaceTexture(oesTextureId).apply {
-                setOnFrameAvailableListener({
-                    if (!released) {
-                        runCatching {
-                            updateTexImage()
-                            getTransformMatrix(stMatrix)
-                            hasFrame = true
-                            drawCurrentFrame()
+                if (!inputDone) {
+                    val inIdx = codec.dequeueInputBuffer(8_000L)
+                    if (inIdx >= 0) {
+                        val inBuf = codec.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            if (sampleSize < 0) {
+                                codec.queueInputBuffer(
+                                    inIdx,
+                                    0,
+                                    0,
+                                    0L,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                )
+                                inputDone = true
+                            } else {
+                                codec.queueInputBuffer(
+                                    inIdx,
+                                    0,
+                                    sampleSize,
+                                    extractor.sampleTime,
+                                    0
+                                )
+                                extractor.advance()
+                            }
                         }
                     }
-                }, glHandler)
-            }
-            videoSurfaceTexture = inputSt
-            val surface = Surface(inputSt)
-            videoSurface = surface
-            onVideoSurfaceReady(surface)
-        }.isSuccess
+                }
 
-        if (!ok && !released) {
-            teardownGlOnThread()
-            onGlError()
+                val outIdx = codec.dequeueOutputBuffer(bufferInfo, 8_000L)
+                if (outIdx >= 0) {
+                    val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                    if (bufferInfo.size > 0 && !stopped) {
+                        val image = runCatching { codec.getOutputImage(outIdx) }.getOrNull()
+                        if (image != null && image.format == ImageFormat.YUV_420_888) {
+                            try {
+                                val crop = image.cropRect
+                                val srcW = crop.width().coerceAtLeast(2)
+                                val srcH = crop.height().coerceAtLeast(2)
+                                val step = if (srcW >= 720) 2 else 1
+                                val outW = (srcW / step).coerceAtLeast(1)
+                                val outH = (srcH / step).coerceAtLeast(1)
+
+                                val pixels = argbBuffer?.takeIf { it.size == outW * outH }
+                                    ?: IntArray(outW * outH).also { argbBuffer = it }
+                                val bitmaps = backBitmaps
+                                    ?.takeIf { it[0].width == outW && it[0].height == outH }
+                                    ?: arrayOf(
+                                        Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888),
+                                        Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                                    ).also {
+                                        backBitmaps = it
+                                        imageBitmaps = arrayOf(it[0].asImageBitmap(), it[1].asImageBitmap())
+                                    }
+
+                                val yRowSize = image.planes[0].rowStride
+                                val uvRowSize = image.planes[1].rowStride
+                                val vRowSize = image.planes[2].rowStride
+                                val yBufTmp = rowBuffer?.takeIf { it.size >= yRowSize }
+                                    ?: ByteArray(yRowSize).also { rowBuffer = it }
+                                val uBufTmp = uRowBuffer?.takeIf { it.size >= uvRowSize }
+                                    ?: ByteArray(uvRowSize).also { uRowBuffer = it }
+                                val vBufTmp = vRowBuffer?.takeIf { it.size >= vRowSize }
+                                    ?: ByteArray(vRowSize).also { vRowBuffer = it }
+
+                                convertAndKeyYuvImage(
+                                    image = image,
+                                    outWidth = outW,
+                                    outHeight = outH,
+                                    step = step,
+                                    outPixels = pixels,
+                                    yRowBuf = yBufTmp,
+                                    uRowBuf = uBufTmp,
+                                    vRowBuf = vBufTmp
+                                )
+
+                                val slot = bufferIndex and 1
+                                bufferIndex++
+                                val targetBitmap = bitmaps[slot]
+                                targetBitmap.setPixels(pixels, 0, outW, 0, 0, outW, outH)
+                                val frameBitmap = imageBitmaps!![slot]
+
+                                if (firstPtsUs < 0L) {
+                                    firstPtsUs = bufferInfo.presentationTimeUs
+                                    startWallNs = System.nanoTime()
+                                } else {
+                                    val targetNs = (bufferInfo.presentationTimeUs - firstPtsUs) * 1_000L
+                                    val elapsedNs = System.nanoTime() - startWallNs - pausedTotalNs
+                                    val waitMs = (targetNs - elapsedNs) / 1_000_000L
+                                    if (waitMs > 2L) {
+                                        delay(waitMs.coerceAtMost(120L))
+                                    }
+                                }
+
+                                if (!stopped) {
+                                    withContext(Dispatchers.Main) {
+                                        if (!stopped) {
+                                            onFrame(
+                                                DecodedIntroFrame(
+                                                    bitmap = frameBitmap,
+                                                    videoWidth = srcW,
+                                                    videoHeight = srcH,
+                                                    frameIndex = bufferIndex
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            } finally {
+                                image.close()
+                            }
+                        }
+                    }
+                    codec.releaseOutputBuffer(outIdx, false)
+                    if (isEos) {
+                        outputDone = true
+                    }
+                }
+            }
+            return true
+        } finally {
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { extractor.release() }
         }
     }
 
-    private fun drawCurrentFrame() {
-        if (released || eglDisplay == EGL14.EGL_NO_DISPLAY || eglSurface == EGL14.EGL_NO_SURFACE) return
-        if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) return
+    private fun convertAndKeyYuvImage(
+        image: Image,
+        outWidth: Int,
+        outHeight: Int,
+        step: Int,
+        outPixels: IntArray,
+        yRowBuf: ByteArray,
+        uRowBuf: ByteArray,
+        vRowBuf: ByteArray
+    ) {
+        val crop = image.cropRect
+        val yPlane = image.planes[0]
+        val uPlane = image.planes[1]
+        val vPlane = image.planes[2]
 
-        GLES20.glViewport(0, 0, viewWidth, viewHeight)
-        GLES20.glDisable(GLES20.GL_BLEND)
-        GLES20.glClearColor(0f, 0f, 0f, 0f)
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        val yBuffer = yPlane.buffer
+        val uBuffer = uPlane.buffer
+        val vBuffer = vPlane.buffer
 
-        val ndc = computeAdaptiveVideoNdcScale(viewWidth, viewHeight, videoWidth, videoHeight)
-        quadVertices[0] = -ndc.scaleX
-        quadVertices[1] = -ndc.scaleY
-        quadVertices[2] = ndc.scaleX
-        quadVertices[3] = -ndc.scaleY
-        quadVertices[4] = -ndc.scaleX
-        quadVertices[5] = ndc.scaleY
-        quadVertices[6] = ndc.scaleX
-        quadVertices[7] = ndc.scaleY
+        val yRowStride = yPlane.rowStride
+        val yPixelStride = yPlane.pixelStride
+        val uRowStride = uPlane.rowStride
+        val uPixelStride = uPlane.pixelStride
+        val vRowStride = vPlane.rowStride
+        val vPixelStride = vPlane.pixelStride
 
-        vertexBuffer.clear()
-        vertexBuffer.put(quadVertices)
-        vertexBuffer.position(0)
-        texCoordBuffer.position(0)
+        val yLimit = yBuffer.limit()
+        val uLimit = uBuffer.limit()
+        val vLimit = vBuffer.limit()
 
-        GLES20.glUseProgram(programId)
+        val cropLeft = crop.left
+        val cropTop = crop.top
 
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
-        GLES20.glUniform1i(samplerHandle, 0)
-        GLES20.glUniformMatrix4fv(texMatrixHandle, 1, false, stMatrix, 0)
+        var outIdx = 0
+        for (oy in 0 until outHeight) {
+            val sy = cropTop + oy * step
+            val yOffset = sy * yRowStride
+            val yReadLen = minOf(yRowStride, yLimit - yOffset)
+            if (yReadLen <= 0) {
+                for (ox in 0 until outWidth) outPixels[outIdx++] = 0
+                continue
+            }
+            copyRow(yBuffer, yOffset, yRowBuf, yReadLen)
 
-        GLES20.glEnableVertexAttribArray(positionHandle)
-        GLES20.glVertexAttribPointer(positionHandle, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+            val uvY = sy ushr 1
+            val uOffset = uvY * uRowStride
+            val vOffset = uvY * vRowStride
+            val uReadLen = minOf(uRowStride, uLimit - uOffset).coerceAtLeast(0)
+            val vReadLen = minOf(vRowStride, vLimit - vOffset).coerceAtLeast(0)
+            if (uReadLen > 0) copyRow(uBuffer, uOffset, uRowBuf, uReadLen)
+            if (vReadLen > 0) copyRow(vBuffer, vOffset, vRowBuf, vReadLen)
 
-        GLES20.glEnableVertexAttribArray(texCoordHandle)
-        GLES20.glVertexAttribPointer(texCoordHandle, 2, GLES20.GL_FLOAT, false, 0, texCoordBuffer)
-
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-
-        GLES20.glDisableVertexAttribArray(positionHandle)
-        GLES20.glDisableVertexAttribArray(texCoordHandle)
-
-        EGL14.eglSwapBuffers(eglDisplay, eglSurface)
-    }
-
-    private fun teardownGlOnThread() {
-        runCatching { videoSurfaceTexture?.setOnFrameAvailableListener(null) }
-        runCatching { videoSurface?.release() }
-        videoSurface = null
-        runCatching { videoSurfaceTexture?.release() }
-        videoSurfaceTexture = null
-
-        if (eglDisplay != EGL14.EGL_NO_DISPLAY && eglContext != EGL14.EGL_NO_CONTEXT) {
-            runCatching {
-                if (eglSurface != EGL14.EGL_NO_SURFACE) {
-                    EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+            var sx = cropLeft
+            for (ox in 0 until outWidth) {
+                val yIdx = sx * yPixelStride
+                val yVal = if (yIdx in 0 until yReadLen) (yRowBuf[yIdx].toInt() and 0xFF) else 16
+                val c = yVal - 16
+                // Fast reject very dark pixels before chroma lookup & RGB matrix math
+                if (c <= 14) {
+                    outPixels[outIdx++] = 0
+                    sx += step
+                    continue
                 }
-                if (oesTextureId != 0) {
-                    GLES20.glDeleteTextures(1, intArrayOf(oesTextureId), 0)
-                    oesTextureId = 0
-                }
-                if (programId != 0) {
-                    GLES20.glDeleteProgram(programId)
-                    programId = 0
-                }
+
+                val uvX = sx ushr 1
+                val uIdx = uvX * uPixelStride
+                val vIdx = uvX * vPixelStride
+                val uVal = if (uIdx in 0 until uReadLen) (uRowBuf[uIdx].toInt() and 0xFF) else 128
+                val vVal = if (vIdx in 0 until vReadLen) (vRowBuf[vIdx].toInt() and 0xFF) else 128
+
+                val d = uVal - 128
+                val e = vVal - 128
+                val yScaled = 298 * c + 128
+                val r = ((yScaled + 409 * e) shr 8).coerceIn(0, 255)
+                val g = ((yScaled - 100 * d - 208 * e) shr 8).coerceIn(0, 255)
+                val b = ((yScaled + 516 * d) shr 8).coerceIn(0, 255)
+
+                outPixels[outIdx++] = keyOutIntroRgbPixel(r, g, b)
+                sx += step
             }
         }
+    }
 
-        if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
-            runCatching {
-                EGL14.eglMakeCurrent(
-                    eglDisplay,
-                    EGL14.EGL_NO_SURFACE,
-                    EGL14.EGL_NO_SURFACE,
-                    EGL14.EGL_NO_CONTEXT
+    private fun copyRow(src: ByteBuffer, offset: Int, dst: ByteArray, length: Int) {
+        src.position(offset)
+        src.get(dst, 0, length)
+    }
+
+    private suspend fun decodeAndPlayAudio() {
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        var audioTrack: AudioTrack? = null
+        try {
+            context.resources.openRawResourceFd(rawResId).use { afd ->
+                extractor.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+            }
+            var audioTrackIndex = -1
+            var audioFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/")) {
+                    audioTrackIndex = i
+                    audioFormat = format
+                    break
+                }
+            }
+            if (audioTrackIndex < 0 || audioFormat == null) return
+
+            extractor.selectTrack(audioTrackIndex)
+            val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return
+            val sampleRate = audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            val channelCount = audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            val channelConfig = if (channelCount <= 1) {
+                AudioFormat.CHANNEL_OUT_MONO
+            } else {
+                AudioFormat.CHANNEL_OUT_STEREO
+            }
+
+            val minBuf = AudioTrack.getMinBufferSize(
+                sampleRate,
+                channelConfig,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(4096)
+
+            audioTrack = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build()
                 )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(channelConfig)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBuf * 2)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+                .apply { play() }
+
+            codec = MediaCodec.createDecoderByType(mime).apply {
+                configure(audioFormat, null, null, 0)
+                start()
             }
-            if (eglSurface != EGL14.EGL_NO_SURFACE) {
-                runCatching { EGL14.eglDestroySurface(eglDisplay, eglSurface) }
-                eglSurface = EGL14.EGL_NO_SURFACE
+
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            var pcmScratch = ByteArray(4096)
+
+            while (!stopped && !outputDone && kotlinx.coroutines.currentCoroutineContext().isActive) {
+                if (paused) {
+                    runCatching {
+                        if (audioTrack.playState == AudioTrack.PLAYSTATE_PLAYING) audioTrack.pause()
+                    }
+                    waitIfPaused()
+                    if (stopped) break
+                    runCatching {
+                        if (audioTrack.playState != AudioTrack.PLAYSTATE_PLAYING) audioTrack.play()
+                    }
+                }
+
+                if (!inputDone) {
+                    val inIdx = codec.dequeueInputBuffer(8_000L)
+                    if (inIdx >= 0) {
+                        val inBuf = codec.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            val size = extractor.readSampleData(inBuf, 0)
+                            if (size < 0) {
+                                codec.queueInputBuffer(
+                                    inIdx,
+                                    0,
+                                    0,
+                                    0L,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                )
+                                inputDone = true
+                            } else {
+                                codec.queueInputBuffer(inIdx, 0, size, extractor.sampleTime, 0)
+                                extractor.advance()
+                            }
+                        }
+                    }
+                }
+
+                val outIdx = codec.dequeueOutputBuffer(info, 8_000L)
+                if (outIdx >= 0) {
+                    val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                    if (info.size > 0 && !stopped) {
+                        val outBuf = codec.getOutputBuffer(outIdx)
+                        if (outBuf != null) {
+                            if (pcmScratch.size < info.size) {
+                                pcmScratch = ByteArray(info.size)
+                            }
+                            outBuf.position(info.offset)
+                            outBuf.get(pcmScratch, 0, info.size)
+                            audioTrack.write(pcmScratch, 0, info.size)
+                        }
+                    }
+                    codec.releaseOutputBuffer(outIdx, false)
+                    if (isEos) outputDone = true
+                }
             }
-            if (eglContext != EGL14.EGL_NO_CONTEXT) {
-                runCatching { EGL14.eglDestroyContext(eglDisplay, eglContext) }
-                eglContext = EGL14.EGL_NO_CONTEXT
-            }
-            runCatching { EGL14.eglTerminate(eglDisplay) }
-            eglDisplay = EGL14.EGL_NO_DISPLAY
+        } finally {
+            runCatching { audioTrack?.stop() }
+            runCatching { audioTrack?.release() }
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { extractor.release() }
         }
-    }
-
-    private fun buildProgram(vertexSource: String, fragmentSource: String): Int {
-        val vs = compileShader(GLES20.GL_VERTEX_SHADER, vertexSource)
-        val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fragmentSource)
-        val prog = GLES20.glCreateProgram()
-        check(prog != 0) { "Failed to create GL program" }
-        GLES20.glAttachShader(prog, vs)
-        GLES20.glAttachShader(prog, fs)
-        GLES20.glLinkProgram(prog)
-        val linkStatus = IntArray(1)
-        GLES20.glGetProgramiv(prog, GLES20.GL_LINK_STATUS, linkStatus, 0)
-        GLES20.glDeleteShader(vs)
-        GLES20.glDeleteShader(fs)
-        check(linkStatus[0] == GLES20.GL_TRUE) {
-            val log = GLES20.glGetProgramInfoLog(prog)
-            GLES20.glDeleteProgram(prog)
-            "GL link failed: $log"
-        }
-        return prog
-    }
-
-    private fun compileShader(type: Int, source: String): Int {
-        val shader = GLES20.glCreateShader(type)
-        check(shader != 0) { "Failed to create GL shader" }
-        GLES20.glShaderSource(shader, source)
-        GLES20.glCompileShader(shader)
-        val status = IntArray(1)
-        GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, status, 0)
-        check(status[0] == GLES20.GL_TRUE) {
-            val log = GLES20.glGetShaderInfoLog(shader)
-            GLES20.glDeleteShader(shader)
-            "GL compile failed: $log"
-        }
-        return shader
-    }
-
-    companion object {
-        private const val VERTEX_SHADER = """
-            attribute vec4 aPosition;
-            attribute vec2 aTexCoord;
-            uniform mat4 uTexMatrix;
-            varying vec2 vTexCoord;
-            void main() {
-                gl_Position = aPosition;
-                vTexCoord = (uTexMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
-            }
-        """
-
-        private const val FRAGMENT_SHADER = """
-            #extension GL_OES_EGL_image_external : require
-            precision mediump float;
-            varying vec2 vTexCoord;
-            uniform samplerExternalOES uTexture;
-            void main() {
-                vec4 tex = texture2D(uTexture, vTexCoord);
-                float luma = dot(tex.rgb, vec3(0.299, 0.587, 0.114));
-                float peak = max(tex.r, max(tex.g, tex.b));
-                float intensity = luma * 0.65 + peak * 0.35;
-                float alpha = smoothstep(0.22, 0.40, intensity);
-                vec3 cleanGlow = max(tex.rgb - vec3(0.14, 0.06, 0.06), vec3(0.0)) * 1.25;
-                vec3 finalRgb = mix(cleanGlow, tex.rgb, alpha);
-                gl_FragColor = vec4(clamp(finalRgb, 0.0, 1.0) * alpha, alpha);
-            }
-        """
     }
 }

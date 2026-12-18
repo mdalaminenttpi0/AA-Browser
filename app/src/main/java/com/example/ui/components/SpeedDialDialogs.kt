@@ -23,9 +23,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.Article
+import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Article
-import androidx.compose.material.icons.rounded.Chat
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Delete
@@ -69,6 +69,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.example.data.local.ShortcutEntity
 import com.example.data.prefs.BrowserIconEffect
+import com.example.ui.theme.LocalBrowserColors
+import com.example.ui.theme.threeDSphere
 import kotlin.math.absoluteValue
 
 val SPEED_DIAL_SWATCHES: List<Long> = listOf(
@@ -95,11 +97,11 @@ fun resolveDialGlyph(url: String): ImageVector? {
         "youtube.com" in lower || "youtu.be" in lower -> Icons.Rounded.PlayArrow
         "github.com" in lower || "codepen.io" in lower -> Icons.Rounded.Code
         "translate.google" in lower -> Icons.Rounded.Translate
-        "whatsapp.com" in lower -> Icons.Rounded.Chat
+        "whatsapp.com" in lower -> Icons.AutoMirrored.Rounded.Chat
         "openstreetmap.org" in lower || "maps.google" in lower -> Icons.Rounded.Map
         "mail.google" in lower || "proton.me" in lower -> Icons.Rounded.Mail
         "chromewebstore" in lower -> Icons.Rounded.Extension
-        "bbc.com" in lower || "news." in lower -> Icons.Rounded.Article
+        "bbc.com" in lower || "news." in lower -> Icons.AutoMirrored.Rounded.Article
         else -> null
     }
 }
@@ -130,9 +132,8 @@ fun SpeedDialCircleAvatar(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .threeDSphere(baseColor = Color(0xBB1E293B), isDark = true, shadowOffsetFactor = 0.14f)
                     .clip(CircleShape)
-                    .background(Color(0x991E293B))
-                    .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
                     .padding(7.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -141,7 +142,7 @@ fun SpeedDialCircleAvatar(
                     Icon(
                         imageVector = Icons.Rounded.Folder,
                         contentDescription = null,
-                        tint = Color.White.copy(alpha = 0.85f),
+                        tint = Color.White.copy(alpha = 0.90f),
                         modifier = Modifier.size(size * 0.44f)
                     )
                 } else {
@@ -166,9 +167,12 @@ fun SpeedDialCircleAvatar(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .clip(CircleShape)
-                    .background(bg)
-                    .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape),
+                    .threeDSphere(
+                        baseColor = bg,
+                        isDark = LocalBrowserColors.current.isDark,
+                        shadowOffsetFactor = 0.15f
+                    )
+                    .clip(CircleShape),
                 contentAlignment = Alignment.Center
             ) {
                 if (glyph != null) {
@@ -202,8 +206,8 @@ private fun MiniSiteDot(item: ShortcutEntity?, dotSize: Dp) {
     Box(
         modifier = Modifier
             .size(dotSize)
-            .clip(CircleShape)
-            .background(bg),
+            .threeDSphere(baseColor = bg, isDark = true, shadowOffsetFactor = 0.08f)
+            .clip(CircleShape),
         contentAlignment = Alignment.Center
     ) {
         if (glyph != null) {
@@ -386,7 +390,7 @@ fun AddOrEditSpeedDialDialog(
         title = {
             Text(
                 when {
-                    isEditing && editingItem?.isFolder == true -> "Edit Speed Dial Folder"
+                    editingItem != null && editingItem.isFolder -> "Edit Speed Dial Folder"
                     isEditing -> "Edit Quick Access"
                     createAsFolder -> "New Speed Dial Folder"
                     else -> "Add to Speed Dial"
@@ -450,11 +454,11 @@ fun AddOrEditSpeedDialDialog(
                             Box(
                                 modifier = Modifier
                                     .size(34.dp)
+                                    .threeDSphere(baseColor = Color(argb), isDark = LocalBrowserColors.current.isDark)
                                     .clip(CircleShape)
-                                    .background(Color(argb))
                                     .border(
-                                        width = if (selected) 2.5.dp else 1.dp,
-                                        color = if (selected) MaterialTheme.colorScheme.onSurface else Color.White.copy(alpha = 0.4f),
+                                        width = if (selected) 2.5.dp else 0.dp,
+                                        color = if (selected) MaterialTheme.colorScheme.onSurface else Color.Transparent,
                                         shape = CircleShape
                                     )
                                     .clickable { selectedColorArgb = argb },
@@ -500,7 +504,7 @@ fun AddOrEditSpeedDialDialog(
                     }
                 }
 
-                if (isEditing && editingItem != null) {
+                if (editingItem != null) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -535,7 +539,7 @@ fun AddOrEditSpeedDialDialog(
         confirmButton = {
             TextButton(
                 onClick = {
-                    if (isEditing && editingItem != null) {
+                    if (editingItem != null) {
                         onUpdateItem(
                             editingItem,
                             titleInput,

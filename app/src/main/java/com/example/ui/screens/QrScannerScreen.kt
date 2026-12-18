@@ -8,10 +8,13 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.BorderStroke
@@ -32,6 +35,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.FlashOff
+import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material3.Button
@@ -87,6 +92,9 @@ fun QrScannerScreen(
         )
     }
     var scannedHandled by remember { mutableStateOf(false) }
+    var torchEnabled by remember { mutableStateOf(false) }
+    var hasFlashUnit by remember { mutableStateOf(false) }
+    var boundCamera by remember { mutableStateOf<Camera?>(null) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -145,7 +153,23 @@ fun QrScannerScreen(
                         )
                     }
                 },
-                title = { Text("Scan QR Code", style = MaterialTheme.typography.titleLarge) }
+                title = { Text("Scan QR Code", style = MaterialTheme.typography.titleLarge) },
+                actions = {
+                    if (hasCameraPermission && hasFlashUnit) {
+                        IconButton(
+                            onClick = {
+                                val next = !torchEnabled
+                                torchEnabled = next
+                                boundCamera?.cameraControl?.enableTorch(next)
+                            }
+                        ) {
+                            Icon(
+                                imageVector = if (torchEnabled) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff,
+                                contentDescription = if (torchEnabled) "Turn off flashlight" else "Turn on flashlight"
+                            )
+                        }
+                    }
+                }
             )
         },
         bottomBar = {
@@ -184,6 +208,11 @@ fun QrScannerScreen(
             if (hasCameraPermission) {
                 CameraQrPreview(
                     lifecycleOwner = lifecycleOwner,
+                    onCameraBound = { camera ->
+                        boundCamera = camera
+                        hasFlashUnit = camera.cameraInfo.hasFlashUnit()
+                        if (!hasFlashUnit) torchEnabled = false
+                    },
                     onCodeDetected = { value ->
                         if (!scannedHandled) {
                             scannedHandled = true
@@ -235,6 +264,7 @@ fun QrScannerScreen(
 @Composable
 private fun CameraQrPreview(
     lifecycleOwner: androidx.lifecycle.LifecycleOwner,
+    onCameraBound: (Camera) -> Unit,
     onCodeDetected: (String) -> Unit,
     onCameraError: (String) -> Unit
 ) {
@@ -269,8 +299,16 @@ private fun CameraQrPreview(
                         val preview = Preview.Builder().build().also {
                             it.surfaceProvider = previewView.surfaceProvider
                         }
+                        val resolutionSelector = ResolutionSelector.Builder()
+                            .setResolutionStrategy(
+                                ResolutionStrategy(
+                                    Size(1280, 720),
+                                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                                )
+                            )
+                            .build()
                         val analysis = ImageAnalysis.Builder()
-                            .setTargetResolution(Size(1280, 720))
+                            .setResolutionSelector(resolutionSelector)
                             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                             .build()
                             .also { imageAnalysis ->
@@ -297,12 +335,13 @@ private fun CameraQrPreview(
                                 }
                             }
                         cameraProvider.unbindAll()
-                        cameraProvider.bindToLifecycle(
+                        val camera = cameraProvider.bindToLifecycle(
                             lifecycleOwner,
                             CameraSelector.DEFAULT_BACK_CAMERA,
                             preview,
                             analysis
                         )
+                        onCameraBound(camera)
                     }.onFailure {
                         onCameraError("Camera unavailable on this device — use Scan from Image")
                     }

@@ -400,6 +400,154 @@ class BrowserLogicTest {
     }
 
     @Test
+    fun transparentIntro_keyOutIntroRgbPixel_removesDarkBackgroundAndPreservesForeground() {
+        val bgPixel = com.example.ui.components.keyOutIntroRgbPixel(12, 10, 14)
+        assertEquals(0, bgPixel ushr 24)
+
+        val fgPixel = com.example.ui.components.keyOutIntroRgbPixel(245, 200, 150)
+        assertEquals(255, fgPixel ushr 24)
+        assertEquals(245, (fgPixel ushr 16) and 0xFF)
+    }
+
+    @Test
+    fun docxRichParser_preservesRunsAlignmentNumberingAndTables() {
+        val stylesXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:style w:type="paragraph" w:styleId="Title">
+                <w:name w:val="Title"/>
+                <w:pPr><w:jc w:val="center"/></w:pPr>
+                <w:rPr><w:b/><w:sz w:val="40"/><w:color w:val="1D4ED8"/></w:rPr>
+              </w:style>
+            </w:styles>
+        """.trimIndent().toByteArray()
+
+        val numberingXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:abstractNum w:abstractNumId="10">
+                <w:lvl w:ilvl="0">
+                  <w:start w:val="1"/>
+                  <w:numFmt w:val="decimal"/>
+                  <w:lvlText w:val="%1."/>
+                </w:lvl>
+              </w:abstractNum>
+              <w:num w:numId="5">
+                <w:abstractNumId w:val="10"/>
+              </w:num>
+            </w:numbering>
+        """.trimIndent().toByteArray()
+
+        val docXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:body>
+                <w:p>
+                  <w:pPr><w:pStyle w:val="Title"/></w:pPr>
+                  <w:r><w:t>Project Proposal</w:t></w:r>
+                </w:p>
+                <w:p>
+                  <w:pPr><w:jc w:val="both"/></w:pPr>
+                  <w:r><w:t>Normal </w:t></w:r>
+                  <w:r><w:rPr><w:b/><w:color w:val="DC2626"/></w:rPr><w:t>BoldRed</w:t></w:r>
+                  <w:r><w:rPr><w:i/><w:u w:val="single"/></w:rPr><w:t> ItalicUnder</w:t></w:r>
+                </w:p>
+                <w:p>
+                  <w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="5"/></w:numPr></w:pPr>
+                  <w:r><w:t>First item</w:t></w:r>
+                </w:p>
+                <w:p>
+                  <w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="5"/></w:numPr></w:pPr>
+                  <w:r><w:t>Second item</w:t></w:r>
+                </w:p>
+                <w:tbl>
+                  <w:tblGrid>
+                    <w:gridCol w:w="2000"/>
+                    <w:gridCol w:w="6000"/>
+                  </w:tblGrid>
+                  <w:tr>
+                    <w:trPr><w:tblHeader/></w:trPr>
+                    <w:tc>
+                      <w:tcPr><w:gridSpan w:val="2"/><w:shd w:fill="E2E8F0"/></w:tcPr>
+                      <w:p><w:r><w:t>Summary</w:t></w:r></w:p>
+                    </w:tc>
+                  </w:tr>
+                  <w:tr>
+                    <w:tc><w:p><w:r><w:t>Key</w:t></w:r></w:p></w:tc>
+                    <w:tc><w:p><w:pPr><w:jc w:val="right"/></w:pPr><w:r><w:b/><w:t>Value</w:t></w:r></w:p></w:tc>
+                  </w:tr>
+                </w:tbl>
+              </w:body>
+            </w:document>
+        """.trimIndent().toByteArray()
+
+        val baos = java.io.ByteArrayOutputStream()
+        java.util.zip.ZipOutputStream(baos).use { zos ->
+            listOf(
+                "word/styles.xml" to stylesXml,
+                "word/numbering.xml" to numberingXml,
+                "word/document.xml" to docXml
+            ).forEach { (name, data) ->
+                zos.putNextEntry(java.util.zip.ZipEntry(name))
+                zos.write(data)
+                zos.closeEntry()
+            }
+        }
+
+        val doc = com.example.browser.DocumentParser.parseDocxStream(
+            "proposal.docx",
+            java.io.ByteArrayInputStream(baos.toByteArray())
+        )
+        assertEquals(5, doc.blocks.size)
+
+        val titleBlock = doc.blocks[0] as com.example.browser.WordBlock.RichParagraph
+        assertEquals(1, titleBlock.headingLevel)
+        assertEquals(com.example.browser.WordTextAlign.CENTER, titleBlock.format.align)
+        assertTrue(titleBlock.runs.single().isBold)
+        assertEquals(20f, titleBlock.runs.single().fontSizeSp!!, 0.01f)
+        assertEquals(0xFF1D4ED8L, titleBlock.runs.single().colorArgb)
+
+        val mixedPara = doc.blocks[1] as com.example.browser.WordBlock.RichParagraph
+        assertEquals(com.example.browser.WordTextAlign.JUSTIFY, mixedPara.format.align)
+        assertEquals(3, mixedPara.runs.size)
+        assertFalse(mixedPara.runs[0].isBold)
+        assertTrue(mixedPara.runs[1].isBold)
+        assertEquals(0xFFDC2626L, mixedPara.runs[1].colorArgb)
+        assertTrue(mixedPara.runs[2].isItalic)
+        assertTrue(mixedPara.runs[2].isUnderline)
+
+        val item1 = doc.blocks[2] as com.example.browser.WordBlock.RichParagraph
+        val item2 = doc.blocks[3] as com.example.browser.WordBlock.RichParagraph
+        assertEquals("1.", item1.listMarker)
+        assertEquals("2.", item2.listMarker)
+
+        val table = doc.blocks[4] as com.example.browser.WordBlock.Table
+        assertEquals(2, table.columnWidths.size)
+        assertEquals(0.25f, table.columnWidths[0], 0.01f)
+        assertEquals(0.75f, table.columnWidths[1], 0.01f)
+        assertTrue(table.rows[0].isHeader)
+        assertEquals(2, table.rows[0].cells[0].colSpan)
+        assertEquals(0xFFE2E8F0L, table.rows[0].cells[0].shadingArgb)
+        assertEquals(
+            com.example.browser.WordTextAlign.END,
+            table.rows[1].cells[1].paragraphs.single().format.align
+        )
+    }
+
+    @Test
+    fun rtfParser_preservesFormattingAndUnicode() {
+        val rtf = """{\rtf1\ansi\uc1 \qc\b Title \b0\i\u2476?a\par}""".toByteArray()
+        val parsed = com.example.browser.DocxRichParser.parseRtfDocument("note.rtf", rtf)
+        val para = parsed.blocks.single() as com.example.browser.WordBlock.RichParagraph
+        assertEquals(com.example.browser.WordTextAlign.CENTER, para.format.align)
+        assertEquals(2, para.runs.size)
+        assertTrue(para.runs[0].isBold)
+        assertEquals("Title ", para.runs[0].text)
+        assertTrue(para.runs[1].isItalic)
+        assertEquals("\u09ACa", para.runs[1].text)
+    }
+
+    @Test
     fun appIconManager_mapsAllEffectsToUniqueAliasesAndMipmaps() {
         val aliases = BrowserIconEffect.entries.map { com.example.browser.AppIconManager.aliasClassNameFor(it) }
         val mipmaps = BrowserIconEffect.entries.map { com.example.browser.AppIconManager.mipmapResFor(it) }
@@ -408,5 +556,114 @@ class BrowserLogicTest {
         assertEquals("com.example.AppIconNormal", com.example.browser.AppIconManager.aliasClassNameFor(BrowserIconEffect.NORMAL))
         assertEquals("com.example.AppIconFire", com.example.browser.AppIconManager.aliasClassNameFor(BrowserIconEffect.FIRE))
         assertEquals("com.example.AppIconRain", com.example.browser.AppIconManager.aliasClassNameFor(BrowserIconEffect.RAIN))
+    }
+
+    @Test
+    fun htmlPreviewUtils_detectsHtmlNormalizesFragmentsAndSanitizesBaseUrl() {
+        assertTrue(com.example.browser.HtmlPreviewUtils.isHtmlDocument("index.html", null))
+        assertTrue(com.example.browser.HtmlPreviewUtils.isHtmlDocument("page.HTM?download=1", null))
+        assertTrue(com.example.browser.HtmlPreviewUtils.isHtmlDocument("doc.bin", "text/html; charset=utf-8"))
+        assertTrue(com.example.browser.HtmlPreviewUtils.isHtmlDocument(null, "application/xhtml+xml"))
+        assertFalse(com.example.browser.HtmlPreviewUtils.isHtmlDocument("notes.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"))
+
+        val fragment = "<h1>Bangla টেস্ট</h1>"
+        val wrapped = com.example.browser.HtmlPreviewUtils.normalizeForPreview(fragment)
+        assertTrue(wrapped.contains("<!DOCTYPE html>"))
+        assertTrue(wrapped.contains("charset=\"UTF-8\""))
+        assertTrue(wrapped.contains(fragment))
+
+        val fullDoc = "<!DOCTYPE html><html><body><p>Ready</p></body></html>"
+        assertEquals(fullDoc, com.example.browser.HtmlPreviewUtils.normalizeForPreview(fullDoc))
+
+        assertEquals(
+            "https://example.com/page",
+            com.example.browser.HtmlPreviewUtils.sanitizePreviewBaseUrl("https://example.com/page")
+        )
+        assertEquals(
+            com.example.browser.HtmlPreviewUtils.DEFAULT_BASE_URL,
+            com.example.browser.HtmlPreviewUtils.sanitizePreviewBaseUrl("file:///etc/passwd")
+        )
+    }
+
+    @Test
+    fun normalizeCapturedResourceUrl_stripsVolatileYoutubeSegmentParamsOnly() {
+        val rawSegment = "https://rr3---sn-ab5l6nzy.googlevideo.com/videoplayback?expire=176000&itag=140&range=0-131071&rn=5&rbuf=1200&ump=1&srfvp=1&alr=yes&mime=audio%2Fmp4"
+        val normalized = com.example.browser.normalizeCapturedResourceUrl(rawSegment)
+        assertFalse(normalized.contains("range="))
+        assertFalse(normalized.contains("rn="))
+        assertFalse(normalized.contains("rbuf="))
+        assertFalse(normalized.contains("ump="))
+        assertFalse(normalized.contains("srfvp="))
+        assertFalse(normalized.contains("alr="))
+        assertTrue(normalized.contains("expire=176000"))
+        assertTrue(normalized.contains("itag=140"))
+
+        val nonStream = "https://example.com/watch?range=1-5&rn=2"
+        assertEquals(nonStream, com.example.browser.normalizeCapturedResourceUrl(nonStream))
+    }
+
+    @Test
+    fun adBlockEngine_exemptsGooglevideoStreamsAndSetsCorsHeadersOnBlockedResponses() {
+        val engine = AdBlockEngine()
+        assertNull(
+            engine.shouldBlock(
+                requestUrl = "https://rr2---sn-4g5ednsy.googlevideo.com/videoplayback?itag=248&adservice=0",
+                pageHost = "www.youtube.com",
+                adBlockEnabled = true,
+                allowlistedHosts = emptySet()
+            )
+        )
+
+        val jsonSpec = engine.buildEmptyResponseSpec(
+            requestUrl = "https://www.youtube.com/pagead/interaction/?v=1",
+            originHeader = "https://www.youtube.com"
+        )
+        assertEquals("application/json", jsonSpec.mimeType)
+        assertEquals("{}", String(jsonSpec.bytes))
+        assertEquals("https://www.youtube.com", jsonSpec.headers["Access-Control-Allow-Origin"])
+        assertEquals("true", jsonSpec.headers["Access-Control-Allow-Credentials"])
+
+        val jsSpec = engine.buildEmptyResponseSpec("https://doubleclick.net/instream/ad_status.js")
+        assertEquals("application/javascript", jsSpec.mimeType)
+        assertEquals("*", jsSpec.headers["Access-Control-Allow-Origin"])
+    }
+
+    @Test
+    fun userAgentsAndCloudflareCompat_stripWebViewMarkersAndExemptChallenges() {
+        val defaultWebViewUa =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/AP1A.240305.019; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/133.0.6943.50 Mobile Safari/537.36"
+        val uas = com.example.browser.buildBrowserUserAgents(defaultWebViewUa)
+        assertEquals("133.0.6943.50", uas.chromeVersion)
+        assertEquals("133", uas.chromeMajorVersion)
+        assertEquals(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.6943.50 Safari/537.36",
+            uas.desktopUserAgent
+        )
+        assertFalse(uas.mobileUserAgent.contains("; wv"))
+        assertFalse(uas.mobileUserAgent.contains("Version/4.0"))
+        assertTrue(uas.mobileUserAgent.contains("Chrome/133.0.6943.50"))
+
+        assertTrue(com.example.browser.isCloudflareVerificationUrl("https://challenges.cloudflare.com/turnstile/v0/api.js"))
+        assertTrue(com.example.browser.isCloudflareVerificationUrl("https://example.org/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"))
+        assertFalse(com.example.browser.isCloudflareVerificationUrl("https://example.org/article"))
+
+        val engine = AdBlockEngine()
+        assertNull(
+            engine.shouldBlock(
+                requestUrl = "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/scripts/jsd/main.js",
+                pageHost = "example.org",
+                adBlockEnabled = true,
+                allowlistedHosts = emptySet(),
+                extraBlockedPatterns = listOf("cloudflare")
+            )
+        )
+        assertNull(
+            engine.shouldBlock(
+                requestUrl = "https://example.org/cdn-cgi/challenge-platform/pixel.gif",
+                pageHost = "example.org",
+                adBlockEnabled = true,
+                allowlistedHosts = emptySet()
+            )
+        )
     }
 }

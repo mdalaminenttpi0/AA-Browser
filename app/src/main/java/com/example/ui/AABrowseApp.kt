@@ -14,6 +14,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.view.View
+import android.view.WindowManager
 import android.webkit.WebChromeClient
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -89,6 +90,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -128,6 +130,7 @@ import com.example.ui.components.GrabberAndResourcesSheet
 import com.example.ui.components.ImportCookiesDialog
 import com.example.ui.components.LaunchIntroOverlay
 import com.example.ui.components.LocalIconEffectPhase
+import com.example.ui.components.OmniboxSuggestionOverlay
 import com.example.ui.components.PrivacyShieldSheet
 import com.example.ui.components.TranslatePageDialog
 import com.example.ui.components.TtsMiniPlayerBar
@@ -136,6 +139,7 @@ import com.example.ui.screens.AdblockFiltersScreen
 import com.example.ui.screens.DocumentReaderScreen
 import com.example.ui.screens.DownloadsScreen
 import com.example.ui.screens.ExtensionsScreen
+import com.example.ui.screens.HtmlPreviewScreen
 import com.example.ui.screens.LibraryScreen
 import com.example.ui.screens.NewTabHomePage
 import com.example.ui.screens.PageSourceScreen
@@ -180,6 +184,7 @@ fun AABrowseApp(
     val pageSource by viewModel.pageSource.collectAsStateWithLifecycle()
     val readerArticle by viewModel.readerArticle.collectAsStateWithLifecycle()
     val documentReaderState by viewModel.documentReaderState.collectAsStateWithLifecycle()
+    val htmlPreviewState by viewModel.htmlPreviewState.collectAsStateWithLifecycle()
     val pendingCredentialPrompt by viewModel.pendingCredentialPrompt.collectAsStateWithLifecycle()
     val loginFormTabIds by viewModel.loginFormTabIds.collectAsStateWithLifecycle()
     val ttsState by viewModel.ttsManager.state.collectAsStateWithLifecycle()
@@ -246,6 +251,31 @@ fun AABrowseApp(
 
     var fullscreenVideoView by remember { mutableStateOf<View?>(null) }
     var customViewCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
+    var playingMediaTabIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    LaunchedEffect(tabs) {
+        val validIds = tabs.map { it.id }.toSet()
+        val pruned = playingMediaTabIds.intersect(validIds)
+        if (pruned != playingMediaTabIds) {
+            playingMediaTabIds = pruned
+        }
+    }
+
+    val keepScreenAwake = destination == BrowserDestination.BROWSER &&
+        !activeTab.isHome &&
+        (fullscreenVideoView != null || playingMediaTabIds.contains(activeTab.id))
+
+    DisposableEffect(context, keepScreenAwake) {
+        val window = (context as? Activity)?.window
+        if (keepScreenAwake) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
 
     val latestTabs by rememberUpdatedState(tabs)
     val latestActiveTab by rememberUpdatedState(activeTab)
@@ -564,6 +594,7 @@ fun AABrowseApp(
                 onToggleBottomToolbar = viewModel::setBottomAddressBar,
                 onToggleSingleLineToolbar = viewModel::setSingleLineToolbar,
                 onOpenDocumentReader = { viewModel.openDocumentReaderEmpty() },
+                onOpenHtmlPreview = { viewModel.openHtmlPreview() },
                 onOpenIconEffects = { showIconEffectSheet = true }
             )
         }
@@ -600,14 +631,22 @@ fun AABrowseApp(
                                 val isWideLayout = maxWidth >= 700.dp
                                 val bottomOmnibox = settings.bottomAddressBar
                                 val introActive = showLaunchIntro && !isInPictureInPictureMode
+                                val focusManager = LocalFocusManager.current
+                                var isOmniboxFocused by remember { mutableStateOf(false) }
+                                var omniboxText by remember(activeTab.id, activeTab.url) {
+                                    mutableStateOf(if (activeTab.isHome) "" else activeTab.url)
+                                }
+
+                                BackHandler(enabled = isOmniboxFocused && !isInPictureInPictureMode) {
+                                    focusManager.clearFocus()
+                                    isOmniboxFocused = false
+                                }
 
                                 val renderAddressBar: @Composable () -> Unit = {
                                     Box(modifier = Modifier.fillMaxWidth()) {
                                         BrowserTopBar(
                                             activeTab = activeTab,
                                             tabs = tabs,
-                                            bookmarks = bookmarks,
-                                            history = history,
                                             searchEngine = settings.searchEngine,
                                             isWideLayout = isWideLayout,
                                             isBottomToolbar = bottomOmnibox,
@@ -621,7 +660,11 @@ fun AABrowseApp(
                                             isBookmarked = isBookmarked,
                                             activeDownloadCount = activeDownloadCount,
                                             focusTrigger = omniboxFocusTrigger,
+                                            isOmniboxFocused = isOmniboxFocused,
+                                            omniboxText = omniboxText,
                                             iconEffect = settings.iconEffect,
+                                            onOmniboxFocusChanged = { isOmniboxFocused = it },
+                                            onOmniboxTextChanged = { omniboxText = it },
                                             onSubmitInput = { viewModel.submitOmniboxInput(it) },
                                             onShieldClick = { showShieldSheet = true },
                                             onToggleBookmark = { viewModel.toggleBookmarkForCurrentTab() },
@@ -890,6 +933,13 @@ fun AABrowseApp(
                                                 onElementPicked = viewModel::onElementPickedToHide,
                                                 onLoginSubmitted = viewModel::onLoginSubmitted,
                                                 onLoginFormPresence = viewModel::onLoginFormPresence,
+                                                onMediaPlayingChanged = { tabId, playing ->
+                                                    playingMediaTabIds = if (playing) {
+                                                        playingMediaTabIds + tabId
+                                                    } else {
+                                                        playingMediaTabIds - tabId
+                                                    }
+                                                },
                                                 onShowFullscreenView = { view, callback ->
                                                     fullscreenVideoView = view
                                                     customViewCallback = callback
@@ -906,6 +956,26 @@ fun AABrowseApp(
                                                 }
                                             )
                                         }
+
+                                        OmniboxSuggestionOverlay(
+                                            visible = !isInPictureInPictureMode && !introActive && isOmniboxFocused,
+                                            query = omniboxText,
+                                            searchEngine = settings.searchEngine,
+                                            bookmarks = bookmarks,
+                                            history = history,
+                                            isBottomToolbar = bottomOmnibox,
+                                            isWideLayout = isWideLayout,
+                                            onSelectUrl = { target ->
+                                                focusManager.clearFocus()
+                                                isOmniboxFocused = false
+                                                viewModel.submitOmniboxInput(target)
+                                            },
+                                            onDismiss = {
+                                                focusManager.clearFocus()
+                                                isOmniboxFocused = false
+                                            },
+                                            modifier = Modifier.fillMaxSize()
+                                        )
                                     }
 
                                     if (!isInPictureInPictureMode &&
@@ -1180,6 +1250,13 @@ fun AABrowseApp(
                             if (source != null) {
                                 PageSourceScreen(
                                     sourceData = source,
+                                    onPreviewHtml = { src ->
+                                        viewModel.openHtmlPreview(
+                                            title = src.title.ifBlank { "Page HTML" },
+                                            html = src.html,
+                                            baseUrl = src.url
+                                        )
+                                    },
                                     onMessage = viewModel::notifyMessage,
                                     onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
                                 )
@@ -1251,6 +1328,19 @@ fun AABrowseApp(
                                 onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
                             )
                         }
+
+                        BrowserDestination.HTML_PREVIEW -> {
+                            HtmlPreviewScreen(
+                                state = htmlPreviewState,
+                                onCodeChanged = viewModel::updateHtmlPreviewCode,
+                                onOpenHtmlUri = { uri -> viewModel.openHtmlPreviewFromUri(uri) },
+                                onOpenInBrowserTab = { url ->
+                                    viewModel.openUrlInNewTab(url, incognito = false, switchToTab = true)
+                                },
+                                onMessage = viewModel::notifyMessage,
+                                onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
+                            )
+                        }
                     }
                 }
 
@@ -1262,7 +1352,8 @@ fun AABrowseApp(
                             .background(Color.Black)
                     ) {
                         AndroidView(
-                            factory = { videoView },
+                            factory = { videoView.apply { keepScreenOn = true } },
+                            update = { it.keepScreenOn = true },
                             modifier = Modifier.fillMaxSize()
                         )
                     }

@@ -108,6 +108,29 @@ import com.example.browser.DocumentKind
 import com.example.browser.DocumentReaderState
 import com.example.browser.ParsedDocument
 import com.example.browser.PptSlide
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.text.InlineTextContent
+import androidx.compose.material.icons.automirrored.rounded.Article
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.ParagraphStyle
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.BaselineShift
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextIndent
+import androidx.compose.ui.text.withStyle
+import com.example.browser.WordParagraphFormat
+import com.example.browser.WordRun
+import com.example.browser.WordTableCell
+import com.example.browser.WordTextAlign
+import com.example.browser.WordVerticalAlign
 import com.example.browser.WordBlock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -124,7 +147,9 @@ private val DOC_PICKER_MIMES = arrayOf(
     "text/csv",
     "text/comma-separated-values",
     "application/vnd.ms-powerpoint",
-    "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "text/html",
+    "application/xhtml+xml"
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -517,18 +542,24 @@ private fun PdfViewerBody(doc: ParsedDocument.PdfDocument) {
 
 @Composable
 private fun WordViewerBody(doc: ParsedDocument.WordDocument) {
-    var fontSizeSp by remember(doc.title) { mutableIntStateOf(16) }
+    var scalePercent by remember(doc.title) { mutableIntStateOf(100) }
     var searchQuery by remember(doc.title) { mutableStateOf("") }
     var showSearch by remember(doc.title) { mutableStateOf(false) }
+    var paperMode by remember(doc.title) { mutableStateOf(true) }
+
+    val textScale = scalePercent / 100f
+    val isDarkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
 
     val filteredBlocks = remember(doc.blocks, searchQuery) {
         if (searchQuery.isBlank()) doc.blocks
         else doc.blocks.filter { block ->
             when (block) {
-                is WordBlock.Heading -> block.text.contains(searchQuery, ignoreCase = true)
-                is WordBlock.Paragraph -> block.text.contains(searchQuery, ignoreCase = true)
-                is WordBlock.BulletItem -> block.text.contains(searchQuery, ignoreCase = true)
-                is WordBlock.Table -> block.rows.any { row -> row.any { it.contains(searchQuery, ignoreCase = true) } }
+                is WordBlock.RichParagraph -> block.plainText.contains(searchQuery, ignoreCase = true)
+                is WordBlock.Table -> block.rows.any { row ->
+                    row.cells.any { it.plainText.contains(searchQuery, ignoreCase = true) }
+                }
+                is WordBlock.ImageBlock -> block.altText.contains(searchQuery, ignoreCase = true)
+                is WordBlock.PageBreak -> false
             }
         }
     }
@@ -545,21 +576,54 @@ private fun WordViewerBody(doc: ParsedDocument.WordDocument) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(
-                    text = "${doc.blocks.size} blocks",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = paperMode,
+                        onClick = { paperMode = !paperMode },
+                        modifier = Modifier.testTag("word_paper_mode_chip"),
+                        label = {
+                            Text(
+                                text = if (paperMode) "Paper" else "Theme",
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.Article,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    )
+                    Text(
+                        text = if (searchQuery.isBlank()) "${doc.blocks.size} blocks"
+                        else "${filteredBlocks.size} matches",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { showSearch = !showSearch }) {
+                    IconButton(
+                        onClick = { showSearch = !showSearch },
+                        modifier = Modifier.testTag("word_search_button")
+                    ) {
                         Icon(Icons.Rounded.Search, contentDescription = "Search in document")
                     }
-                    IconButton(onClick = { fontSizeSp = (fontSizeSp - 1).coerceAtLeast(12) }) {
-                        Icon(Icons.Rounded.Remove, contentDescription = "Decrease font size")
+                    IconButton(
+                        onClick = { scalePercent = (scalePercent - 10).coerceAtLeast(70) },
+                        modifier = Modifier.testTag("word_zoom_out")
+                    ) {
+                        Icon(Icons.Rounded.Remove, contentDescription = "Zoom out text")
                     }
-                    Text("${fontSizeSp}sp", style = MaterialTheme.typography.labelMedium)
-                    IconButton(onClick = { fontSizeSp = (fontSizeSp + 1).coerceAtMost(26) }) {
-                        Icon(Icons.Rounded.Add, contentDescription = "Increase font size")
+                    Text("${scalePercent}%", style = MaterialTheme.typography.labelMedium)
+                    IconButton(
+                        onClick = { scalePercent = (scalePercent + 10).coerceAtMost(180) },
+                        modifier = Modifier.testTag("word_zoom_in")
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = "Zoom in text")
                     }
                 }
             }
@@ -599,68 +663,504 @@ private fun WordViewerBody(doc: ParsedDocument.WordDocument) {
             }
         }
 
-        SelectionContainer {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .widthIn(max = 780.dp)
-                    .align(Alignment.CenterHorizontally),
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 18.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                items(filteredBlocks) { block ->
-                    when (block) {
-                        is WordBlock.Heading -> {
-                            val size = when (block.level) {
-                                1 -> (fontSizeSp + 7).sp
-                                2 -> (fontSizeSp + 4).sp
-                                else -> (fontSizeSp + 2).sp
-                            }
-                            Text(
-                                text = block.text,
-                                fontSize = size,
-                                lineHeight = (size.value * 1.35f).sp,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.padding(top = 6.dp)
-                            )
+        val canvasBackdrop = if (paperMode) {
+            if (isDarkTheme) Color(0xFF1A1D24) else Color(0xFFE9EDF3)
+        } else {
+            MaterialTheme.colorScheme.background
+        }
+        val pageSurfaceColor = if (paperMode) Color.White else MaterialTheme.colorScheme.surface
+        val pageBorderColor = if (paperMode) Color(0xFFCBD5E1) else MaterialTheme.colorScheme.outlineVariant
+        val defaultTextColor = if (paperMode) Color(0xFF111827) else MaterialTheme.colorScheme.onSurface
+        val subtleBorderColor = if (paperMode) Color(0xFFCBD5E1) else MaterialTheme.colorScheme.outlineVariant
+        val adaptDarkColors = !paperMode && isDarkTheme
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(canvasBackdrop)
+        ) {
+            SelectionContainer {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .widthIn(max = 820.dp)
+                        .align(Alignment.TopCenter),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp)
+                ) {
+                    item(key = "word_page_top") {
+                        Surface(
+                            color = pageSurfaceColor,
+                            shape = RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp),
+                            border = BorderStroke(1.dp, pageBorderColor.copy(alpha = 0.55f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Spacer(modifier = Modifier.height(18.dp))
                         }
-                        is WordBlock.Paragraph -> {
-                            Text(
-                                text = block.text,
-                                fontSize = fontSizeSp.sp,
-                                lineHeight = (fontSizeSp * 1.5f).sp,
-                                fontWeight = if (block.isBold) FontWeight.SemiBold else FontWeight.Normal,
-                                fontStyle = if (block.isItalic) FontStyle.Italic else FontStyle.Normal,
-                                color = MaterialTheme.colorScheme.onBackground
-                            )
-                        }
-                        is WordBlock.BulletItem -> {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    }
+
+                    itemsIndexed(filteredBlocks) { idx, block ->
+                        Surface(
+                            color = pageSurfaceColor,
+                            border = BorderStroke(0.5.dp, pageBorderColor.copy(alpha = 0.2f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp, vertical = 2.dp)
                             ) {
-                                Text(
-                                    text = "•",
-                                    fontSize = fontSizeSp.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                Text(
-                                    text = block.text,
-                                    fontSize = fontSizeSp.sp,
-                                    lineHeight = (fontSizeSp * 1.48f).sp,
-                                    modifier = Modifier.weight(1f)
-                                )
+                                when (block) {
+                                    is WordBlock.RichParagraph -> {
+                                        RichParagraphBlockView(
+                                            block = block,
+                                            textScale = textScale,
+                                            defaultTextColor = defaultTextColor,
+                                            subtleBorderColor = subtleBorderColor,
+                                            adaptDarkColors = adaptDarkColors,
+                                            searchQuery = searchQuery
+                                        )
+                                    }
+                                    is WordBlock.Table -> {
+                                        WordRichTableCard(
+                                            table = block,
+                                            textScale = textScale,
+                                            defaultTextColor = defaultTextColor,
+                                            subtleBorderColor = subtleBorderColor,
+                                            paperMode = paperMode,
+                                            adaptDarkColors = adaptDarkColors,
+                                            searchQuery = searchQuery
+                                        )
+                                    }
+                                    is WordBlock.ImageBlock -> {
+                                        WordEmbeddedImageView(block = block)
+                                    }
+                                    is WordBlock.PageBreak -> {
+                                        WordPageBreakDivider(
+                                            pageNumber = block.pageNumber,
+                                            borderColor = subtleBorderColor
+                                        )
+                                    }
+                                }
                             }
                         }
-                        is WordBlock.Table -> {
-                            DocumentTableCard(rows = block.rows)
+                    }
+
+                    item(key = "word_page_bottom") {
+                        Surface(
+                            color = pageSurfaceColor,
+                            shape = RoundedCornerShape(bottomStart = 10.dp, bottomEnd = 10.dp),
+                            border = BorderStroke(1.dp, pageBorderColor.copy(alpha = 0.55f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Spacer(modifier = Modifier.height(22.dp))
                         }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun RichParagraphBlockView(
+    block: WordBlock.RichParagraph,
+    textScale: Float,
+    defaultTextColor: Color,
+    subtleBorderColor: Color,
+    adaptDarkColors: Boolean,
+    searchQuery: String,
+    inTableCell: Boolean = false
+) {
+    val fmt = block.format
+    if (block.runs.isEmpty()) {
+        if (!inTableCell) {
+            Spacer(modifier = Modifier.height((fmt.spaceAfterDp.coerceAtLeast(8f) * textScale).dp))
+        }
+        return
+    }
+
+    val topPad = if (inTableCell) 1.dp else (fmt.spaceBeforeDp * textScale.coerceAtMost(1.2f)).dp
+    val bottomPad = if (inTableCell) 2.dp else (fmt.spaceAfterDp * textScale.coerceAtMost(1.2f)).dp
+    val startPad = if (inTableCell) (fmt.leftIndentDp * 0.4f).dp else fmt.leftIndentDp.dp
+
+    val textAlign = when (fmt.align) {
+        WordTextAlign.START -> TextAlign.Start
+        WordTextAlign.CENTER -> TextAlign.Center
+        WordTextAlign.END -> TextAlign.End
+        WordTextAlign.JUSTIFY -> TextAlign.Justify
+    }
+
+    val baseFontSize = if (inTableCell) 12.5f else 14f
+    val maxRunSize = block.runs.maxOfOrNull { it.fontSizeSp ?: baseFontSize } ?: baseFontSize
+    val computedLineHeight = (maxRunSize * textScale * fmt.lineSpacingMultiplier).coerceAtLeast(16f).sp
+
+    val annotated = remember(block.runs, textScale, defaultTextColor, adaptDarkColors, searchQuery) {
+        buildWordAnnotatedString(
+            runs = block.runs,
+            defaultFontSizeSp = baseFontSize,
+            textScale = textScale,
+            defaultTextColor = defaultTextColor,
+            adaptDarkColors = adaptDarkColors,
+            searchQuery = searchQuery,
+            firstLineIndentDp = if (block.listMarker == null) fmt.firstLineIndentDp else 0f,
+            lineHeightSp = computedLineHeight.value
+        )
+    }
+
+    val shadingModifier = if (fmt.shadingArgb != null) {
+        Modifier
+            .background(Color(fmt.shadingArgb), RoundedCornerShape(4.dp))
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+    } else {
+        Modifier
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = startPad, top = topPad, bottom = bottomPad)
+            .then(shadingModifier)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(
+                    if (fmt.hasLeftBorder) {
+                        Modifier.padding(start = 2.dp)
+                    } else {
+                        Modifier
+                    }
+                ),
+            verticalAlignment = Alignment.Top
+        ) {
+            if (fmt.hasLeftBorder) {
+                Box(
+                    modifier = Modifier
+                        .width(3.dp)
+                        .height(20.dp)
+                        .background(
+                            fmt.leftBorderColorArgb?.let { Color(it) } ?: MaterialTheme.colorScheme.primary,
+                            RoundedCornerShape(2.dp)
+                        )
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+            }
+
+            if (!block.listMarker.isNullOrBlank()) {
+                val firstRunColor = block.runs.firstOrNull()?.colorArgb?.let {
+                    adaptWordColor(Color(it), adaptDarkColors)
+                } ?: defaultTextColor
+                Text(
+                    text = block.listMarker,
+                    fontSize = (baseFontSize * textScale).sp,
+                    lineHeight = computedLineHeight,
+                    fontWeight = FontWeight.Medium,
+                    color = firstRunColor,
+                    modifier = Modifier
+                        .widthIn(min = 20.dp)
+                        .padding(end = 6.dp)
+                )
+            }
+
+            Text(
+                text = annotated,
+                textAlign = textAlign,
+                lineHeight = computedLineHeight,
+                color = defaultTextColor,
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        if (fmt.hasBottomBorder) {
+            HorizontalDivider(
+                thickness = 1.dp,
+                color = subtleBorderColor,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+        }
+    }
+}
+
+private fun buildWordAnnotatedString(
+    runs: List<WordRun>,
+    defaultFontSizeSp: Float,
+    textScale: Float,
+    defaultTextColor: Color,
+    adaptDarkColors: Boolean,
+    searchQuery: String,
+    firstLineIndentDp: Float,
+    lineHeightSp: Float
+): AnnotatedString = buildAnnotatedString {
+    val hasFirstLineIndent = firstLineIndentDp > 1f
+    if (hasFirstLineIndent) {
+        pushStyle(
+            ParagraphStyle(
+                textIndent = TextIndent(firstLine = (firstLineIndentDp * textScale).sp),
+                lineHeight = lineHeightSp.sp
+            )
+        )
+    }
+
+    runs.forEach { run ->
+        val rawSize = run.fontSizeSp ?: defaultFontSizeSp
+        val scaledSize = when (run.verticalAlign) {
+            WordVerticalAlign.SUPERSCRIPT, WordVerticalAlign.SUBSCRIPT -> rawSize * textScale * 0.72f
+            WordVerticalAlign.BASELINE -> rawSize * textScale
+        }
+        val runColor = run.colorArgb?.let { adaptWordColor(Color(it), adaptDarkColors) } ?: defaultTextColor
+        val decorations = buildList {
+            if (run.isUnderline) add(TextDecoration.Underline)
+            if (run.isStrikethrough) add(TextDecoration.LineThrough)
+        }
+        val spanStyle = SpanStyle(
+            fontWeight = if (run.isBold) FontWeight.Bold else FontWeight.Normal,
+            fontStyle = if (run.isItalic) FontStyle.Italic else FontStyle.Normal,
+            textDecoration = if (decorations.isNotEmpty()) TextDecoration.combine(decorations) else TextDecoration.None,
+            fontSize = scaledSize.sp,
+            color = runColor,
+            background = run.highlightArgb?.let { Color(it) } ?: Color.Unspecified,
+            baselineShift = when (run.verticalAlign) {
+                WordVerticalAlign.SUPERSCRIPT -> BaselineShift.Superscript
+                WordVerticalAlign.SUBSCRIPT -> BaselineShift.Subscript
+                WordVerticalAlign.BASELINE -> null
+            },
+            fontFamily = when {
+                run.isMonospace -> FontFamily.Monospace
+                run.isSerif -> FontFamily.Serif
+                else -> FontFamily.SansSerif
+            }
+        )
+
+        val externalUrl = run.linkUrl?.takeIf { url ->
+            url.startsWith("http://", ignoreCase = true) ||
+                url.startsWith("https://", ignoreCase = true) ||
+                url.startsWith("mailto:", ignoreCase = true)
+        }
+
+        if (externalUrl != null) {
+            pushLink(
+                LinkAnnotation.Url(
+                    url = externalUrl,
+                    styles = TextLinkStyles(style = spanStyle)
+                )
+            )
+        } else {
+            pushStyle(spanStyle)
+        }
+
+        if (searchQuery.isBlank()) {
+            append(run.text)
+        } else {
+            appendWithSearchHighlight(run.text, searchQuery)
+        }
+
+        pop()
+    }
+
+    if (hasFirstLineIndent) {
+        pop()
+    }
+}
+
+private fun AnnotatedString.Builder.appendWithSearchHighlight(text: String, query: String) {
+    var start = 0
+    while (start < text.length) {
+        val hit = text.indexOf(query, startIndex = start, ignoreCase = true)
+        if (hit < 0) {
+            append(text.substring(start))
+            break
+        }
+        if (hit > start) {
+            append(text.substring(start, hit))
+        }
+        withStyle(
+            SpanStyle(
+                background = Color(0xFFFDE047),
+                color = Color(0xFF111827),
+                fontWeight = FontWeight.Bold
+            )
+        ) {
+            append(text.substring(hit, hit + query.length))
+        }
+        start = hit + query.length
+    }
+}
+
+private fun adaptWordColor(color: Color, adaptDarkColors: Boolean): Color {
+    if (!adaptDarkColors) return color
+    // In Theme dark mode, flip near-black document text so it remains legible
+    return if (color.luminance() < 0.14f) Color(0xFFE5E7EB) else color
+}
+
+@Composable
+private fun WordRichTableCard(
+    table: WordBlock.Table,
+    textScale: Float,
+    defaultTextColor: Color,
+    subtleBorderColor: Color,
+    paperMode: Boolean,
+    adaptDarkColors: Boolean,
+    searchQuery: String
+) {
+    val colWeights = remember(table.columnWidths, table.rows) {
+        if (table.columnWidths.isNotEmpty()) table.columnWidths
+        else {
+            val cols = table.rows.maxOfOrNull { r -> r.cells.sumOf { it.colSpan } }?.coerceAtLeast(1) ?: 1
+            List(cols) { 1f / cols }
+        }
+    }
+    val totalCols = colWeights.size.coerceAtLeast(1)
+    val useHorizontalScroll = totalCols > 5
+    val totalScrollWidthDp = (totalCols * 124f).coerceAtLeast(520f)
+    val outerBorder = if (table.hasBorders) BorderStroke(0.8.dp, subtleBorderColor) else null
+
+    Surface(
+        shape = RoundedCornerShape(4.dp),
+        border = outerBorder,
+        color = Color.Transparent,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp)
+    ) {
+        val columnModifier = if (useHorizontalScroll) {
+            Modifier.horizontalScroll(rememberScrollState())
+        } else {
+            Modifier.fillMaxWidth()
+        }
+
+        Column(modifier = columnModifier) {
+            table.rows.forEachIndexed { rowIdx, row ->
+                Row(
+                    modifier = (if (useHorizontalScroll) Modifier.width(totalScrollWidthDp.dp) else Modifier.fillMaxWidth())
+                        .height(IntrinsicSize.Min)
+                ) {
+                    var colCursor = 0
+                    row.cells.forEach { cell ->
+                        val span = cell.colSpan.coerceAtLeast(1)
+                        val spanWeight = (0 until span).sumOf { offset ->
+                            colWeights.getOrElse(colCursor + offset) { 1f / totalCols }.toDouble()
+                        }.toFloat().coerceAtLeast(0.05f)
+                        colCursor += span
+
+                        val cellBg = when {
+                            cell.shadingArgb != null -> {
+                                val rawBg = Color(cell.shadingArgb)
+                                if (adaptDarkColors && rawBg.luminance() > 0.72f) {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                                } else rawBg
+                            }
+                            row.isHeader -> {
+                                if (paperMode) Color(0xFFF1F5F9)
+                                else MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+                            }
+                            else -> Color.Transparent
+                        }
+
+                        val cellBorder = if (table.hasBorders && cell.hasBorders) {
+                            Modifier.border(0.5.dp, subtleBorderColor.copy(alpha = 0.8f))
+                        } else {
+                            Modifier
+                        }
+
+                        val cellWidthModifier = if (useHorizontalScroll) {
+                            Modifier.width((spanWeight * totalScrollWidthDp).dp)
+                        } else {
+                            Modifier.weight(spanWeight)
+                        }
+
+                        Box(
+                            contentAlignment = if (cell.verticalCenter) Alignment.CenterStart else Alignment.TopStart,
+                            modifier = cellWidthModifier
+                                .fillMaxHeight()
+                                .background(cellBg)
+                                .then(cellBorder)
+                                .padding(horizontal = 7.dp, vertical = 5.dp)
+                        ) {
+                            if (!cell.vMergeContinue) {
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    cell.paragraphs.forEach { cellPara ->
+                                        val effectivePara = if (row.isHeader) {
+                                            cellPara.copy(
+                                                runs = cellPara.runs.map { it.copy(isBold = true) }
+                                            )
+                                        } else {
+                                            cellPara
+                                        }
+                                        RichParagraphBlockView(
+                                            block = effectivePara,
+                                            textScale = textScale,
+                                            defaultTextColor = defaultTextColor,
+                                            subtleBorderColor = subtleBorderColor,
+                                            adaptDarkColors = adaptDarkColors,
+                                            searchQuery = searchQuery,
+                                            inTableCell = true
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WordEmbeddedImageView(block: WordBlock.ImageBlock) {
+    val imageBitmap = remember(block.bytes) {
+        runCatching {
+            BitmapFactory.decodeByteArray(block.bytes, 0, block.bytes.size)?.asImageBitmap()
+        }.getOrNull()
+    } ?: return
+
+    val aspect = (imageBitmap.width.toFloat() / imageBitmap.height.coerceAtLeast(1).toFloat())
+        .coerceIn(0.25f, 4.5f)
+    val align = when (block.align) {
+        WordTextAlign.START -> Alignment.CenterStart
+        WordTextAlign.END -> Alignment.CenterEnd
+        WordTextAlign.CENTER, WordTextAlign.JUSTIFY -> Alignment.Center
+    }
+
+    Box(
+        contentAlignment = align,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp)
+    ) {
+        val sizeModifier = if (block.widthDp != null) {
+            Modifier.widthIn(max = block.widthDp.dp)
+        } else {
+            Modifier.fillMaxWidth(0.92f)
+        }
+        Image(
+            bitmap = imageBitmap,
+            contentDescription = block.altText.ifBlank { "Document image" },
+            contentScale = ContentScale.Fit,
+            modifier = sizeModifier.aspectRatio(aspect)
+        )
+    }
+}
+
+@Composable
+private fun WordPageBreakDivider(
+    pageNumber: Int,
+    borderColor: Color
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 12.dp)
+    ) {
+        HorizontalDivider(modifier = Modifier.weight(1f), color = borderColor.copy(alpha = 0.7f))
+        Text(
+            text = "Page $pageNumber",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        HorizontalDivider(modifier = Modifier.weight(1f), color = borderColor.copy(alpha = 0.7f))
     }
 }
 

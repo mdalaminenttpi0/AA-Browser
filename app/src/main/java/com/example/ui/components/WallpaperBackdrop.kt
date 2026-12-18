@@ -72,10 +72,23 @@ fun WallpaperBackdrop(
     Box(modifier = modifier.background(MaterialTheme.colorScheme.background)) {
         when (wallpaperStyle) {
             WallpaperStyle.NONE -> {
+                val bg = MaterialTheme.colorScheme.background
+                val spotColor = if (isDark) {
+                    MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                } else {
+                    Color.White.copy(alpha = 0.65f)
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(MaterialTheme.colorScheme.background)
+                        .background(bg)
+                        .background(
+                            Brush.radialGradient(
+                                colors = listOf(spotColor, Color.Transparent),
+                                center = Offset(320f, 240f),
+                                radius = 1200f
+                            )
+                        )
                 )
             }
 
@@ -173,46 +186,62 @@ fun WallpaperBackdrop(
                 val w = size.width
                 val h = size.height
 
+                fun draw3DDepthOrb(center: Offset, radius: Float, coreColor: Color) {
+                    // Ambient outer glow
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(coreColor.copy(alpha = 0.28f), Color.Transparent),
+                            center = center,
+                            radius = radius * 1.45f
+                        ),
+                        radius = radius * 1.45f,
+                        center = center
+                    )
+                    // 3D sphere shading (top-left lit -> core -> deep bottom-right shadow)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = if (isDark) 0.20f else 0.34f),
+                                coreColor.copy(alpha = if (isDark) 0.26f else 0.20f),
+                                Color.Black.copy(alpha = if (isDark) 0.24f else 0.08f),
+                                Color.Transparent
+                            ),
+                            center = Offset(center.x - radius * 0.22f, center.y - radius * 0.24f),
+                            radius = radius
+                        ),
+                        radius = radius * 0.72f,
+                        center = center
+                    )
+                }
+
                 val orb1Center = Offset(
                     x = w * (0.28f + 0.16f * cos(phase)),
                     y = h * (0.22f + 0.10f * sin(phase))
                 )
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = orb1Colors,
-                        center = orb1Center,
-                        radius = w * 0.65f
-                    ),
-                    radius = w * 0.65f,
-                    center = orb1Center
-                )
+                draw3DDepthOrb(orb1Center, w * 0.42f, primaryOrb)
 
                 val orb2Center = Offset(
                     x = w * (0.76f + 0.14f * sin(phase * 1.1f)),
                     y = h * (0.48f + 0.14f * cos(phase * 0.9f))
                 )
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = orb2Colors,
-                        center = orb2Center,
-                        radius = w * 0.6f
-                    ),
-                    radius = w * 0.6f,
-                    center = orb2Center
-                )
+                draw3DDepthOrb(orb2Center, w * 0.38f, secondaryOrb)
 
                 val orb3Center = Offset(
                     x = w * (0.45f + 0.18f * cos(phase + 2.1f)),
                     y = h * (0.82f + 0.08f * sin(phase + 1.3f))
                 )
-                drawCircle(
+                draw3DDepthOrb(orb3Center, w * 0.34f, tertiaryOrb)
+
+                // Soft radial depth vignette
+                drawRect(
                     brush = Brush.radialGradient(
-                        colors = orb3Colors,
-                        center = orb3Center,
-                        radius = w * 0.55f
-                    ),
-                    radius = w * 0.55f,
-                    center = orb3Center
+                        colors = listOf(
+                            Color.Transparent,
+                            Color.Black.copy(alpha = if (isDark) 0.28f else 0.10f)
+                        ),
+                        center = Offset(w * 0.5f, h * 0.42f),
+                        radius = maxOf(w, h) * 0.85f
+                    )
                 )
             }
         }

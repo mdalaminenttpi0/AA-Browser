@@ -171,7 +171,8 @@ data class BrowserSemanticColors(
     val animationStyle: AnimationStyle = AnimationStyle.SPRING,
     val surfaceOpacity: Float = 0.94f,
     val cardCornerDp: Int = 16,
-    val wallpaperStyle: WallpaperStyle = WallpaperStyle.DEFAULT_HERO
+    val wallpaperStyle: WallpaperStyle = WallpaperStyle.DEFAULT_HERO,
+    val isThreeDEnabled: Boolean = true
 )
 
 val LocalBrowserColors = staticCompositionLocalOf {
@@ -218,7 +219,8 @@ fun AABrowseTheme(
         animationStyle = settings.animationStyle,
         surfaceOpacity = settings.surfaceOpacity,
         cardCornerDp = settings.cornerStyle.cardRadiusDp,
-        wallpaperStyle = settings.wallpaperStyle
+        wallpaperStyle = settings.wallpaperStyle,
+        isThreeDEnabled = true
     )
 
     val view = LocalView.current

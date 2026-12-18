@@ -86,6 +86,8 @@ import com.example.ui.components.BrowserIconEffectPickerRow
 import com.example.ui.components.WallpaperBackdrop
 import com.example.ui.theme.LocalBrowserColors
 import com.example.ui.theme.fontFamiliesForOption
+import com.example.ui.theme.threeDSphere
+import com.example.ui.theme.threeDSurface
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -105,8 +107,8 @@ private data class ThemePresetSpec(
 
 private val CURATED_PRESETS = listOf(
     ThemePresetSpec(
-        title = "Obsidian Neon",
-        subtitle = "OLED Dark • Aurora",
+        title = "Obsidian Neon 3D",
+        subtitle = "OLED 3D • Aurora",
         swatchColor = Color(0xFF38BDF8),
         themeMode = ThemeMode.DARK,
         oledBlackMode = true,
@@ -118,8 +120,8 @@ private val CURATED_PRESETS = listOf(
         cornerStyle = CornerStyle.BALANCED
     ),
     ThemePresetSpec(
-        title = "Mint Aurora",
-        subtitle = "Light • Geometric",
+        title = "Mint Aurora 3D",
+        subtitle = "Light 3D • Geometric",
         swatchColor = Color(0xFF059669),
         themeMode = ThemeMode.LIGHT,
         oledBlackMode = false,
@@ -131,8 +133,8 @@ private val CURATED_PRESETS = listOf(
         cornerStyle = CornerStyle.PILL
     ),
     ThemePresetSpec(
-        title = "Editorial Paper",
-        subtitle = "Serif • Minimal",
+        title = "Editorial Paper 3D",
+        subtitle = "Serif 3D • Tactile",
         swatchColor = Color(0xFFDC2626),
         themeMode = ThemeMode.LIGHT,
         oledBlackMode = false,
@@ -144,8 +146,8 @@ private val CURATED_PRESETS = listOf(
         cornerStyle = CornerStyle.SHARP
     ),
     ThemePresetSpec(
-        title = "Sunset Glass",
-        subtitle = "Warm • Expressive",
+        title = "Sunset Glass 3D",
+        subtitle = "Warm 3D • Expressive",
         swatchColor = Color(0xFFA78BFA),
         themeMode = ThemeMode.DARK,
         oledBlackMode = false,
@@ -157,8 +159,8 @@ private val CURATED_PRESETS = listOf(
         cornerStyle = CornerStyle.PILL
     ),
     ThemePresetSpec(
-        title = "Cyber Mono",
-        subtitle = "Amber • Instant",
+        title = "Cyber Mono 3D",
+        subtitle = "Amber 3D • Crisp",
         swatchColor = Color(0xFFFBBF24),
         themeMode = ThemeMode.DARK,
         oledBlackMode = true,
@@ -294,6 +296,7 @@ fun ThemeStudioScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             items(CURATED_PRESETS) { preset ->
+                                val presetRadius = settings.cornerStyle.cardRadiusDp.dp
                                 Surface(
                                     onClick = {
                                         onApplyPreset(
@@ -307,10 +310,16 @@ fun ThemeStudioScreen(
                                             preset.cornerStyle
                                         )
                                     },
-                                    shape = RoundedCornerShape(settings.cornerStyle.cardRadiusDp.dp),
-                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                    shape = RoundedCornerShape(presetRadius),
+                                    color = Color.Transparent,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .threeDSurface(
+                                            cornerRadius = presetRadius,
+                                            baseColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.78f),
+                                            accentRim = preset.swatchColor,
+                                            extrudeDp = 3.5.dp
+                                        )
                                 ) {
                                     Row(
                                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
@@ -319,9 +328,9 @@ fun ThemeStudioScreen(
                                     ) {
                                         Box(
                                             modifier = Modifier
-                                                .size(22.dp)
+                                                .size(24.dp)
+                                                .threeDSphere(baseColor = preset.swatchColor, isDark = semantic.isDark)
                                                 .clip(CircleShape)
-                                                .background(preset.swatchColor)
                                         )
                                         Column {
                                             Text(
@@ -394,20 +403,24 @@ fun ThemeStudioScreen(
                                 } else {
                                     Color(if (semantic.isDark) accent.darkHex else accent.lightHex)
                                 }
+                                val accentCardColor = if (selected) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.90f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.68f)
+                                }
                                 Surface(
                                     onClick = { onSetThemeAccent(accent) },
                                     shape = RoundedCornerShape(14.dp),
-                                    color = if (selected) {
-                                        MaterialTheme.colorScheme.primaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-                                    },
-                                    border = BorderStroke(
-                                        width = if (selected) 2.dp else 1.dp,
-                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
-                                    ),
+                                    color = Color.Transparent,
                                     modifier = Modifier
                                         .minimumInteractiveComponentSize()
+                                        .threeDSurface(
+                                            cornerRadius = 14.dp,
+                                            baseColor = accentCardColor,
+                                            accentRim = swatch,
+                                            isPressedOrSelected = selected,
+                                            extrudeDp = if (selected) 4.dp else 2.5.dp
+                                        )
                                         .testTag("studio_accent_${accent.name.lowercase()}")
                                 ) {
                                     Row(
@@ -417,9 +430,9 @@ fun ThemeStudioScreen(
                                     ) {
                                         Box(
                                             modifier = Modifier
-                                                .size(20.dp)
-                                                .clip(CircleShape)
-                                                .background(swatch),
+                                                .size(22.dp)
+                                                .threeDSphere(baseColor = swatch, isDark = semantic.isDark)
+                                                .clip(CircleShape),
                                             contentAlignment = Alignment.Center
                                         ) {
                                             if (selected) {
@@ -725,21 +738,24 @@ fun ThemeStudioScreen(
                             TextStyleOption.entries.forEach { option ->
                                 val selected = settings.textStyleOption == option
                                 val (displayFont, bodyFont, _) = fontFamiliesForOption(option)
+                                val fontCardColor = if (selected) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.62f)
+                                }
                                 Surface(
                                     onClick = { onSetTextStyleOption(option) },
                                     shape = RoundedCornerShape(12.dp),
-                                    color = if (selected) {
-                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                                    } else {
-                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
-                                    },
-                                    border = BorderStroke(
-                                        width = if (selected) 1.5.dp else 1.dp,
-                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
-                                    ),
+                                    color = Color.Transparent,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .minimumInteractiveComponentSize()
+                                        .threeDSurface(
+                                            cornerRadius = 12.dp,
+                                            baseColor = fontCardColor,
+                                            isPressedOrSelected = selected,
+                                            extrudeDp = if (selected) 3.5.dp else 2.dp
+                                        )
                                         .testTag("studio_font_${option.name.lowercase()}")
                                 ) {
                                     Row(
@@ -804,12 +820,19 @@ private fun LiveThemePreviewCard(
     isDark: Boolean
 ) {
     val corner = settings.cornerStyle.cardRadiusDp.dp
+    val pillCorner = (settings.cornerStyle.cardRadiusDp * 0.75f).coerceAtLeast(4f).dp
+    val badgeCorner = (settings.cornerStyle.cardRadiusDp * 0.65f).coerceAtLeast(4f).dp
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(176.dp)
+            .height(182.dp)
+            .threeDSurface(
+                cornerRadius = corner,
+                baseColor = MaterialTheme.colorScheme.surface,
+                extrudeDp = 4.5.dp,
+                shadowDp = 8.dp
+            )
             .clip(RoundedCornerShape(corner))
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(corner))
     ) {
         WallpaperBackdrop(
             wallpaperStyle = settings.wallpaperStyle,
@@ -828,12 +851,18 @@ private fun LiveThemePreviewCard(
                 .padding(14.dp),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            // Mini Omnibox Preview
+            // Mini 3D Omnibox Preview
             Surface(
-                shape = RoundedCornerShape((settings.cornerStyle.cardRadiusDp * 0.75f).coerceAtLeast(4f).dp),
-                color = MaterialTheme.colorScheme.surface.copy(alpha = settings.surfaceOpacity),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.fillMaxWidth()
+                shape = RoundedCornerShape(pillCorner),
+                color = Color.Transparent,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .threeDSurface(
+                        cornerRadius = pillCorner,
+                        baseColor = MaterialTheme.colorScheme.surface.copy(alpha = settings.surfaceOpacity),
+                        isDark = isDark,
+                        extrudeDp = 3.dp
+                    )
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
@@ -847,7 +876,7 @@ private fun LiveThemePreviewCard(
                         modifier = Modifier.size(16.dp)
                     )
                     Text(
-                        text = "https://aabrowse.dev/preview",
+                        text = "https://aabrowse.dev/3d-preview",
                         style = MaterialTheme.typography.bodyMedium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -867,12 +896,18 @@ private fun LiveThemePreviewCard(
                 }
             }
 
-            // Mini Content Card Preview
+            // Mini 3D Content Card Preview
             Surface(
                 shape = RoundedCornerShape(corner),
-                color = MaterialTheme.colorScheme.surface.copy(alpha = settings.surfaceOpacity),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.fillMaxWidth()
+                color = Color.Transparent,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .threeDSurface(
+                        cornerRadius = corner,
+                        baseColor = MaterialTheme.colorScheme.surface.copy(alpha = settings.surfaceOpacity),
+                        isDark = isDark,
+                        extrudeDp = 4.dp
+                    )
             ) {
                 Row(
                     modifier = Modifier.padding(14.dp),
@@ -885,7 +920,7 @@ private fun LiveThemePreviewCard(
                     )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "AA browse Live Preview",
+                            text = "AA browse 3D Preview",
                             style = MaterialTheme.typography.titleMedium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -899,11 +934,18 @@ private fun LiveThemePreviewCard(
                         )
                     }
                     Surface(
-                        color = MaterialTheme.colorScheme.primary,
-                        shape = RoundedCornerShape((settings.cornerStyle.cardRadiusDp * 0.65f).coerceAtLeast(4f).dp)
+                        color = Color.Transparent,
+                        shape = RoundedCornerShape(badgeCorner),
+                        modifier = Modifier.threeDSurface(
+                            cornerRadius = badgeCorner,
+                            baseColor = MaterialTheme.colorScheme.primary,
+                            isDark = isDark,
+                            extrudeDp = 2.5.dp,
+                            isPressedOrSelected = true
+                        )
                     ) {
                         Text(
-                            text = "Active",
+                            text = "3D Active",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onPrimary,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
@@ -950,10 +992,9 @@ private fun CustomRgbAccentEditor(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(18.dp)
+                            .size(20.dp)
+                            .threeDSphere(baseColor = Color((currentArgb and 0x00FFFFFFL) or 0xFF000000L))
                             .clip(CircleShape)
-                            .background(Color((currentArgb and 0x00FFFFFFL) or 0xFF000000L))
-                            .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
                     )
                     Text(
                         text = String.format(Locale.US, "#%02X%02X%02X", red, green, blue),
@@ -1011,12 +1052,18 @@ private fun StudioSectionCard(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     content: @Composable () -> Unit
 ) {
+    val cornerDp = LocalBrowserColors.current.cardCornerDp.dp
     Surface(
         shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        tonalElevation = 1.dp,
-        modifier = Modifier.fillMaxWidth()
+        color = Color.Transparent,
+        modifier = Modifier
+            .fillMaxWidth()
+            .threeDSurface(
+                cornerRadius = cornerDp,
+                baseColor = MaterialTheme.colorScheme.surface,
+                extrudeDp = 4.dp,
+                shadowDp = 6.dp
+            )
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Row(

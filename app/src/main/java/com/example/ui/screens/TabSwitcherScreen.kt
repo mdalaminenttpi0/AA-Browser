@@ -24,6 +24,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteSweep
@@ -32,7 +33,6 @@ import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.VisibilityOff
-import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -56,6 +56,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -66,6 +67,7 @@ import com.example.R
 import com.example.browser.BrowserTab
 import com.example.browser.HOME_URL
 import com.example.ui.theme.LocalBrowserColors
+import com.example.ui.theme.threeDSurface
 
 private enum class TabFilter(val label: String) {
     ALL("All"),
@@ -319,26 +321,27 @@ private fun TabGridCard(
     onClose: () -> Unit
 ) {
     val semantic = LocalBrowserColors.current
-    val borderColor = when {
-        isActive && tab.isIncognito -> semantic.privateAccent
-        isActive -> MaterialTheme.colorScheme.primary
-        tab.isIncognito -> semantic.privateAccent.copy(alpha = 0.4f)
-        else -> MaterialTheme.colorScheme.outlineVariant
+    val cardColor = if (tab.isIncognito) {
+        MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.45f)
+    } else {
+        MaterialTheme.colorScheme.surface.copy(alpha = semantic.surfaceOpacity)
     }
+    val accentBorder = if (tab.isIncognito) semantic.privateAccent else MaterialTheme.colorScheme.primary
 
     Surface(
         onClick = onSelect,
         shape = RoundedCornerShape(semantic.cardCornerDp.dp),
-        color = if (tab.isIncognito) {
-            MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.35f)
-        } else {
-            MaterialTheme.colorScheme.surface.copy(alpha = semantic.surfaceOpacity)
-        },
-        border = BorderStroke(if (isActive) 2.dp else 1.dp, borderColor),
-        tonalElevation = if (isActive) 4.dp else 1.dp,
+        color = Color.Transparent,
         modifier = Modifier
             .fillMaxWidth()
             .height(152.dp)
+            .threeDSurface(
+                cornerRadius = semantic.cardCornerDp.dp,
+                baseColor = cardColor,
+                accentRim = accentBorder,
+                isPressedOrSelected = isActive,
+                extrudeDp = if (isActive) 4.5.dp else 3.dp
+            )
             .testTag("tab_card_${tab.id}")
     ) {
         Column(
@@ -451,7 +454,7 @@ private fun TabGridCard(
                             shape = RoundedCornerShape(6.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.VolumeOff,
+                                imageVector = Icons.AutoMirrored.Rounded.VolumeOff,
                                 contentDescription = "Muted",
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier

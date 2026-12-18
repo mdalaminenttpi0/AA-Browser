@@ -64,6 +64,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.prefs.BrowserIconEffect
+import com.example.ui.theme.LocalBrowserColors
+import com.example.ui.theme.threeDSphere
+import com.example.ui.theme.threeDSurface
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -135,20 +138,19 @@ fun AABrowseBrandMark(
         phaseOverride = phaseOverride,
         modifier = modifier.size(size)
     ) {
-        val backdropColors = when (effect) {
-            BrowserIconEffect.NORMAL -> listOf(Color(0xFF0F172A), Color(0xFF1E293B))
-            BrowserIconEffect.FIRE -> listOf(Color(0xFF431407), Color(0xFF9A3412))
-            BrowserIconEffect.RAIN -> listOf(Color(0xFF082032), Color(0xFF0369A1))
-            BrowserIconEffect.SNOW -> listOf(Color(0xFF0F172A), Color(0xFF1E3A5F))
-            BrowserIconEffect.LIGHTNING -> listOf(Color(0xFF090D1F), Color(0xFF312E81))
-            BrowserIconEffect.SPARKLE -> listOf(Color(0xFF130926), Color(0xFF581C87))
+        val coreColor = when (effect) {
+            BrowserIconEffect.NORMAL -> Color(0xFF1E293B)
+            BrowserIconEffect.FIRE -> Color(0xFF9A3412)
+            BrowserIconEffect.RAIN -> Color(0xFF0369A1)
+            BrowserIconEffect.SNOW -> Color(0xFF1E3A5F)
+            BrowserIconEffect.LIGHTNING -> Color(0xFF312E81)
+            BrowserIconEffect.SPARKLE -> Color(0xFF581C87)
         }
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .clip(CircleShape)
-                .background(Brush.linearGradient(backdropColors))
-                .border(1.dp, Color.White.copy(alpha = 0.35f), CircleShape),
+                .threeDSphere(baseColor = coreColor, isDark = true, shadowOffsetFactor = 0.14f)
+                .clip(CircleShape),
             contentAlignment = Alignment.Center
         ) {
             Image(
@@ -157,7 +159,7 @@ fun AABrowseBrandMark(
                 contentScale = ContentScale.Fit,
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding((size.value * 0.06f).dp)
+                    .padding((size.value * 0.08f).dp)
             )
         }
     }
@@ -188,21 +190,24 @@ fun BrowserIconEffectPickerRow(
     ) {
         items(BrowserIconEffect.entries) { effect ->
             val selected = currentEffect == effect
+            val cardColor = if (selected) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.88f)
+            } else {
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+            }
             Surface(
                 onClick = { onSelect(effect) },
                 shape = RoundedCornerShape(14.dp),
-                color = if (selected) {
-                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
-                } else {
-                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
-                },
-                border = BorderStroke(
-                    width = if (selected) 2.dp else 1.dp,
-                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
-                ),
+                color = Color.Transparent,
                 modifier = Modifier
                     .width(106.dp)
                     .minimumInteractiveComponentSize()
+                    .threeDSurface(
+                        cornerRadius = 14.dp,
+                        baseColor = cardColor,
+                        isPressedOrSelected = selected,
+                        extrudeDp = if (selected) 4.dp else 2.5.dp
+                    )
                     .testTag("icon_effect_option_${effect.name.lowercase()}")
             ) {
                 Column(
@@ -300,24 +305,27 @@ fun BrowserIconEffectSelectorSheet(
 
             BrowserIconEffect.entries.forEach { effect ->
                 val selected = currentEffect == effect
+                val itemColor = if (selected) {
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.88f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.62f)
+                }
                 Surface(
                     onClick = {
                         onSelect(effect)
                         onDismiss()
                     },
                     shape = RoundedCornerShape(16.dp),
-                    color = if (selected) {
-                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
-                    } else {
-                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f)
-                    },
-                    border = BorderStroke(
-                        width = if (selected) 1.8.dp else 1.dp,
-                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
-                    ),
+                    color = Color.Transparent,
                     modifier = Modifier
                         .fillMaxWidth()
                         .minimumInteractiveComponentSize()
+                        .threeDSurface(
+                            cornerRadius = 16.dp,
+                            baseColor = itemColor,
+                            isPressedOrSelected = selected,
+                            extrudeDp = if (selected) 4.dp else 2.5.dp
+                        )
                         .testTag("sheet_icon_effect_${effect.name.lowercase()}")
                 ) {
                     Row(
