@@ -105,6 +105,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.MainActivity
 import com.example.R
 import com.example.browser.BackgroundMediaService
+import com.example.browser.BackgroundWebViewParkHost
 import com.example.browser.BrowserDestination
 import com.example.browser.BrowserViewModel
 import com.example.browser.BrowserWebViewHost
@@ -286,12 +287,16 @@ fun AABrowseApp(
         contract = ActivityResultContracts.RequestPermission()
     ) { /* Foreground service continues gracefully even if notification is denied */ }
 
+    val latestPlayingMediaTabIds by rememberUpdatedState(playingMediaTabIds)
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> {
                     val bgEnabled = latestSettings.backgroundPlayEnabled
-                    val playingTab = latestTabs.firstOrNull { !it.isHome && it.id == latestActiveTab.id }
+                    webViewPool.prepareForBackground(bgEnabled)
+                    val playingTab = latestTabs.firstOrNull { !it.isHome && latestPlayingMediaTabIds.contains(it.id) }
+                        ?: latestTabs.firstOrNull { !it.isHome && it.id == latestActiveTab.id }
                         ?: latestTabs.firstOrNull { !it.isHome }
                     if (bgEnabled && playingTab != null) {
                         BackgroundMediaService.startOrUpdate(
@@ -304,7 +309,8 @@ fun AABrowseApp(
                 Lifecycle.Event.ON_STOP -> {
                     webViewPool.onAppBackgrounded(latestSettings.backgroundPlayEnabled)
                 }
-                Lifecycle.Event.ON_START -> {
+                Lifecycle.Event.ON_START,
+                Lifecycle.Event.ON_RESUME -> {
                     webViewPool.onAppForegrounded(
                         activeTabId = latestActiveTab.id,
                         backgroundPlay = latestSettings.backgroundPlayEnabled
@@ -324,10 +330,7 @@ fun AABrowseApp(
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 if (intent?.action == BackgroundMediaService.ACTION_BG_PLAY_STOPPED) {
                     viewModel.setBackgroundPlayEnabled(false)
-                    webViewPool.onAppForegrounded(
-                        activeTabId = latestActiveTab.id,
-                        backgroundPlay = false
-                    )
+                    webViewPool.stopBackgroundPlayAndPauseMedia()
                 }
             }
         }
@@ -343,9 +346,17 @@ fun AABrowseApp(
     }
 
     val hasWebTab = tabs.any { !it.isHome }
-    LaunchedEffect(settings.backgroundPlayEnabled, activeTab.id, activeTab.isHome, activeTab.title, hasWebTab) {
+    LaunchedEffect(
+        settings.backgroundPlayEnabled,
+        activeTab.id,
+        activeTab.isHome,
+        activeTab.title,
+        hasWebTab,
+        playingMediaTabIds
+    ) {
         if (settings.backgroundPlayEnabled && hasWebTab) {
-            val target = if (!activeTab.isHome) activeTab else tabs.first { !it.isHome }
+            val target = tabs.firstOrNull { !it.isHome && playingMediaTabIds.contains(it.id) }
+                ?: if (!activeTab.isHome) activeTab else tabs.first { !it.isHome }
             BackgroundMediaService.startOrUpdate(
                 context = context,
                 title = target.title.ifBlank { target.displayHost },
@@ -599,7 +610,22 @@ fun AABrowseApp(
             )
         }
 
+        val visibleWebTabId = if (
+            destination == BrowserDestination.BROWSER &&
+            !activeTab.isHome &&
+            !activeTab.hasRenderCrash
+        ) {
+            activeTab.id
+        } else {
+            null
+        }
+
         Box(modifier = Modifier.fillMaxSize()) {
+            BackgroundWebViewParkHost(
+                pool = webViewPool,
+                visibleTabId = visibleWebTabId,
+                backgroundPlayEnabled = settings.backgroundPlayEnabled
+            )
             Scaffold(
                 contentWindowInsets = WindowInsets(0, 0, 0, 0),
                 snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
@@ -953,7 +979,8 @@ fun AABrowseApp(
                                                 },
                                                 onPullToRefresh = {
                                                     viewModel.reloadPage()
-                                                }
+                                                },
+                                                isHostedActive = visibleWebTabId == activeTab.id
                                             )
                                         }
 

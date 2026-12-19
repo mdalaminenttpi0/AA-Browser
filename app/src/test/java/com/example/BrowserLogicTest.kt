@@ -666,4 +666,71 @@ class BrowserLogicTest {
             )
         )
     }
+
+    @Test
+    fun documentSearchHelper_findsMatchesAcrossWordExcelAndPowerPoint() {
+        val helper = com.example.browser.DocumentSearchHelper
+        assertEquals("A", helper.indexToExcelColName(0))
+        assertEquals("Z", helper.indexToExcelColName(25))
+        assertEquals("AA", helper.indexToExcelColName(26))
+
+        val wordBlocks = listOf(
+            com.example.browser.WordBlock.RichParagraph(
+                runs = listOf(com.example.browser.WordRun("Quarterly Budget Report and Budget Summary"))
+            ),
+            com.example.browser.WordBlock.Table(
+                rows = listOf(
+                    com.example.browser.WordTableRow(
+                        cells = listOf(
+                            com.example.browser.WordTableCell(
+                                paragraphs = listOf(
+                                    com.example.browser.WordBlock.RichParagraph(
+                                        runs = listOf(com.example.browser.WordRun("Annual Budget"))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        val wordHits = helper.findWordMatches(wordBlocks, "budget")
+        assertEquals(2, wordHits.size)
+        assertEquals(0, wordHits[0].blockIndex)
+        assertEquals(2, wordHits[0].matchCount)
+        assertEquals(1, wordHits[1].blockIndex)
+        assertEquals(1, wordHits[1].matchCount)
+
+        val sheets = listOf(
+            com.example.browser.ExcelSheet(
+                name = "Q1",
+                rows = listOf(listOf("Item", "Amount"), listOf("Server", "1200"))
+            ),
+            com.example.browser.ExcelSheet(
+                name = "Q2",
+                rows = listOf(listOf("Category", "Server Backup", "Cost"))
+            )
+        )
+        val excelHits = helper.findExcelMatches(sheets, "server")
+        assertEquals(2, excelHits.size)
+        assertEquals("A2", excelHits[0].cellRef)
+        assertEquals(0, excelHits[0].sheetIndex)
+        assertEquals("B1", excelHits[1].cellRef)
+        assertEquals(1, excelHits[1].sheetIndex)
+
+        val slides = listOf(
+            com.example.browser.PptSlide(number = 1, title = "Intro", bullets = listOf("Overview")),
+            com.example.browser.PptSlide(
+                number = 2,
+                title = "Revenue Growth",
+                bullets = listOf("Revenue up 20%"),
+                notes = "Highlight revenue target"
+            )
+        )
+        val pptHits = helper.findPowerPointMatches(slides, "revenue")
+        assertEquals(1, pptHits.size)
+        assertEquals(1, pptHits[0].slideIndex)
+        assertEquals(2, pptHits[0].slideNumber)
+        assertEquals(3, pptHits[0].matchCount)
+    }
 }

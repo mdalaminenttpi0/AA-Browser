@@ -16,6 +16,10 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -41,22 +45,28 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.ClearAll
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Javascript
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.SaveAlt
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.VerticalSplit
 import androidx.compose.material.icons.rounded.Visibility
@@ -68,6 +78,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -91,17 +102,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.R
+import com.example.browser.DocumentSearchHelper
 import com.example.browser.HtmlConsoleEntry
 import com.example.browser.HtmlConsoleLevel
 import com.example.browser.HtmlPreviewState
@@ -141,12 +156,34 @@ fun HtmlPreviewScreen(
     var reloadTick by remember { mutableIntStateOf(0) }
     var previewTitle by remember { mutableStateOf("") }
     val consoleLogs = remember { mutableStateListOf<HtmlConsoleEntry>() }
+    var searchVisible by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var findCounts by remember { mutableStateOf(0 to 0) }
+    var activeWebView by remember { mutableStateOf<WebView?>(null) }
+
+    BackHandler(enabled = searchVisible) {
+        searchVisible = false
+        searchQuery = ""
+        activeWebView?.clearMatches()
+        findCounts = 0 to 0
+    }
 
     var debouncedHtml by remember { mutableStateOf(state.html) }
     LaunchedEffect(state.html) {
         if (state.html != debouncedHtml) {
             delay(220L)
             debouncedHtml = state.html
+        }
+    }
+
+    LaunchedEffect(activeWebView, searchVisible, searchQuery, debouncedHtml, viewMode) {
+        val wv = activeWebView ?: return@LaunchedEffect
+        val q = searchQuery.trim()
+        if (searchVisible && q.isNotEmpty() && viewMode != HtmlPreviewViewMode.CODE) {
+            wv.findAllAsync(q)
+        } else {
+            wv.clearMatches()
+            findCounts = 0 to 0
         }
     }
 
@@ -427,6 +464,28 @@ fun HtmlPreviewScreen(
                             }
                         )
                         FilterChip(
+                            selected = searchVisible,
+                            onClick = {
+                                if (searchVisible) {
+                                    searchVisible = false
+                                    searchQuery = ""
+                                    activeWebView?.clearMatches()
+                                    findCounts = 0 to 0
+                                } else {
+                                    searchVisible = true
+                                }
+                            },
+                            modifier = Modifier.testTag("html_preview_search_button"),
+                            label = { Text("Search") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Search,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        )
+                        FilterChip(
                             selected = false,
                             onClick = {
                                 debouncedHtml = state.html
@@ -446,6 +505,115 @@ fun HtmlPreviewScreen(
                 }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            val codeMatches = remember(state.html, searchQuery) {
+                DocumentSearchHelper.countOccurrences(state.html, searchQuery.trim())
+            }
+            val searchFocusRequester = remember { FocusRequester() }
+            LaunchedEffect(searchVisible) {
+                if (searchVisible) {
+                    runCatching { searchFocusRequester.requestFocus() }
+                }
+            }
+
+            AnimatedVisibility(
+                visible = searchVisible,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    tonalElevation = 2.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                singleLine = true,
+                                placeholder = { Text("Search in HTML preview...") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Search,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                },
+                                trailingIcon = if (searchQuery.isNotEmpty()) {
+                                    {
+                                        IconButton(onClick = { searchQuery = "" }) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = "Clear search",
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                } else null,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                keyboardActions = KeyboardActions(
+                                    onSearch = {
+                                        if (viewMode != HtmlPreviewViewMode.CODE && findCounts.second > 0) {
+                                            activeWebView?.findNext(true)
+                                        }
+                                    }
+                                ),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .focusRequester(searchFocusRequester)
+                                    .testTag("html_preview_search_input")
+                            )
+                            if (viewMode != HtmlPreviewViewMode.CODE) {
+                                IconButton(
+                                    onClick = { activeWebView?.findNext(false) },
+                                    enabled = findCounts.second > 0
+                                ) {
+                                    Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "Previous match")
+                                }
+                                IconButton(
+                                    onClick = { activeWebView?.findNext(true) },
+                                    enabled = findCounts.second > 0
+                                ) {
+                                    Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Next match")
+                                }
+                            }
+                            IconButton(
+                                onClick = {
+                                    searchVisible = false
+                                    searchQuery = ""
+                                    activeWebView?.clearMatches()
+                                    findCounts = 0 to 0
+                                }
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Close search")
+                            }
+                        }
+                        if (searchQuery.isNotBlank()) {
+                            val status = if (viewMode == HtmlPreviewViewMode.CODE) {
+                                "$codeMatches matches in source"
+                            } else if (findCounts.second > 0) {
+                                "Preview match ${findCounts.first + 1} / ${findCounts.second} • $codeMatches in source"
+                            } else {
+                                "0 matches in preview • $codeMatches in source"
+                            }
+                            Text(
+                                text = status,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 6.dp)
+                            )
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    }
+                }
+            }
 
             // Main Split / Preview / Code Canvas
             BoxWithConstraints(
@@ -470,6 +638,8 @@ fun HtmlPreviewScreen(
                             },
                             onReloadStarted = { consoleLogs.clear() },
                             onOpenExternalLink = onOpenInBrowserTab,
+                            onFindMatchesUpdated = { active, total -> findCounts = active to total },
+                            onWebViewAvailable = { activeWebView = it },
                             modifier = Modifier.fillMaxSize()
                         )
                     }
@@ -506,6 +676,8 @@ fun HtmlPreviewScreen(
                                     },
                                     onReloadStarted = { consoleLogs.clear() },
                                     onOpenExternalLink = onOpenInBrowserTab,
+                                    onFindMatchesUpdated = { active, total -> findCounts = active to total },
+                                    onWebViewAvailable = { activeWebView = it },
                                     modifier = Modifier
                                         .weight(1f)
                                         .fillMaxHeight()
@@ -526,6 +698,8 @@ fun HtmlPreviewScreen(
                                     },
                                     onReloadStarted = { consoleLogs.clear() },
                                     onOpenExternalLink = onOpenInBrowserTab,
+                                    onFindMatchesUpdated = { active, total -> findCounts = active to total },
+                                    onWebViewAvailable = { activeWebView = it },
                                     modifier = Modifier
                                         .weight(1f)
                                         .fillMaxWidth()
@@ -751,6 +925,8 @@ private fun HtmlWebViewPane(
     onConsoleEntry: (HtmlConsoleEntry) -> Unit,
     onReloadStarted: () -> Unit,
     onOpenExternalLink: (String) -> Unit,
+    onFindMatchesUpdated: (Int, Int) -> Unit,
+    onWebViewAvailable: (WebView?) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -759,6 +935,8 @@ private fun HtmlWebViewPane(
     val latestOnTitleChanged by rememberUpdatedState(onTitleChanged)
     val latestOnConsoleEntry by rememberUpdatedState(onConsoleEntry)
     val latestOnOpenExternalLink by rememberUpdatedState(onOpenExternalLink)
+    val latestOnFindMatchesUpdated by rememberUpdatedState(onFindMatchesUpdated)
+    val latestOnWebViewAvailable by rememberUpdatedState(onWebViewAvailable)
 
     val webView = remember(context) {
         WebView(context).apply {
@@ -766,6 +944,11 @@ private fun HtmlWebViewPane(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
+            setFindListener { activeMatchOrdinal, numberOfMatches, isDoneCounting ->
+                if (isDoneCounting) {
+                    latestOnFindMatchesUpdated(activeMatchOrdinal, numberOfMatches)
+                }
+            }
             settings.apply {
                 allowFileAccess = false
                 allowContentAccess = false
@@ -828,7 +1011,9 @@ private fun HtmlWebViewPane(
     }
 
     DisposableEffect(webView) {
+        latestOnWebViewAvailable(webView)
         onDispose {
+            latestOnWebViewAvailable(null)
             (webView.parent as? ViewGroup)?.removeView(webView)
             webView.stopLoading()
             webView.onPause()

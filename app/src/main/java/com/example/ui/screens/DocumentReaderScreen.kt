@@ -109,10 +109,21 @@ import com.example.browser.DocumentReaderState
 import com.example.browser.ParsedDocument
 import com.example.browser.PptSlide
 import android.graphics.BitmapFactory
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.text.InlineTextContent
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.automirrored.rounded.Article
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -121,11 +132,14 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.BaselineShift
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.text.withStyle
+import com.example.browser.DocumentSearchHelper
 import com.example.browser.WordParagraphFormat
 import com.example.browser.WordRun
 import com.example.browser.WordTableCell
@@ -133,6 +147,7 @@ import com.example.browser.WordTextAlign
 import com.example.browser.WordVerticalAlign
 import com.example.browser.WordBlock
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -169,6 +184,18 @@ fun DocumentReaderScreen(
         if (uri != null) {
             onOpenDocumentUri(uri, context.contentResolver.getType(uri))
         }
+    }
+
+    val docSearchKey = when (state) {
+        is DocumentReaderState.Ready -> "${state.sourceUri}|${state.document.title}"
+        else -> ""
+    }
+    var searchVisible by remember(docSearchKey) { mutableStateOf(false) }
+    var searchQuery by remember(docSearchKey) { mutableStateOf("") }
+
+    BackHandler(enabled = searchVisible && state is DocumentReaderState.Ready) {
+        searchVisible = false
+        searchQuery = ""
     }
 
     val titleText = when (state) {
@@ -237,6 +264,29 @@ fun DocumentReaderScreen(
                     }
                 },
                 actions = {
+                    if (state is DocumentReaderState.Ready) {
+                        IconButton(
+                            onClick = {
+                                if (searchVisible) {
+                                    searchVisible = false
+                                    searchQuery = ""
+                                } else {
+                                    searchVisible = true
+                                }
+                            },
+                            modifier = Modifier.testTag("doc_reader_search_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = "Search in preview",
+                                tint = if (searchVisible) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                }
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = { docPickerLauncher.launch(DOC_PICKER_MIMES) },
                         modifier = Modifier.testTag("doc_reader_open_picker_button")
@@ -335,11 +385,194 @@ fun DocumentReaderScreen(
                     }
                 }
                 is DocumentReaderState.Ready -> {
+                    val onCloseSearch = {
+                        searchVisible = false
+                        searchQuery = ""
+                    }
                     when (val doc = state.document) {
-                        is ParsedDocument.PdfDocument -> PdfViewerBody(doc)
-                        is ParsedDocument.WordDocument -> WordViewerBody(doc)
-                        is ParsedDocument.ExcelDocument -> ExcelViewerBody(doc, context, onMessage)
-                        is ParsedDocument.PowerPointDocument -> PowerPointViewerBody(doc)
+                        is ParsedDocument.PdfDocument -> PdfViewerBody(
+                            doc = doc,
+                            searchVisible = searchVisible,
+                            searchQuery = searchQuery,
+                            onSearchQueryChange = { searchQuery = it },
+                            onCloseSearch = onCloseSearch
+                        )
+                        is ParsedDocument.WordDocument -> WordViewerBody(
+                            doc = doc,
+                            searchVisible = searchVisible,
+                            searchQuery = searchQuery,
+                            onSearchQueryChange = { searchQuery = it },
+                            onCloseSearch = onCloseSearch
+                        )
+                        is ParsedDocument.ExcelDocument -> ExcelViewerBody(
+                            doc = doc,
+                            context = context,
+                            onMessage = onMessage,
+                            searchVisible = searchVisible,
+                            searchQuery = searchQuery,
+                            onSearchQueryChange = { searchQuery = it },
+                            onCloseSearch = onCloseSearch
+                        )
+                        is ParsedDocument.PowerPointDocument -> PowerPointViewerBody(
+                            doc = doc,
+                            searchVisible = searchVisible,
+                            searchQuery = searchQuery,
+                            onSearchQueryChange = { searchQuery = it },
+                            onCloseSearch = onCloseSearch
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DocumentSearchBar(
+    visible: Boolean,
+    query: String,
+    placeholder: String,
+    statusText: String?,
+    hasNavigation: Boolean,
+    canNavigate: Boolean,
+    keyboardType: KeyboardType = KeyboardType.Text,
+    onQueryChange: (String) -> Unit,
+    onPrev: () -> Unit,
+    onNext: () -> Unit,
+    onClose: () -> Unit,
+    trailingExtra: (@Composable () -> Unit)? = null
+) {
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(visible) {
+        if (visible) {
+            runCatching { focusRequester.requestFocus() }
+        }
+    }
+
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn() + expandVertically(),
+        exit = fadeOut() + shrinkVertically()
+    ) {
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            tonalElevation = 2.dp,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 6.dp)
+                .testTag("doc_reader_search_bar")
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 6.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = onQueryChange,
+                        singleLine = true,
+                        placeholder = {
+                            Text(
+                                text = placeholder,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        },
+                        trailingIcon = if (query.isNotEmpty()) {
+                            {
+                                IconButton(
+                                    onClick = { onQueryChange("") },
+                                    modifier = Modifier.testTag("doc_reader_search_clear")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Clear search",
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        } else null,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = keyboardType,
+                            imeAction = ImeAction.Search
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onSearch = { if (canNavigate) onNext() }
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .focusRequester(focusRequester)
+                            .testTag("doc_reader_search_input")
+                    )
+
+                    if (hasNavigation) {
+                        IconButton(
+                            onClick = onPrev,
+                            enabled = canNavigate,
+                            modifier = Modifier.testTag("doc_reader_search_prev")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.KeyboardArrowUp,
+                                contentDescription = "Previous match"
+                            )
+                        }
+                        IconButton(
+                            onClick = onNext,
+                            enabled = canNavigate,
+                            modifier = Modifier.testTag("doc_reader_search_next")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.KeyboardArrowDown,
+                                contentDescription = "Next match"
+                            )
+                        }
+                    }
+
+                    IconButton(
+                        onClick = onClose,
+                        modifier = Modifier.testTag("doc_reader_search_close")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close search"
+                        )
+                    }
+                }
+
+                if (!statusText.isNullOrBlank() || trailingExtra != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 14.dp, end = 12.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        if (!statusText.isNullOrBlank()) {
+                            Text(
+                                text = statusText,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        } else {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                        trailingExtra?.invoke()
                     }
                 }
             }
@@ -388,9 +621,16 @@ private fun EmptyDocumentReaderPlaceholder(onPickFile: () -> Unit) {
 // ==================== PDF VIEWER ====================
 
 @Composable
-private fun PdfViewerBody(doc: ParsedDocument.PdfDocument) {
+private fun PdfViewerBody(
+    doc: ParsedDocument.PdfDocument,
+    searchVisible: Boolean,
+    searchQuery: String,
+    onSearchQueryChange: (String) -> Unit,
+    onCloseSearch: () -> Unit
+) {
     var zoomScale by remember(doc.filePath) { mutableFloatStateOf(1.0f) }
     val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
     val renderMutex = remember(doc.filePath) { Mutex() }
 
     val rendererHolder = remember(doc.filePath) {
@@ -418,6 +658,13 @@ private fun PdfViewerBody(doc: ParsedDocument.PdfDocument) {
 
     val renderer = rendererHolder.second
     val totalPages = renderer.pageCount
+    val parsedPage = searchQuery.trim().toIntOrNull()
+
+    LaunchedEffect(parsedPage, totalPages) {
+        if (parsedPage != null && parsedPage in 1..totalPages) {
+            listState.animateScrollToItem(parsedPage - 1)
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         // Controls strip
@@ -458,6 +705,34 @@ private fun PdfViewerBody(doc: ParsedDocument.PdfDocument) {
                 }
             }
         }
+
+        val currentPage = (listState.firstVisibleItemIndex + 1).coerceIn(1, totalPages.coerceAtLeast(1))
+        DocumentSearchBar(
+            visible = searchVisible,
+            query = searchQuery,
+            placeholder = if (totalPages > 0) "Jump to page (1–$totalPages)..." else "No pages",
+            statusText = when {
+                searchQuery.isBlank() -> "PDF rendered as pages — enter a page number (1–$totalPages)"
+                parsedPage != null && parsedPage in 1..totalPages -> "Jumped to Page $parsedPage of $totalPages"
+                else -> "Enter a valid page between 1 and $totalPages"
+            },
+            hasNavigation = totalPages > 1,
+            canNavigate = totalPages > 1,
+            keyboardType = KeyboardType.Number,
+            onQueryChange = { raw ->
+                val digitsOnly = raw.filter { it.isDigit() }
+                onSearchQueryChange(digitsOnly)
+            },
+            onPrev = {
+                val target = (currentPage - 1).coerceAtLeast(1)
+                coroutineScope.launch { listState.animateScrollToItem(target - 1) }
+            },
+            onNext = {
+                val target = (currentPage + 1).coerceAtMost(totalPages.coerceAtLeast(1))
+                coroutineScope.launch { listState.animateScrollToItem(target - 1) }
+            },
+            onClose = onCloseSearch
+        )
 
         BoxWithConstraints(
             modifier = Modifier
@@ -541,25 +816,52 @@ private fun PdfViewerBody(doc: ParsedDocument.PdfDocument) {
 // ==================== WORD VIEWER ====================
 
 @Composable
-private fun WordViewerBody(doc: ParsedDocument.WordDocument) {
+private fun WordViewerBody(
+    doc: ParsedDocument.WordDocument,
+    searchVisible: Boolean,
+    searchQuery: String,
+    onSearchQueryChange: (String) -> Unit,
+    onCloseSearch: () -> Unit
+) {
     var scalePercent by remember(doc.title) { mutableIntStateOf(100) }
-    var searchQuery by remember(doc.title) { mutableStateOf("") }
-    var showSearch by remember(doc.title) { mutableStateOf(false) }
+    var filterMatchesOnly by remember(doc.title) { mutableStateOf(false) }
     var paperMode by remember(doc.title) { mutableStateOf(true) }
+    var currentMatchIdx by remember(doc.title) { mutableIntStateOf(0) }
+    val listState = rememberLazyListState()
 
     val textScale = scalePercent / 100f
     val isDarkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
 
-    val filteredBlocks = remember(doc.blocks, searchQuery) {
-        if (searchQuery.isBlank()) doc.blocks
-        else doc.blocks.filter { block ->
-            when (block) {
-                is WordBlock.RichParagraph -> block.plainText.contains(searchQuery, ignoreCase = true)
-                is WordBlock.Table -> block.rows.any { row ->
-                    row.cells.any { it.plainText.contains(searchQuery, ignoreCase = true) }
-                }
-                is WordBlock.ImageBlock -> block.altText.contains(searchQuery, ignoreCase = true)
-                is WordBlock.PageBreak -> false
+    val wordMatches = remember(doc.blocks, searchQuery) {
+        DocumentSearchHelper.findWordMatches(doc.blocks, searchQuery)
+    }
+    val totalOccurrences = remember(wordMatches) {
+        wordMatches.sumOf { it.matchCount }
+    }
+
+    LaunchedEffect(wordMatches) {
+        currentMatchIdx = 0
+    }
+
+    val safeMatchIdx = if (wordMatches.isEmpty()) 0 else currentMatchIdx.coerceIn(0, wordMatches.lastIndex)
+    val focusedBlockIndex = wordMatches.getOrNull(safeMatchIdx)?.blockIndex
+
+    val displayedBlocks = remember(doc.blocks, wordMatches, searchQuery, filterMatchesOnly) {
+        if (searchQuery.isBlank() || !filterMatchesOnly) {
+            doc.blocks.mapIndexed { idx, block -> idx to block }
+        } else {
+            val matchingBlockIndices = wordMatches.map { it.blockIndex }.toHashSet()
+            doc.blocks.mapIndexedNotNull { idx, block ->
+                if (matchingBlockIndices.contains(idx)) idx to block else null
+            }
+        }
+    }
+
+    LaunchedEffect(focusedBlockIndex, filterMatchesOnly, displayedBlocks) {
+        if (focusedBlockIndex != null) {
+            val posInDisplayed = displayedBlocks.indexOfFirst { it.first == focusedBlockIndex }
+            if (posInDisplayed >= 0) {
+                listState.animateScrollToItem(posInDisplayed + 1)
             }
         }
     }
@@ -600,18 +902,12 @@ private fun WordViewerBody(doc: ParsedDocument.WordDocument) {
                     )
                     Text(
                         text = if (searchQuery.isBlank()) "${doc.blocks.size} blocks"
-                        else "${filteredBlocks.size} matches",
+                        else "$totalOccurrences matches",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = { showSearch = !showSearch },
-                        modifier = Modifier.testTag("word_search_button")
-                    ) {
-                        Icon(Icons.Rounded.Search, contentDescription = "Search in document")
-                    }
                     IconButton(
                         onClick = { scalePercent = (scalePercent - 10).coerceAtLeast(70) },
                         modifier = Modifier.testTag("word_zoom_out")
@@ -629,25 +925,42 @@ private fun WordViewerBody(doc: ParsedDocument.WordDocument) {
             }
         }
 
-        if (showSearch) {
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                singleLine = true,
-                placeholder = { Text("Search inside document...") },
-                trailingIcon = {
-                    if (searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { searchQuery = "" }) {
-                            Icon(Icons.Rounded.Close, contentDescription = "Clear search")
-                        }
+        DocumentSearchBar(
+            visible = searchVisible,
+            query = searchQuery,
+            placeholder = "Search inside Word document...",
+            statusText = when {
+                searchQuery.isBlank() -> "Type to search paragraphs & tables"
+                wordMatches.isEmpty() -> "No matches found"
+                else -> "Match ${safeMatchIdx + 1} / ${wordMatches.size} sections ($totalOccurrences hits)"
+            },
+            hasNavigation = true,
+            canNavigate = wordMatches.isNotEmpty(),
+            onQueryChange = onSearchQueryChange,
+            onPrev = {
+                if (wordMatches.isNotEmpty()) {
+                    currentMatchIdx = if (safeMatchIdx - 1 < 0) wordMatches.lastIndex else safeMatchIdx - 1
+                }
+            },
+            onNext = {
+                if (wordMatches.isNotEmpty()) {
+                    currentMatchIdx = (safeMatchIdx + 1) % wordMatches.size
+                }
+            },
+            onClose = onCloseSearch,
+            trailingExtra = {
+                FilterChip(
+                    selected = filterMatchesOnly,
+                    onClick = { filterMatchesOnly = !filterMatchesOnly },
+                    label = {
+                        Text(
+                            text = "Filter",
+                            style = MaterialTheme.typography.labelSmall
+                        )
                     }
-                },
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp)
-            )
-        }
+                )
+            }
+        )
 
         doc.note?.let { note ->
             Surface(
@@ -681,6 +994,7 @@ private fun WordViewerBody(doc: ParsedDocument.WordDocument) {
         ) {
             SelectionContainer {
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier
                         .fillMaxSize()
                         .widthIn(max = 820.dp)
@@ -698,10 +1012,25 @@ private fun WordViewerBody(doc: ParsedDocument.WordDocument) {
                         }
                     }
 
-                    itemsIndexed(filteredBlocks) { idx, block ->
+                    itemsIndexed(
+                        items = displayedBlocks,
+                        key = { _, (origIdx, _) -> "word_block_$origIdx" }
+                    ) { _, (origIdx, block) ->
+                        val isFocusedMatch = searchQuery.isNotBlank() && origIdx == focusedBlockIndex
                         Surface(
-                            color = pageSurfaceColor,
-                            border = BorderStroke(0.5.dp, pageBorderColor.copy(alpha = 0.2f)),
+                            color = if (isFocusedMatch) {
+                                if (paperMode) Color(0xFFFFFBEB) else MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.18f)
+                            } else {
+                                pageSurfaceColor
+                            },
+                            border = BorderStroke(
+                                width = if (isFocusedMatch) 1.5.dp else 0.5.dp,
+                                color = if (isFocusedMatch) {
+                                    Color(0xFFF59E0B)
+                                } else {
+                                    pageBorderColor.copy(alpha = 0.2f)
+                                }
+                            ),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Box(
@@ -1164,8 +1493,43 @@ private fun WordPageBreakDivider(
     }
 }
 
+private fun buildHighlightedString(
+    text: String,
+    query: String,
+    focused: Boolean = false
+): AnnotatedString = buildAnnotatedString {
+    if (query.isBlank()) {
+        append(text)
+    } else {
+        var start = 0
+        while (start < text.length) {
+            val hit = text.indexOf(query, startIndex = start, ignoreCase = true)
+            if (hit < 0) {
+                append(text.substring(start))
+                break
+            }
+            if (hit > start) {
+                append(text.substring(start, hit))
+            }
+            withStyle(
+                SpanStyle(
+                    background = if (focused) Color(0xFFFB923C) else Color(0xFFFDE047),
+                    color = Color(0xFF111827),
+                    fontWeight = FontWeight.Bold
+                )
+            ) {
+                append(text.substring(hit, hit + query.length))
+            }
+            start = hit + query.length
+        }
+    }
+}
+
 @Composable
-private fun DocumentTableCard(rows: List<List<String>>) {
+private fun DocumentTableCard(
+    rows: List<List<String>>,
+    searchQuery: String = ""
+) {
     Surface(
         shape = RoundedCornerShape(12.dp),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -1185,7 +1549,7 @@ private fun DocumentTableCard(rows: List<List<String>>) {
                 ) {
                     row.forEach { cell ->
                         Text(
-                            text = cell,
+                            text = remember(cell, searchQuery) { buildHighlightedString(cell, searchQuery) },
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = if (rowIdx == 0) FontWeight.Bold else FontWeight.Normal,
                             modifier = Modifier
@@ -1206,10 +1570,41 @@ private fun DocumentTableCard(rows: List<List<String>>) {
 private fun ExcelViewerBody(
     doc: ParsedDocument.ExcelDocument,
     context: Context,
-    onMessage: (String) -> Unit
+    onMessage: (String) -> Unit,
+    searchVisible: Boolean,
+    searchQuery: String,
+    onSearchQueryChange: (String) -> Unit,
+    onCloseSearch: () -> Unit
 ) {
     var selectedSheetIdx by remember(doc.title) { mutableIntStateOf(0) }
     var inspectedCell by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var currentMatchIdx by remember(doc.title) { mutableIntStateOf(0) }
+
+    val verticalListState = rememberLazyListState()
+    val horizontalScroll = rememberScrollState()
+    val density = LocalDensity.current
+
+    val matches = remember(doc.sheets, searchQuery) {
+        DocumentSearchHelper.findExcelMatches(doc.sheets, searchQuery)
+    }
+
+    LaunchedEffect(matches) {
+        currentMatchIdx = 0
+    }
+
+    val safeMatchIdx = if (matches.isEmpty()) 0 else currentMatchIdx.coerceIn(0, matches.lastIndex)
+    val focusedMatch = matches.getOrNull(safeMatchIdx)
+
+    LaunchedEffect(focusedMatch) {
+        if (focusedMatch != null) {
+            if (selectedSheetIdx != focusedMatch.sheetIndex) {
+                selectedSheetIdx = focusedMatch.sheetIndex
+            }
+            verticalListState.animateScrollToItem(focusedMatch.rowIndex)
+            val targetX = with(density) { (focusedMatch.colIndex * 128.dp.toPx() - 48.dp.toPx()).toInt().coerceAtLeast(0) }
+            horizontalScroll.animateScrollTo(targetX)
+        }
+    }
 
     val activeSheet = doc.sheets.getOrNull(selectedSheetIdx) ?: doc.sheets.firstOrNull()
 
@@ -1228,16 +1623,50 @@ private fun ExcelViewerBody(
             }
         }
 
+        DocumentSearchBar(
+            visible = searchVisible,
+            query = searchQuery,
+            placeholder = "Search cells across sheets...",
+            statusText = when {
+                searchQuery.isBlank() -> "Type to search all cells & sheets"
+                matches.isEmpty() -> "No matching cells found"
+                else -> {
+                    val hit = focusedMatch!!
+                    val hitSheet = doc.sheets.getOrNull(hit.sheetIndex)?.name ?: "Sheet ${hit.sheetIndex + 1}"
+                    "Match ${safeMatchIdx + 1} / ${matches.size} • $hitSheet ${hit.cellRef}"
+                }
+            },
+            hasNavigation = true,
+            canNavigate = matches.isNotEmpty(),
+            onQueryChange = onSearchQueryChange,
+            onPrev = {
+                if (matches.isNotEmpty()) {
+                    currentMatchIdx = if (safeMatchIdx - 1 < 0) matches.lastIndex else safeMatchIdx - 1
+                }
+            },
+            onNext = {
+                if (matches.isNotEmpty()) {
+                    currentMatchIdx = (safeMatchIdx + 1) % matches.size
+                }
+            },
+            onClose = onCloseSearch
+        )
+
         if (doc.sheets.size > 1) {
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 itemsIndexed(doc.sheets) { idx, sheet ->
+                    val sheetMatchCount = if (searchQuery.isBlank()) 0 else matches.count { it.sheetIndex == idx }
                     FilterChip(
                         selected = idx == selectedSheetIdx,
                         onClick = { selectedSheetIdx = idx },
-                        label = { Text(sheet.name) }
+                        label = {
+                            Text(
+                                if (sheetMatchCount > 0) "${sheet.name} ($sheetMatchCount)" else sheet.name
+                            )
+                        }
                     )
                 }
             }
@@ -1254,7 +1683,6 @@ private fun ExcelViewerBody(
             }
         } else {
             val colCount = activeSheet.rows.maxOfOrNull { it.size } ?: 0
-            val horizontalScroll = rememberScrollState()
 
             Column(
                 modifier = Modifier
@@ -1288,7 +1716,7 @@ private fun ExcelViewerBody(
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = indexToExcelColName(col),
+                                text = DocumentSearchHelper.indexToExcelColName(col),
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.primary
@@ -1297,7 +1725,10 @@ private fun ExcelViewerBody(
                     }
                 }
 
-                LazyColumn(modifier = Modifier.weight(1f)) {
+                LazyColumn(
+                    state = verticalListState,
+                    modifier = Modifier.weight(1f)
+                ) {
                     itemsIndexed(activeSheet.rows) { rowIdx, row ->
                         val isHeader = rowIdx == 0
                         Row(
@@ -1324,11 +1755,28 @@ private fun ExcelViewerBody(
                             }
                             for (col in 0 until colCount) {
                                 val cellVal = row.getOrElse(col) { "" }
-                                val cellRef = "${indexToExcelColName(col)}${rowIdx + 1}"
+                                val cellRef = "${DocumentSearchHelper.indexToExcelColName(col)}${rowIdx + 1}"
+                                val hasMatch = searchQuery.isNotBlank() && cellVal.contains(searchQuery.trim(), ignoreCase = true)
+                                val isFocusedCell = focusedMatch != null &&
+                                    focusedMatch.sheetIndex == selectedSheetIdx &&
+                                    focusedMatch.rowIndex == rowIdx &&
+                                    focusedMatch.colIndex == col
+                                val cellBg = when {
+                                    isFocusedCell -> Color(0xFFFED7AA).copy(alpha = 0.55f)
+                                    hasMatch -> Color(0xFFFEF08A).copy(alpha = 0.35f)
+                                    else -> Color.Transparent
+                                }
+                                val borderWidth = if (isFocusedCell) 2.dp else 0.5.dp
+                                val borderColor = if (isFocusedCell) {
+                                    Color(0xFFEA580C)
+                                } else {
+                                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                                }
                                 Box(
                                     modifier = Modifier
                                         .width(128.dp)
-                                        .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                                        .background(cellBg)
+                                        .border(borderWidth, borderColor)
                                         .clickable(enabled = cellVal.isNotEmpty()) {
                                             inspectedCell = cellRef to cellVal
                                         }
@@ -1336,9 +1784,11 @@ private fun ExcelViewerBody(
                                     contentAlignment = Alignment.CenterStart
                                 ) {
                                     Text(
-                                        text = cellVal,
+                                        text = remember(cellVal, searchQuery, isFocusedCell) {
+                                            buildHighlightedString(cellVal, searchQuery.trim(), focused = isFocusedCell)
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = if (isHeader) FontWeight.Bold else FontWeight.Normal,
+                                        fontWeight = if (isHeader || isFocusedCell) FontWeight.Bold else FontWeight.Normal,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -1380,22 +1830,20 @@ private fun ExcelViewerBody(
     }
 }
 
-private fun indexToExcelColName(index: Int): String {
-    var n = index
-    val sb = StringBuilder()
-    while (n >= 0) {
-        sb.insert(0, ('A' + (n % 26)))
-        n = (n / 26) - 1
-    }
-    return sb.toString()
-}
-
 // ==================== POWERPOINT VIEWER ====================
 
 @Composable
-private fun PowerPointViewerBody(doc: ParsedDocument.PowerPointDocument) {
+private fun PowerPointViewerBody(
+    doc: ParsedDocument.PowerPointDocument,
+    searchVisible: Boolean,
+    searchQuery: String,
+    onSearchQueryChange: (String) -> Unit,
+    onCloseSearch: () -> Unit
+) {
     var currentSlideIdx by remember(doc.title) { mutableIntStateOf(0) }
     var showAllSlides by remember(doc.title) { mutableStateOf(false) }
+    var currentMatchIdx by remember(doc.title) { mutableIntStateOf(0) }
+    val allSlidesListState = rememberLazyListState()
 
     if (doc.slides.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -1406,6 +1854,27 @@ private fun PowerPointViewerBody(doc: ParsedDocument.PowerPointDocument) {
             )
         }
         return
+    }
+
+    val matches = remember(doc.slides, searchQuery) {
+        DocumentSearchHelper.findPowerPointMatches(doc.slides, searchQuery)
+    }
+    val totalHits = remember(matches) { matches.sumOf { it.matchCount } }
+
+    LaunchedEffect(matches) {
+        currentMatchIdx = 0
+    }
+
+    val safeMatchIdx = if (matches.isEmpty()) 0 else currentMatchIdx.coerceIn(0, matches.lastIndex)
+    val focusedMatch = matches.getOrNull(safeMatchIdx)
+
+    LaunchedEffect(focusedMatch, showAllSlides) {
+        if (focusedMatch != null) {
+            currentSlideIdx = focusedMatch.slideIndex
+            if (showAllSlides) {
+                allSlidesListState.animateScrollToItem(focusedMatch.slideIndex)
+            }
+        }
     }
 
     val safeIndex = currentSlideIdx.coerceIn(0, doc.slides.lastIndex)
@@ -1468,8 +1937,37 @@ private fun PowerPointViewerBody(doc: ParsedDocument.PowerPointDocument) {
             }
         }
 
+        DocumentSearchBar(
+            visible = searchVisible,
+            query = searchQuery,
+            placeholder = "Search slides, bullets, tables & notes...",
+            statusText = when {
+                searchQuery.isBlank() -> "Type to search across ${doc.slides.size} slides"
+                matches.isEmpty() -> "No matches found"
+                else -> "Slide ${focusedMatch!!.slideNumber} • ${safeMatchIdx + 1} / ${matches.size} slides ($totalHits hits)"
+            },
+            hasNavigation = true,
+            canNavigate = matches.isNotEmpty(),
+            onQueryChange = onSearchQueryChange,
+            onPrev = {
+                if (matches.isNotEmpty()) {
+                    currentMatchIdx = if (safeMatchIdx - 1 < 0) matches.lastIndex else safeMatchIdx - 1
+                }
+            },
+            onNext = {
+                if (matches.isNotEmpty()) {
+                    currentMatchIdx = (safeMatchIdx + 1) % matches.size
+                }
+            },
+            onClose = onCloseSearch
+        )
+
+        val trimmedQuery = searchQuery.trim()
+        val matchingSlideIndexSet = remember(matches) { matches.map { it.slideIndex }.toHashSet() }
+
         if (showAllSlides) {
             LazyColumn(
+                state = allSlidesListState,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
@@ -1478,8 +1976,12 @@ private fun PowerPointViewerBody(doc: ParsedDocument.PowerPointDocument) {
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                items(doc.slides, key = { it.number }) { slide ->
-                    SlideCard(slide = slide)
+                itemsIndexed(doc.slides, key = { _, s -> s.number }) { idx, slide ->
+                    SlideCard(
+                        slide = slide,
+                        searchQuery = trimmedQuery,
+                        isFocusedMatch = focusedMatch?.slideIndex == idx
+                    )
                 }
             }
         } else {
@@ -1494,7 +1996,11 @@ private fun PowerPointViewerBody(doc: ParsedDocument.PowerPointDocument) {
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                SlideCard(slide = activeSlide)
+                SlideCard(
+                    slide = activeSlide,
+                    searchQuery = trimmedQuery,
+                    isFocusedMatch = focusedMatch?.slideIndex == safeIndex
+                )
             }
 
             // Slide thumbnail strip at bottom
@@ -1505,17 +2011,22 @@ private fun PowerPointViewerBody(doc: ParsedDocument.PowerPointDocument) {
             ) {
                 itemsIndexed(doc.slides) { idx, slide ->
                     val selected = idx == safeIndex
+                    val hasSearchHit = trimmedQuery.isNotEmpty() && matchingSlideIndexSet.contains(idx)
                     Surface(
                         onClick = { currentSlideIdx = idx },
                         shape = RoundedCornerShape(10.dp),
-                        color = if (selected) {
-                            MaterialTheme.colorScheme.primaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.surface
+                        color = when {
+                            selected -> MaterialTheme.colorScheme.primaryContainer
+                            hasSearchHit -> Color(0xFFFEF08A).copy(alpha = 0.35f)
+                            else -> MaterialTheme.colorScheme.surface
                         },
                         border = BorderStroke(
-                            width = if (selected) 2.dp else 1.dp,
-                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                            width = if (selected || hasSearchHit) 2.dp else 1.dp,
+                            color = when {
+                                selected -> MaterialTheme.colorScheme.primary
+                                hasSearchHit -> Color(0xFFF59E0B)
+                                else -> MaterialTheme.colorScheme.outlineVariant
+                            }
                         ),
                         modifier = Modifier.width(124.dp)
                     ) {
@@ -1544,11 +2055,18 @@ private fun PowerPointViewerBody(doc: ParsedDocument.PowerPointDocument) {
 }
 
 @Composable
-private fun SlideCard(slide: PptSlide) {
+private fun SlideCard(
+    slide: PptSlide,
+    searchQuery: String = "",
+    isFocusedMatch: Boolean = false
+) {
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        border = BorderStroke(
+            width = if (isFocusedMatch) 2.dp else 1.dp,
+            color = if (isFocusedMatch) Color(0xFFEA580C) else MaterialTheme.colorScheme.outlineVariant
+        ),
         tonalElevation = 2.dp,
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -1577,7 +2095,9 @@ private fun SlideCard(slide: PptSlide) {
                 }
 
                 Text(
-                    text = slide.title,
+                    text = remember(slide.title, searchQuery, isFocusedMatch) {
+                        buildHighlightedString(slide.title, searchQuery, focused = isFocusedMatch)
+                    },
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface
@@ -1597,7 +2117,9 @@ private fun SlideCard(slide: PptSlide) {
                                 color = Color(0xFFEA580C)
                             )
                             Text(
-                                text = bullet,
+                                text = remember(bullet, searchQuery, isFocusedMatch) {
+                                    buildHighlightedString(bullet, searchQuery, focused = isFocusedMatch)
+                                },
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.weight(1f)
@@ -1607,7 +2129,7 @@ private fun SlideCard(slide: PptSlide) {
                 }
 
                 slide.tables.forEach { table ->
-                    DocumentTableCard(rows = table)
+                    DocumentTableCard(rows = table, searchQuery = searchQuery)
                 }
 
                 if (slide.notes.isNotBlank()) {
@@ -1627,7 +2149,9 @@ private fun SlideCard(slide: PptSlide) {
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                text = slide.notes,
+                                text = remember(slide.notes, searchQuery, isFocusedMatch) {
+                                    buildHighlightedString(slide.notes, searchQuery, focused = isFocusedMatch)
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

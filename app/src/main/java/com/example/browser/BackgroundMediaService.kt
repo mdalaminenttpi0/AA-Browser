@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -19,6 +20,7 @@ import com.example.R
 class BackgroundMediaService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -31,6 +33,7 @@ class BackgroundMediaService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 sendBroadcast(Intent(ACTION_BG_PLAY_STOPPED).setPackage(packageName))
+                releaseWakeLocks()
                 stopForegroundCompat()
                 stopSelf()
                 return START_NOT_STICKY
@@ -40,14 +43,21 @@ class BackgroundMediaService : Service() {
                 val host = intent?.getStringExtra(EXTRA_HOST).orEmpty().ifBlank { "AA browse" }
                 val notification = buildNotification(title = title, host = host)
                 startForegroundCompat(notification)
-                acquireWakeLock()
+                acquireWakeLocks()
             }
         }
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        releaseWakeLocks()
+        stopForegroundCompat()
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
-        releaseWakeLock()
+        releaseWakeLocks()
         super.onDestroy()
     }
 
@@ -112,13 +122,14 @@ class BackgroundMediaService : Service() {
             .setContentIntent(openPending)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .addAction(0, "Stop", stopPending)
             .build()
     }
 
-    private fun acquireWakeLock() {
+    private fun acquireWakeLocks() {
         runCatching {
             if (wakeLock == null) {
                 val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -130,15 +141,38 @@ class BackgroundMediaService : Service() {
                 wakeLock?.acquire(4 * 60 * 60 * 1000L)
             }
         }
+        runCatching {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm?.createWifiLock(mode, "AABrowse:BgMediaWifiLock")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wifiLock?.isHeld == false) {
+                wifiLock?.acquire()
+            }
+        }
     }
 
-    private fun releaseWakeLock() {
+    private fun releaseWakeLocks() {
         runCatching {
             if (wakeLock?.isHeld == true) {
                 wakeLock?.release()
             }
         }
         wakeLock = null
+        runCatching {
+            if (wifiLock?.isHeld == true) {
+                wifiLock?.release()
+            }
+        }
+        wifiLock = null
     }
 
     companion object {

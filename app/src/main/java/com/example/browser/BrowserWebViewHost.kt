@@ -86,6 +86,56 @@ internal data class AppliedWebConfig(
     val textZoom: Int
 )
 
+private class BackgroundPlayWebView(context: Context) : WebView(context) {
+    var keepAliveInBackground: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            if (isAttachedToWindow) {
+                if (value) {
+                    super.onWindowVisibilityChanged(VISIBLE)
+                    super.onVisibilityChanged(this, VISIBLE)
+                    super.onScreenStateChanged(SCREEN_STATE_ON)
+                } else {
+                    super.onWindowVisibilityChanged(windowVisibility)
+                    super.onVisibilityChanged(this, visibility)
+                }
+            }
+        }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        if (keepAliveInBackground) {
+            super.onWindowVisibilityChanged(VISIBLE)
+        } else {
+            super.onWindowVisibilityChanged(visibility)
+        }
+    }
+
+    override fun dispatchWindowVisibilityChanged(visibility: Int) {
+        if (keepAliveInBackground) {
+            super.dispatchWindowVisibilityChanged(VISIBLE)
+        } else {
+            super.dispatchWindowVisibilityChanged(visibility)
+        }
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        if (keepAliveInBackground) {
+            super.onVisibilityChanged(changedView, VISIBLE)
+        } else {
+            super.onVisibilityChanged(changedView, visibility)
+        }
+    }
+
+    override fun onScreenStateChanged(screenState: Int) {
+        if (keepAliveInBackground && screenState != SCREEN_STATE_ON) {
+            super.onScreenStateChanged(SCREEN_STATE_ON)
+        } else {
+            super.onScreenStateChanged(screenState)
+        }
+    }
+}
+
 class WebViewPool {
     private val views = mutableStateMapOf<String, WebView>()
     private val savedStates = mutableMapOf<String, Bundle>()
@@ -93,6 +143,8 @@ class WebViewPool {
     private val appliedConfigs = mutableMapOf<String, AppliedWebConfig>()
     private val activeStateTrack = mutableMapOf<String, Boolean>()
     private var lastBackgroundPlayApplied: Boolean? = null
+    internal var isAppInBackground: Boolean = false
+        private set
 
     fun getOrCreate(
         context: Context,
@@ -104,6 +156,7 @@ class WebViewPool {
         markUsed(tab.id)
         val existing = views[tab.id]
         if (existing != null) {
+            (existing as? BackgroundPlayWebView)?.keepAliveInBackground = backgroundPlay
             updateActiveStates(tab.id, backgroundPlay)
             return existing
         }
@@ -115,7 +168,8 @@ class WebViewPool {
         }
         evictOldestIfNeeded(keepTabId = tab.id, maxLive = maxLive)
 
-        val webView = WebView(context).apply {
+        val webView = BackgroundPlayWebView(context).apply {
+            keepAliveInBackground = backgroundPlay
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -168,6 +222,7 @@ class WebViewPool {
         appliedConfigs.clear()
         activeStateTrack.clear()
         lastBackgroundPlayApplied = null
+        isAppInBackground = false
         val snapshot = views.values.toList()
         views.clear()
         snapshot.forEach { wv ->
@@ -176,6 +231,7 @@ class WebViewPool {
     }
 
     private fun teardownWebView(wv: WebView, rendererAlreadyGone: Boolean) {
+        (wv as? BackgroundPlayWebView)?.keepAliveInBackground = false
         (wv.parent as? ViewGroup)?.removeView(wv)
         if (!rendererAlreadyGone) {
             wv.stopLoading()
@@ -191,24 +247,47 @@ class WebViewPool {
         lastUsedOrder.add(tabId)
     }
 
-    fun onAppBackgrounded(backgroundPlay: Boolean) {
-        activeStateTrack.clear()
-        lastBackgroundPlayApplied = null
+    fun prepareForBackground(backgroundPlay: Boolean) {
+        isAppInBackground = true
         views.values.forEach { wv ->
+            (wv as? BackgroundPlayWebView)?.keepAliveInBackground = backgroundPlay
             if (backgroundPlay) {
                 wv.onResume()
                 wv.resumeTimers()
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                 }
-                wv.evaluateJavascript(buildBackgroundPlayJs(true), null)
-                wv.postDelayed({
-                    wv.onResume()
-                    wv.resumeTimers()
-                    wv.evaluateJavascript("window.__aaResumeBgMedia && window.__aaResumeBgMedia();", null)
-                }, 160L)
+                wv.evaluateJavascript(buildBackgroundPlayJs(enabled = true, inBackground = true), null)
+            }
+        }
+    }
+
+    fun onAppBackgrounded(backgroundPlay: Boolean) {
+        isAppInBackground = true
+        activeStateTrack.clear()
+        lastBackgroundPlayApplied = null
+        views.values.forEach { wv ->
+            (wv as? BackgroundPlayWebView)?.keepAliveInBackground = backgroundPlay
+            if (backgroundPlay) {
+                wv.keepScreenOn = false
+                wv.onResume()
+                wv.resumeTimers()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                }
+                wv.evaluateJavascript(buildBackgroundPlayJs(enabled = true, inBackground = true), null)
+                listOf(150L, 500L).forEach { delayMs ->
+                    wv.postDelayed({
+                        if (isAppInBackground && (wv as? BackgroundPlayWebView)?.keepAliveInBackground == true) {
+                            wv.onResume()
+                            wv.resumeTimers()
+                            wv.evaluateJavascript("window.__aaResumeBgMedia && window.__aaResumeBgMedia();", null)
+                        }
+                    }, delayMs)
+                }
             } else {
                 wv.keepScreenOn = false
+                wv.evaluateJavascript("window.__aaInBg = false;", null)
                 wv.onPause()
                 wv.pauseTimers()
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -219,16 +298,105 @@ class WebViewPool {
     }
 
     fun onAppForegrounded(activeTabId: String, backgroundPlay: Boolean) {
-        views.values.forEach { it.resumeTimers() }
+        isAppInBackground = false
+        views.values.forEach { wv ->
+            (wv as? BackgroundPlayWebView)?.keepAliveInBackground = backgroundPlay
+            wv.resumeTimers()
+            wv.evaluateJavascript("window.__aaInBg = false;", null)
+        }
         updateActiveStates(activeTabId, backgroundPlay)
+        views[activeTabId]?.evaluateJavascript(
+            "window.__aaReportMediaState && window.__aaReportMediaState(true);",
+            null
+        )
+    }
+
+    fun stopBackgroundPlayAndPauseMedia() {
+        val stopJs = """
+            (function() {
+                window.__aaBgPlay = false;
+                window.__aaInBg = false;
+                document.querySelectorAll('video, audio').forEach(function(el) {
+                    el.__aaWantPlay = false;
+                    try {
+                        if (window.__aaOrigMediaPause) {
+                            window.__aaOrigMediaPause.call(el);
+                        } else {
+                            el.pause();
+                        }
+                    } catch (_) {}
+                });
+            })();
+        """.trimIndent()
+        views.values.forEach { wv ->
+            (wv as? BackgroundPlayWebView)?.keepAliveInBackground = false
+            wv.evaluateJavascript(stopJs, null)
+        }
+        if (isAppInBackground) {
+            onAppBackgrounded(backgroundPlay = false)
+        }
     }
 
     fun applyBackgroundPlayToAll(activeTabId: String, enabled: Boolean) {
-        views.values.forEach { it.resumeTimers() }
+        views.values.forEach { wv ->
+            (wv as? BackgroundPlayWebView)?.keepAliveInBackground = enabled
+            wv.resumeTimers()
+        }
         updateActiveStates(activeTabId, enabled)
-        val js = buildBackgroundPlayJs(enabled)
+        val js = buildBackgroundPlayJs(enabled = enabled, inBackground = isAppInBackground)
         views.values.forEach { wv ->
             wv.evaluateJavascript(js, null)
+        }
+    }
+
+    fun syncParkedViews(
+        parkContainer: ViewGroup,
+        visibleTabId: String?,
+        backgroundPlay: Boolean
+    ) {
+        val visibleView = visibleTabId?.let { views[it] }
+        if (!backgroundPlay) {
+            for (i in parkContainer.childCount - 1 downTo 0) {
+                val child = parkContainer.getChildAt(i)
+                if (child !== visibleView) {
+                    parkContainer.removeViewAt(i)
+                }
+            }
+            return
+        }
+
+        val liveViewSet = views.values.toHashSet()
+        for (i in parkContainer.childCount - 1 downTo 0) {
+            val child = parkContainer.getChildAt(i)
+            if (!liveViewSet.contains(child) || child === visibleView) {
+                parkContainer.removeViewAt(i)
+            }
+        }
+
+        views.forEach { (tabId, wv) ->
+            if (tabId == visibleTabId) return@forEach
+            (wv as? BackgroundPlayWebView)?.keepAliveInBackground = true
+            if (wv.parent !== parkContainer) {
+                (wv.parent as? ViewGroup)?.removeView(wv)
+                wv.layoutParams = FrameLayout.LayoutParams(1, 1)
+                parkContainer.addView(wv)
+                wv.onResume()
+                wv.resumeTimers()
+                wv.evaluateJavascript(
+                    buildBackgroundPlayJs(enabled = true, inBackground = isAppInBackground),
+                    null
+                )
+                wv.postDelayed({
+                    if ((wv as? BackgroundPlayWebView)?.keepAliveInBackground == true) {
+                        wv.onResume()
+                        wv.resumeTimers()
+                        wv.evaluateJavascript(
+                            "window.__aaResumeBgMedia && window.__aaResumeBgMedia();",
+                            null
+                        )
+                    }
+                }, 120L)
+            }
         }
     }
 
@@ -236,6 +404,7 @@ class WebViewPool {
         val bgChanged = lastBackgroundPlayApplied != backgroundPlay
         lastBackgroundPlayApplied = backgroundPlay
         views.forEach { (id, wv) ->
+            (wv as? BackgroundPlayWebView)?.keepAliveInBackground = backgroundPlay
             val shouldBeActive = (id == activeTabId || backgroundPlay)
             if (!bgChanged && activeStateTrack[id] == shouldBeActive) return@forEach
             activeStateTrack[id] = shouldBeActive
@@ -466,6 +635,7 @@ fun BrowserWebViewHost(
     onHideFullscreenView: () -> Unit,
     onRenderProcessCrashed: (String) -> Unit,
     onPullToRefresh: () -> Unit = {},
+    isHostedActive: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val latestSettings by rememberUpdatedState(settings)
@@ -481,6 +651,7 @@ fun BrowserWebViewHost(
     val latestDark by rememberUpdatedState(isDarkTheme)
     val latestTab by rememberUpdatedState(activeTab)
     val latestOnPullToRefresh by rememberUpdatedState(onPullToRefresh)
+    val latestIsHostedActive by rememberUpdatedState(isHostedActive)
 
     var pullFraction by remember(activeTab.id) { mutableFloatStateOf(0f) }
     var pullRefreshing by remember(activeTab.id) { mutableStateOf(false) }
@@ -501,6 +672,7 @@ fun BrowserWebViewHost(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx -> PullToRefreshWebContainer(ctx) },
             update = { container ->
+                if (!latestIsHostedActive) return@AndroidView
                 val tab = latestTab
                 container.pullEnabled = !tab.isHome && !tab.isElementPickerActive && !tab.hasRenderCrash
                 container.isRefreshing = pullRefreshing
@@ -744,7 +916,10 @@ fun BrowserWebViewHost(
                                 view?.evaluateJavascript(DESKTOP_MODE_JS, null)
                             }
                             if (latestSettings.backgroundPlayEnabled && !isCloudflarePage) {
-                                view?.evaluateJavascript(buildBackgroundPlayJs(true), null)
+                                view?.evaluateJavascript(
+                                    buildBackgroundPlayJs(enabled = true, inBackground = pool.isAppInBackground),
+                                    null
+                                )
                             }
                             if (!isCloudflarePage && (safeUrl.startsWith("http://", true) || safeUrl.startsWith("https://", true))) {
                                 view?.evaluateJavascript(MEDIA_PLAYBACK_WATCHER_JS, null)
@@ -842,7 +1017,10 @@ fun BrowserWebViewHost(
                                     view?.evaluateJavascript(buildMuteJs(true), null)
                                 }
                                 if (currentSettings.backgroundPlayEnabled) {
-                                    view?.evaluateJavascript(buildBackgroundPlayJs(true), null)
+                                    view?.evaluateJavascript(
+                                        buildBackgroundPlayJs(enabled = true, inBackground = pool.isAppInBackground),
+                                        null
+                                    )
                                 }
                                 if (safeUrl.startsWith("http://", true) || safeUrl.startsWith("https://", true)) {
                                     view?.evaluateJavascript(LOGIN_WATCHER_JS, null)
@@ -922,6 +1100,10 @@ fun BrowserWebViewHost(
                 if (container.childCount != 1 || container.getChildAt(0) !== webView) {
                     (webView.parent as? ViewGroup)?.removeView(webView)
                     container.removeAllViews()
+                    webView.layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
                     container.addView(webView)
                 }
             }
@@ -1001,6 +1183,30 @@ fun BrowserWebViewHost(
             }
         }
     }
+}
+
+@Composable
+fun BackgroundWebViewParkHost(
+    pool: WebViewPool,
+    visibleTabId: String?,
+    backgroundPlayEnabled: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val latestVisibleTabId by rememberUpdatedState(visibleTabId)
+    val latestBgEnabled by rememberUpdatedState(backgroundPlayEnabled)
+    AndroidView(
+        modifier = modifier
+            .size(1.dp)
+            .alpha(0f),
+        factory = { ctx -> FrameLayout(ctx) },
+        update = { parkContainer ->
+            pool.syncParkedViews(
+                parkContainer = parkContainer,
+                visibleTabId = latestVisibleTabId,
+                backgroundPlay = latestBgEnabled
+            )
+        }
+    )
 }
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -1520,9 +1726,17 @@ private fun buildMuteJs(muted: Boolean): String = """
     })();
 """.trimIndent()
 
-private fun buildBackgroundPlayJs(enabled: Boolean): String = """
+private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = false): String = """
     (function() {
         window.__aaBgPlay = $enabled;
+        window.__aaInBg = $inBackground;
+        if (window.__aaBgPlay) {
+            document.querySelectorAll('video, audio').forEach(function(el) {
+                if (!el.paused && !el.ended) {
+                    el.__aaWantPlay = true;
+                }
+            });
+        }
         if (!window.__aaBgHooked) {
             window.__aaBgHooked = true;
             window.__aaLastUserTap = 0;
@@ -1534,6 +1748,7 @@ private fun buildBackgroundPlayJs(enabled: Boolean): String = """
             try {
                 var origHidden = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
                 var origVis = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState');
+                var origHasFocus = Document.prototype.hasFocus;
                 Object.defineProperty(document, 'hidden', {
                     configurable: true,
                     get: function() {
@@ -1562,9 +1777,13 @@ private fun buildBackgroundPlayJs(enabled: Boolean): String = """
                         return origVis && origVis.get ? origVis.get.call(document) : 'visible';
                     }
                 });
+                document.hasFocus = function() {
+                    if (window.__aaBgPlay) return true;
+                    return origHasFocus ? origHasFocus.call(document) : true;
+                };
             } catch (_) {}
 
-            ['visibilitychange', 'webkitvisibilitychange', 'pagehide'].forEach(function(ev) {
+            ['visibilitychange', 'webkitvisibilitychange', 'pagehide', 'freeze'].forEach(function(ev) {
                 document.addEventListener(ev, function(e) {
                     if (window.__aaBgPlay) {
                         e.stopImmediatePropagation();
@@ -1577,17 +1796,36 @@ private fun buildBackgroundPlayJs(enabled: Boolean): String = """
                 }, true);
             });
 
-            document.addEventListener('play', function(e) {
-                if (e && e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
-                    e.target.__aaWantPlay = true;
+            ['blur', 'focusout'].forEach(function(ev) {
+                window.addEventListener(ev, function(e) {
+                    if (window.__aaBgPlay && (!e || e.target === window || e.target === document)) {
+                        e.stopImmediatePropagation();
+                    }
+                }, true);
+            });
+
+            ['play', 'playing'].forEach(function(ev) {
+                document.addEventListener(ev, function(e) {
+                    var el = e && e.target;
+                    if (el && (el.tagName === 'VIDEO' || el.tagName === 'AUDIO')) {
+                        el.__aaWantPlay = true;
+                    }
+                }, true);
+            });
+
+            document.addEventListener('ended', function(e) {
+                var el = e && e.target;
+                if (el && (el.tagName === 'VIDEO' || el.tagName === 'AUDIO')) {
+                    el.__aaWantPlay = false;
                 }
             }, true);
 
             var origPause = HTMLMediaElement.prototype.pause;
+            window.__aaOrigMediaPause = origPause;
             HTMLMediaElement.prototype.pause = function() {
                 var sinceTap = Date.now() - (window.__aaLastUserTap || 0);
-                if (window.__aaBgPlay) {
-                    if (sinceTap > 1200 && !this.ended && this.currentTime > 0 && !this.paused) {
+                if (window.__aaBgPlay && !this.ended) {
+                    if (window.__aaInBg || (sinceTap > 1200 && this.currentTime > 0 && !this.paused)) {
                         return;
                     }
                 }
@@ -1595,11 +1833,34 @@ private fun buildBackgroundPlayJs(enabled: Boolean): String = """
                 return origPause.apply(this, arguments);
             };
 
+            document.addEventListener('pause', function(e) {
+                var el = e && e.target;
+                if (!el || (el.tagName !== 'VIDEO' && el.tagName !== 'AUDIO')) return;
+                if (window.__aaBgPlay && window.__aaInBg && el.__aaWantPlay && !el.ended) {
+                    setTimeout(function() {
+                        if (window.__aaBgPlay && window.__aaInBg && el.__aaWantPlay && el.paused && !el.ended) {
+                            try {
+                                var p = el.play();
+                                if (p && p.catch) p.catch(function() {});
+                            } catch (_) {}
+                        }
+                    }, 60);
+                    return;
+                }
+                var sinceTap = Date.now() - (window.__aaLastUserTap || 0);
+                if (!window.__aaInBg && sinceTap <= 1200) {
+                    el.__aaWantPlay = false;
+                }
+            }, true);
+
             window.__aaResumeBgMedia = function() {
                 if (!window.__aaBgPlay) return;
                 document.querySelectorAll('video, audio').forEach(function(el) {
                     if (el.__aaWantPlay && el.paused && !el.ended) {
-                        try { el.play(); } catch (_) {}
+                        try {
+                            var p = el.play();
+                            if (p && p.catch) p.catch(function() {});
+                        } catch (_) {}
                     }
                 });
             };
@@ -1818,7 +2079,7 @@ private val YOUTUBE_COMPAT_JS = """
             var v = e && e.target;
             if (!v || v.tagName !== 'VIDEO') return;
             var sinceTap = Date.now() - (window.__aaYtLastTap || 0);
-            if (sinceTap <= 1400) {
+            if (!window.__aaInBg && sinceTap <= 1400) {
                 v.__aaUserPaused = true;
             }
         }, true);
@@ -1850,13 +2111,14 @@ private val YOUTUBE_COMPAT_JS = """
                     var v = videos[j];
                     if (!v.isConnected) continue;
                     var sinceTap = Date.now() - (window.__aaYtLastTap || 0);
-                    if (v.__aaSeenPlayback && !v.__aaUserPaused && v.paused && !v.ended && v.currentTime > 1.0 && v.readyState >= 2 && sinceTap > 1600) {
+                    var allowBgRecover = window.__aaBgPlay && window.__aaInBg;
+                    if (v.__aaSeenPlayback && !v.__aaUserPaused && v.paused && !v.ended && v.currentTime > 1.0 && v.readyState >= 2 && (allowBgRecover || sinceTap > 1600)) {
                         var now = Date.now();
                         if (now - recoverWindowStart > 15000) {
                             recoverWindowStart = now;
                             recoverCount = 0;
                         }
-                        if (recoverCount < 2) {
+                        if (allowBgRecover || recoverCount < 2) {
                             recoverCount++;
                             var p = v.play();
                             if (p && p.catch) p.catch(function() {});
