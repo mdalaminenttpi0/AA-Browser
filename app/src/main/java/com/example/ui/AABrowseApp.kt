@@ -96,6 +96,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.pm.ShortcutInfoCompat
@@ -110,8 +111,10 @@ import com.example.browser.BrowserDestination
 import com.example.browser.BrowserViewModel
 import com.example.browser.BrowserWebViewHost
 import com.example.browser.HOME_URL
+import com.example.browser.HiddenLinkGuard
 import com.example.browser.LinkContextAction
 import com.example.browser.PageSourceData
+import com.example.browser.PendingHiddenLinkPrompt
 import com.example.browser.WebViewPool
 import com.example.browser.executeWebViewCommand
 import com.example.data.local.DownloadStatus
@@ -237,6 +240,8 @@ fun AABrowseApp(
     var findQuery by remember { mutableStateOf("") }
     var omniboxFocusTrigger by remember { mutableIntStateOf(0) }
     var pendingLinkAction by remember { mutableStateOf<LinkContextAction?>(null) }
+    var pendingHiddenLinkPrompt by remember { mutableStateOf<PendingHiddenLinkPrompt?>(null) }
+    var lastHiddenPromptKeyAt by remember { mutableStateOf("" to 0L) }
 
     var libraryInitialTab by remember { mutableIntStateOf(0) }
     var showResourcesSheet by remember { mutableStateOf(false) }
@@ -954,6 +959,29 @@ fun AABrowseApp(
                                                 onOpenUrlInNewTab = { url ->
                                                     viewModel.openUrlInNewTab(url, incognito = false)
                                                 },
+                                                onHiddenLinkRequested = { reqTabId, hiddenUrl, mainUrl ->
+                                                    val now = System.currentTimeMillis()
+                                                    val key = "$reqTabId|$hiddenUrl"
+                                                    val existing = pendingHiddenLinkPrompt
+                                                    val recentlyPrompted = lastHiddenPromptKeyAt.first == key &&
+                                                        (now - lastHiddenPromptKeyAt.second) < 1500L
+                                                    if (existing == null && !recentlyPrompted) {
+                                                        lastHiddenPromptKeyAt = key to now
+                                                        pendingHiddenLinkPrompt = PendingHiddenLinkPrompt(
+                                                            tabId = reqTabId,
+                                                            hiddenUrl = hiddenUrl,
+                                                            mainUrl = mainUrl,
+                                                            triggeredAtMs = now
+                                                        )
+                                                    } else if (existing != null &&
+                                                        existing.tabId == reqTabId &&
+                                                        existing.hiddenUrl == hiddenUrl &&
+                                                        existing.mainUrl == null &&
+                                                        !mainUrl.isNullOrBlank()
+                                                    ) {
+                                                        pendingHiddenLinkPrompt = existing.copy(mainUrl = mainUrl)
+                                                    }
+                                                },
                                                 onFindMatchesUpdated = viewModel::onFindMatchesUpdated,
                                                  onLongPressLink = { action -> pendingLinkAction = action },
                                                 onElementPicked = viewModel::onElementPickedToHide,
@@ -1653,6 +1681,136 @@ fun AABrowseApp(
                         Text("Not now")
                     }
                 }
+            )
+        }
+
+        pendingHiddenLinkPrompt?.let { prompt ->
+            val hiddenHost = HiddenLinkGuard.extractHost(prompt.hiddenUrl) ?: prompt.hiddenUrl
+            val mainHost = prompt.mainUrl?.let { HiddenLinkGuard.extractHost(it) ?: it }
+            AlertDialog(
+                onDismissRequest = { pendingHiddenLinkPrompt = null },
+                icon = {
+                    Icon(
+                        imageVector = Icons.Rounded.WarningAmber,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error
+                    )
+                },
+                title = {
+                    Text(stringResource(R.string.hidden_link_dialog_title))
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "This page attempted to open a hidden link:",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = hiddenHost,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = HiddenLinkGuard.formatDisplayHostAndPath(prompt.hiddenUrl),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        if (!prompt.mainUrl.isNullOrBlank()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
+                                shape = MaterialTheme.shapes.small,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = "Main link (${mainHost ?: ""})",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = HiddenLinkGuard.formatDisplayHostAndPath(prompt.mainUrl),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "Choose Yes to open the hidden link in a new tab, or No to block it and open the main link.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            Text(
+                                text = "Choose Yes to open this hidden link in a new tab, or No to block it and stay on this page.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            val targetTab = tabs.firstOrNull { it.id == prompt.tabId } ?: activeTab
+                            viewModel.openUrlInNewTab(
+                                url = prompt.hiddenUrl,
+                                incognito = targetTab.isIncognito,
+                                switchToTab = true
+                            )
+                            pendingHiddenLinkPrompt = null
+                        },
+                        modifier = Modifier.testTag("hidden_link_allow_button")
+                    ) {
+                        Text(stringResource(R.string.hidden_link_yes_open_new_tab))
+                    }
+                },
+                dismissButton = {
+                    OutlinedButton(
+                        onClick = {
+                            val mainToOpen = prompt.mainUrl
+                            val targetTabId = prompt.tabId
+                            pendingHiddenLinkPrompt = null
+                            if (!mainToOpen.isNullOrBlank()) {
+                                viewModel.openBypassedUrlInTab(targetTabId, mainToOpen)
+                            }
+                        },
+                        modifier = Modifier.testTag("hidden_link_deny_button")
+                    ) {
+                        Text(
+                            if (!prompt.mainUrl.isNullOrBlank()) {
+                                stringResource(R.string.hidden_link_no_open_main)
+                            } else {
+                                stringResource(R.string.hidden_link_no_block)
+                            }
+                        )
+                    }
+                },
+                modifier = Modifier.testTag("hidden_link_permission_dialog")
             )
         }
         }

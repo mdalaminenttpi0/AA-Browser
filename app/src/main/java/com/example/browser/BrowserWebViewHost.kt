@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Message
 import android.print.PrintAttributes
 import android.print.PrintManager
 import android.view.MotionEvent
@@ -72,6 +73,7 @@ import com.example.extensions.ChromeExtensionManager
 import com.example.extensions.ExtensionJsBridge
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
 data class LinkContextAction(
     val url: String,
@@ -142,9 +144,46 @@ class WebViewPool {
     private val lastUsedOrder = mutableListOf<String>()
     private val appliedConfigs = mutableMapOf<String, AppliedWebConfig>()
     private val activeStateTrack = mutableMapOf<String, Boolean>()
+    private val tapSnapshots = ConcurrentHashMap<String, TapTargetSnapshot>()
+    private val bypassedDirectLoads = ConcurrentHashMap<String, Pair<String, Long>>()
     private var lastBackgroundPlayApplied: Boolean? = null
     internal var isAppInBackground: Boolean = false
         private set
+
+    internal fun updateTapSnapshot(tabId: String, mainUrl: String?, isTrap: Boolean) {
+        tapSnapshots[tabId] = TapTargetSnapshot(
+            mainUrl = mainUrl?.takeIf { it.isNotBlank() },
+            isTrap = isTrap,
+            capturedAtMs = System.currentTimeMillis()
+        )
+    }
+
+    internal fun getTapSnapshot(tabId: String): TapTargetSnapshot? = tapSnapshots[tabId]
+
+    internal fun clearTapSnapshot(tabId: String) {
+        tapSnapshots.remove(tabId)
+    }
+
+    internal fun markDirectLoadUrl(tabId: String, url: String) {
+        if (url.isNotBlank()) {
+            bypassedDirectLoads[tabId] = url to System.currentTimeMillis()
+        }
+    }
+
+    internal fun consumeDirectLoadUrl(tabId: String, url: String): Boolean {
+        val entry = bypassedDirectLoads[tabId] ?: return false
+        val (storedUrl, atMs) = entry
+        if (System.currentTimeMillis() - atMs > 4500L) {
+            bypassedDirectLoads.remove(tabId, entry)
+            return false
+        }
+        return if (HiddenLinkGuard.urlsLooselyMatch(storedUrl, url)) {
+            bypassedDirectLoads.remove(tabId, entry)
+            true
+        } else {
+            false
+        }
+    }
 
     fun getOrCreate(
         context: Context,
@@ -185,6 +224,7 @@ class WebViewPool {
         if (savedBundle != null) {
             webView.restoreState(savedBundle)
         } else if (!tab.isHome) {
+            markDirectLoadUrl(tab.id, tab.url)
             webView.loadUrl(tab.url)
         }
         return webView
@@ -207,6 +247,8 @@ class WebViewPool {
         savedStates.remove(tabId)
         appliedConfigs.remove(tabId)
         activeStateTrack.remove(tabId)
+        tapSnapshots.remove(tabId)
+        bypassedDirectLoads.remove(tabId)
         views.remove(tabId)?.let { wv ->
             teardownWebView(wv, rendererAlreadyGone = rendererAlreadyGone)
         }
@@ -221,6 +263,8 @@ class WebViewPool {
         savedStates.clear()
         appliedConfigs.clear()
         activeStateTrack.clear()
+        tapSnapshots.clear()
+        bypassedDirectLoads.clear()
         lastBackgroundPlayApplied = null
         isAppInBackground = false
         val snapshot = views.values.toList()
@@ -577,7 +621,9 @@ private class AABrowseJsBridge(
     private val onElementPicked: (tabId: String, host: String, selector: String) -> Unit,
     private val onLoginSubmittedCallback: (tabId: String, pageUrl: String, username: String, password: String) -> Unit,
     private val onLoginFormPresenceCallback: (tabId: String, hasPasswordField: Boolean) -> Unit,
-    private val onMediaPlayingCallback: (tabId: String, isPlaying: Boolean) -> Unit
+    private val onMediaPlayingCallback: (tabId: String, isPlaying: Boolean) -> Unit,
+    private val onTapTargetCapturedCallback: (tabId: String, mainUrl: String?, isTrap: Boolean) -> Unit,
+    private val onHiddenLinkDetectedCallback: (tabId: String, hiddenUrl: String, mainUrl: String?) -> Unit
 ) {
     @JavascriptInterface
     fun onElementSelected(host: String, selector: String) {
@@ -597,6 +643,18 @@ private class AABrowseJsBridge(
     @JavascriptInterface
     fun onMediaPlaying(isPlaying: Boolean) {
         onMediaPlayingCallback(tabId, isPlaying)
+    }
+
+    @JavascriptInterface
+    fun onTapTargetCaptured(mainUrl: String, isTrap: Boolean) {
+        onTapTargetCapturedCallback(tabId, mainUrl.ifBlank { null }, isTrap)
+    }
+
+    @JavascriptInterface
+    fun onHiddenLinkDetected(hiddenUrl: String, mainUrl: String) {
+        if (HiddenLinkGuard.isHttpOrHttps(hiddenUrl)) {
+            onHiddenLinkDetectedCallback(tabId, hiddenUrl.trim(), mainUrl.trim().ifBlank { null })
+        }
     }
 }
 
@@ -625,6 +683,7 @@ fun BrowserWebViewHost(
     onDownloadRequested: (url: String, userAgent: String?, contentDisposition: String?, mimeType: String?) -> Unit,
     onInstallCrxUrl: (String) -> Unit,
     onOpenUrlInNewTab: (String) -> Unit,
+    onHiddenLinkRequested: (tabId: String, hiddenUrl: String, mainUrl: String?) -> Unit = { _, _, _ -> },
     onFindMatchesUpdated: (Int, Int) -> Unit,
     onLongPressLink: (LinkContextAction) -> Unit,
     onElementPicked: (String, String, String) -> Unit,
@@ -652,6 +711,8 @@ fun BrowserWebViewHost(
     val latestTab by rememberUpdatedState(activeTab)
     val latestOnPullToRefresh by rememberUpdatedState(onPullToRefresh)
     val latestIsHostedActive by rememberUpdatedState(isHostedActive)
+    val latestOnOpenUrlInNewTab by rememberUpdatedState(onOpenUrlInNewTab)
+    val latestOnHiddenLinkRequested by rememberUpdatedState(onHiddenLinkRequested)
 
     var pullFraction by remember(activeTab.id) { mutableFloatStateOf(0f) }
     var pullRefreshing by remember(activeTab.id) { mutableStateOf(false) }
@@ -729,6 +790,14 @@ fun BrowserWebViewHost(
                                     wv.keepScreenOn = playing
                                     onMediaPlayingChanged(tId, playing)
                                 }
+                            },
+                            onTapTargetCapturedCallback = { tId, mainUrl, isTrap ->
+                                pool.updateTapSnapshot(tId, mainUrl, isTrap)
+                            },
+                            onHiddenLinkDetectedCallback = { tId, hiddenUrl, mainUrl ->
+                                wv.post {
+                                    latestOnHiddenLinkRequested(tId, hiddenUrl, mainUrl)
+                                }
                             }
                         ),
                         "AABrowseBridge"
@@ -736,7 +805,7 @@ fun BrowserWebViewHost(
                     wv.addJavascriptInterface(
                         ExtensionJsBridge(
                             context = container.context.applicationContext,
-                            onOpenTab = { url -> wv.post { onOpenUrlInNewTab(url) } },
+                            onOpenTab = { url -> wv.post { latestOnOpenUrlInNewTab(url) } },
                             onSendMessageToTab = { extId, msgJson ->
                                 wv.post {
                                     val extQ = JSONObject.quote(extId)
@@ -880,18 +949,42 @@ fun BrowserWebViewHost(
                             ) {
                                 return true
                             }
-                            if (request.isForMainFrame && !request.isRedirect) {
+                            if (request.isForMainFrame) {
                                 val targetStr = target.toString()
-                                val targetHost = target.host?.lowercase()?.removePrefix("www.")
-                                val override = targetHost?.let { h ->
-                                    latestSiteSettings.firstOrNull { it.host.equals(h, ignoreCase = true) }
+                                val isBypassed = pool.consumeDirectLoadUrl(tab.id, targetStr)
+                                val evaluation = HiddenLinkGuard.evaluateHiddenNavigation(
+                                    targetUrl = targetStr,
+                                    currentPageUrl = view?.url ?: latestTab.url,
+                                    isForMainFrame = request.isForMainFrame,
+                                    isRedirect = request.isRedirect,
+                                    hasGesture = request.hasGesture(),
+                                    isBypassedDirectLoad = isBypassed,
+                                    tapSnapshot = pool.getTapSnapshot(tab.id)
+                                )
+                                if (evaluation.intercept) {
+                                    wv.post {
+                                        latestOnHiddenLinkRequested(
+                                            tab.id,
+                                            evaluation.hiddenUrl,
+                                            evaluation.mainUrl
+                                        )
+                                    }
+                                    return true
                                 }
-                                val desktopActive = override?.desktopMode ?: latestTab.isDesktopMode
-                                if (desktopActive) {
-                                    val rewritten = rewriteUrlForDesktopMode(targetStr, desktopMode = true)
-                                    if (rewritten != targetStr) {
-                                        view?.loadUrl(rewritten)
-                                        return true
+
+                                if (!request.isRedirect) {
+                                    val targetHost = target.host?.lowercase()?.removePrefix("www.")
+                                    val override = targetHost?.let { h ->
+                                        latestSiteSettings.firstOrNull { it.host.equals(h, ignoreCase = true) }
+                                    }
+                                    val desktopActive = override?.desktopMode ?: latestTab.isDesktopMode
+                                    if (desktopActive) {
+                                        val rewritten = rewriteUrlForDesktopMode(targetStr, desktopMode = true)
+                                        if (rewritten != targetStr) {
+                                            pool.markDirectLoadUrl(tab.id, rewritten)
+                                            view?.loadUrl(rewritten)
+                                            return true
+                                        }
                                     }
                                 }
                             }
@@ -902,6 +995,7 @@ fun BrowserWebViewHost(
                             val safeUrl = url ?: return
                             if (safeUrl == "about:blank") return
                             seenCapturedUrls.clear()
+                            pool.clearTapSnapshot(tab.id)
                             view?.keepScreenOn = false
                             onMediaPlayingChanged(tab.id, false)
                             val isCloudflarePage = isCloudflareVerificationUrl(safeUrl)
@@ -922,6 +1016,7 @@ fun BrowserWebViewHost(
                                 )
                             }
                             if (!isCloudflarePage && (safeUrl.startsWith("http://", true) || safeUrl.startsWith("https://", true))) {
+                                view?.evaluateJavascript(HIDDEN_LINK_GUARD_JS, null)
                                 view?.evaluateJavascript(MEDIA_PLAYBACK_WATCHER_JS, null)
                             }
                             if (!isCloudflarePage) {
@@ -1023,6 +1118,7 @@ fun BrowserWebViewHost(
                                     )
                                 }
                                 if (safeUrl.startsWith("http://", true) || safeUrl.startsWith("https://", true)) {
+                                    view?.evaluateJavascript(HIDDEN_LINK_GUARD_JS, null)
                                     view?.evaluateJavascript(LOGIN_WATCHER_JS, null)
                                     view?.evaluateJavascript(MEDIA_PLAYBACK_WATCHER_JS, null)
                                     if (pageHost != null && (pageHost == "youtube.com" || pageHost.endsWith(".youtube.com") || pageHost == "youtu.be")) {
@@ -1082,6 +1178,81 @@ fun BrowserWebViewHost(
 
                         override fun onHideCustomView() {
                             onHideFullscreenView()
+                        }
+
+                        override fun onCreateWindow(
+                            view: WebView?,
+                            isDialog: Boolean,
+                            isUserGesture: Boolean,
+                            resultMsg: Message?
+                        ): Boolean {
+                            val parentView = view ?: return false
+                            val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                            val tapSnapshot = pool.getTapSnapshot(tab.id)
+                            val now = System.currentTimeMillis()
+                            val recentTap = tapSnapshot?.takeIf {
+                                (now - it.capturedAtMs) in 0L..HiddenLinkGuard.TAP_MATCH_WINDOW_MS
+                            }
+
+                            val tempWebView = WebView(parentView.context).apply {
+                                this.settings.javaScriptEnabled = false
+                            }
+                            var handled = false
+                            val cleanupRunnable = Runnable {
+                                if (!handled) {
+                                    handled = true
+                                    runCatching {
+                                        tempWebView.stopLoading()
+                                        tempWebView.destroy()
+                                    }
+                                }
+                            }
+                            parentView.postDelayed(cleanupRunnable, 3000L)
+
+                            tempWebView.webViewClient = object : WebViewClient() {
+                                private fun interceptPopup(rawUrl: String?): Boolean {
+                                    if (handled) return true
+                                    val popupUrl = rawUrl?.trim() ?: return false
+                                    if (popupUrl == "about:blank" || popupUrl.isEmpty()) return false
+                                    handled = true
+                                    parentView.removeCallbacks(cleanupRunnable)
+                                    runCatching {
+                                        tempWebView.stopLoading()
+                                        tempWebView.destroy()
+                                    }
+                                    if (HiddenLinkGuard.isHttpOrHttps(popupUrl)) {
+                                        val tappedMain = recentTap?.mainUrl?.takeIf {
+                                            HiddenLinkGuard.isHttpOrHttps(it)
+                                        }
+                                        val matchesVisibleAnchor = recentTap != null &&
+                                            !recentTap.isTrap &&
+                                            tappedMain != null &&
+                                            HiddenLinkGuard.urlsLooselyMatch(popupUrl, tappedMain)
+                                        if (matchesVisibleAnchor || isCloudflareVerificationUrl(popupUrl)) {
+                                            latestOnOpenUrlInNewTab(popupUrl)
+                                        } else {
+                                            latestOnHiddenLinkRequested(
+                                                tab.id,
+                                                popupUrl,
+                                                if (recentTap?.isTrap == true) null else tappedMain
+                                            )
+                                        }
+                                    }
+                                    return true
+                                }
+
+                                override fun shouldOverrideUrlLoading(
+                                    v: WebView?,
+                                    request: WebResourceRequest?
+                                ): Boolean = interceptPopup(request?.url?.toString())
+
+                                override fun onPageStarted(v: WebView?, url: String?, favicon: Bitmap?) {
+                                    interceptPopup(url)
+                                }
+                            }
+                            transport.webView = tempWebView
+                            resultMsg.sendToTarget()
+                            return true
                         }
                     }
                 }
@@ -1243,6 +1414,8 @@ private fun applyWebSettingsIfChanged(
     ws.setSupportZoom(true)
     ws.allowFileAccess = true
     ws.mediaPlaybackRequiresUserGesture = false
+    ws.setSupportMultipleWindows(true)
+    ws.javaScriptCanOpenWindowsAutomatically = false
     ws.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
     ws.cacheMode = if (desired.isIncognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
 
@@ -1367,7 +1540,14 @@ fun executeWebViewCommand(
     onArchiveSaved: (String, String?) -> Unit
 ) {
     when (cmd) {
-        is WebViewCommand.LoadUrl -> pool.get(cmd.tabId)?.loadUrl(cmd.url)
+        is WebViewCommand.LoadUrl -> pool.get(cmd.tabId)?.let {
+            pool.markDirectLoadUrl(cmd.tabId, cmd.url)
+            it.loadUrl(cmd.url)
+        }
+        is WebViewCommand.LoadUrlBypassHiddenGuard -> pool.get(cmd.tabId)?.let {
+            pool.markDirectLoadUrl(cmd.tabId, cmd.url)
+            it.loadUrl(cmd.url)
+        }
         is WebViewCommand.GoBack -> pool.get(cmd.tabId)?.let { if (it.canGoBack()) it.goBack() }
         is WebViewCommand.GoForward -> pool.get(cmd.tabId)?.let { if (it.canGoForward()) it.goForward() }
         is WebViewCommand.Reload -> pool.get(cmd.tabId)?.reload()
@@ -1466,6 +1646,7 @@ fun executeWebViewCommand(
                 }
                 val currentUrl = wv.url.orEmpty()
                 if (cmd.targetUrl.isNotBlank() && cmd.targetUrl != HOME_URL && cmd.targetUrl != currentUrl) {
+                    pool.markDirectLoadUrl(cmd.tabId, cmd.targetUrl)
                     wv.loadUrl(cmd.targetUrl)
                 } else {
                     wv.reload()
@@ -2131,4 +2312,235 @@ private val YOUTUBE_COMPAT_JS = """
         setInterval(checkYoutubeHealth, 1500);
     })();
 """.trimIndent()
+
+private val HIDDEN_LINK_GUARD_JS = """
+    (function() {
+        try {
+            if (location.hostname === 'challenges.cloudflare.com' || location.pathname.indexOf('/cdn-cgi/') === 0) {
+                return;
+            }
+            if (window.__aaHiddenGuardHooked) return;
+            window.__aaHiddenGuardHooked = true;
+
+            var TAP_WINDOW_MS = 2600;
+            window.__aaLastTap = { mainUrl: '', isTrap: false, anchorEl: null, at: 0 };
+
+            function resolveHttpUrl(raw) {
+                if (!raw || typeof raw !== 'string') return '';
+                var trimmed = raw.trim();
+                if (!trimmed || trimmed === '#' || /^javascript:/i.test(trimmed)) return '';
+                try {
+                    var u = new URL(trimmed, location.href);
+                    if (u.protocol === 'http:' || u.protocol === 'https:') return u.href;
+                } catch (_) {}
+                return '';
+            }
+
+            function normalizeUrl(urlStr) {
+                try {
+                    var u = new URL(urlStr, location.href);
+                    var host = u.hostname.toLowerCase().replace(/^www\./, '');
+                    var path = u.pathname.replace(/\/+$/, '') || '/';
+                    return u.protocol + '//' + host + path + u.search;
+                } catch (_) {
+                    return (urlStr || '').split('#')[0].replace(/\/+$/, '').toLowerCase();
+                }
+            }
+
+            function urlsMatch(a, b) {
+                if (!a || !b) return false;
+                var na = normalizeUrl(a);
+                var nb = normalizeUrl(b);
+                if (na === nb) return true;
+                var ba = na.split('?')[0];
+                var bb = nb.split('?')[0];
+                return ba === bb && (na.indexOf(nb) === 0 || nb.indexOf(na) === 0);
+            }
+
+            function isSameSiteUrl(urlStr) {
+                try {
+                    var u = new URL(urlStr, location.href);
+                    var h1 = u.hostname.toLowerCase().replace(/^www\./, '');
+                    var h2 = location.hostname.toLowerCase().replace(/^www\./, '');
+                    if (h1 === h2) return true;
+                    var p1 = h1.split('.');
+                    var p2 = h2.split('.');
+                    if (p1.length >= 2 && p2.length >= 2) {
+                        return p1.slice(-2).join('.') === p2.slice(-2).join('.');
+                    }
+                } catch (_) {}
+                return false;
+            }
+
+            function isOverlayTrapNode(node) {
+                if (!node || node.nodeType !== 1) return false;
+                if (node === document.body || node === document.documentElement) return false;
+                try {
+                    var st = window.getComputedStyle(node);
+                    var op = parseFloat(st.opacity || '1');
+                    if (op < 0.08 || st.visibility === 'hidden' || st.display === 'none') {
+                        return true;
+                    }
+                    var rect = node.getBoundingClientRect();
+                    var posOverlay = (st.position === 'fixed' || st.position === 'absolute');
+                    if (posOverlay && rect.width >= (window.innerWidth * 0.82) && rect.height >= (window.innerHeight * 0.65)) {
+                        var hasText = ((node.innerText || '').trim().length > 0);
+                        var hasContent = !!node.querySelector('img,video,svg,input,button,canvas,textarea,select');
+                        if (!hasText && !hasContent) return true;
+                    }
+                } catch (_) {}
+                return false;
+            }
+
+            function hasTrapAncestor(el) {
+                var cur = el;
+                for (var i = 0; i < 4 && cur && cur !== document.body && cur !== documentElement; i++) {
+                    if (isOverlayTrapNode(cur)) return true;
+                    cur = cur.parentElement;
+                }
+                return false;
+            }
+
+            function getRecentTap() {
+                var t = window.__aaLastTap;
+                if (!t || (Date.now() - t.at) > TAP_WINDOW_MS) return null;
+                return t;
+            }
+
+            function notifyHidden(hiddenUrl, mainUrl) {
+                if (!hiddenUrl) return;
+                if (window.AABrowseBridge && window.AABrowseBridge.onHiddenLinkDetected) {
+                    window.AABrowseBridge.onHiddenLinkDetected(hiddenUrl, mainUrl || '');
+                }
+            }
+
+            function captureTap(e) {
+                var raw = e && e.target;
+                var el = (raw && raw.nodeType === 1) ? raw : (raw && raw.parentElement ? raw.parentElement : null);
+                if (!el) return;
+
+                var anchor = el.closest ? el.closest('a[href]') : null;
+                var trap = hasTrapAncestor(el) || (anchor ? hasTrapAncestor(anchor) : false);
+                var mainUrl = '';
+                var anchorEl = null;
+
+                if (!trap && anchor) {
+                    var rawHref = (anchor.getAttribute('href') || '').trim();
+                    var resolved = resolveHttpUrl(anchor.href || rawHref);
+                    if (resolved && rawHref !== '#' && !/^javascript:/i.test(rawHref)) {
+                        mainUrl = resolved;
+                        anchorEl = anchor;
+                    }
+                } else if (!trap) {
+                    var submitBtn = el.closest ? el.closest('button[type="submit"], input[type="submit"], button:not([type])') : null;
+                    if (submitBtn && submitBtn.form && submitBtn.form.action) {
+                        var actionUrl = resolveHttpUrl(submitBtn.form.action);
+                        if (actionUrl) mainUrl = actionUrl;
+                    }
+                }
+
+                window.__aaLastTap = {
+                    mainUrl: mainUrl,
+                    isTrap: trap,
+                    anchorEl: anchorEl,
+                    at: Date.now()
+                };
+                if (window.AABrowseBridge && window.AABrowseBridge.onTapTargetCaptured) {
+                    window.AABrowseBridge.onTapTargetCaptured(mainUrl, trap);
+                }
+            }
+
+            ['pointerdown', 'touchstart', 'mousedown'].forEach(function(ev) {
+                window.addEventListener(ev, captureTap, true);
+            });
+
+            window.addEventListener('click', function(e) {
+                var raw = e && e.target;
+                var el = (raw && raw.nodeType === 1) ? raw : (raw && raw.parentElement ? raw.parentElement : null);
+                if (!el) return;
+                var anchor = el.closest ? el.closest('a[href]') : null;
+                var tap = getRecentTap();
+
+                if (anchor) {
+                    var curHref = resolveHttpUrl(anchor.href || anchor.getAttribute('href'));
+                    if ((hasTrapAncestor(el) || hasTrapAncestor(anchor)) && curHref) {
+                        e.preventDefault();
+                        e.stopImmediatePropagation();
+                        notifyHidden(curHref, '');
+                        return;
+                    }
+                    if (tap && tap.anchorEl === anchor && tap.mainUrl && curHref && !urlsMatch(curHref, tap.mainUrl)) {
+                        e.preventDefault();
+                        e.stopImmediatePropagation();
+                        notifyHidden(curHref, tap.mainUrl);
+                        return;
+                    }
+                }
+            }, true);
+
+            var origOpen = window.open;
+            window.open = function(url, target, features) {
+                var tap = getRecentTap();
+                var mainUrl = (tap && !tap.isTrap) ? tap.mainUrl : '';
+                var rawStr = (url === undefined || url === null) ? '' : String(url).trim();
+
+                if (!rawStr || rawStr === 'about:blank') {
+                    var reported = false;
+                    var reportPopunder = function(val) {
+                        if (reported || !val) return;
+                        var res = resolveHttpUrl(String(val));
+                        if (res && (!tap || tap.isTrap || !mainUrl || !urlsMatch(res, mainUrl))) {
+                            reported = true;
+                            notifyHidden(res, mainUrl);
+                        }
+                    };
+                    var fakeLoc = {
+                        get href() { return 'about:blank'; },
+                        set href(v) { reportPopunder(v); },
+                        assign: function(v) { reportPopunder(v); },
+                        replace: function(v) { reportPopunder(v); }
+                    };
+                    return {
+                        closed: false,
+                        opener: window,
+                        focus: function() {},
+                        blur: function() {},
+                        close: function() {},
+                        get location() { return fakeLoc; },
+                        set location(v) { reportPopunder(v); },
+                        document: { open: function() {}, write: function() {}, close: function() {}, location: fakeLoc }
+                    };
+                }
+
+                var resolved = resolveHttpUrl(rawStr);
+                if (resolved) {
+                    if (tap && !tap.isTrap && mainUrl && urlsMatch(resolved, mainUrl)) {
+                        return origOpen.apply(window, arguments);
+                    }
+                    notifyHidden(resolved, mainUrl);
+                    return null;
+                }
+                return origOpen.apply(window, arguments);
+            };
+
+            var origAnchorClick = HTMLAnchorElement.prototype.click;
+            HTMLAnchorElement.prototype.click = function() {
+                var resolved = resolveHttpUrl(this.href || this.getAttribute('href'));
+                if (resolved) {
+                    var tap = getRecentTap();
+                    var mainUrl = (tap && !tap.isTrap) ? tap.mainUrl : '';
+                    var isExplicitDownload = this.hasAttribute('download') && isSameSiteUrl(resolved);
+                    var matchesUserTap = tap && !tap.isTrap &&
+                        (this === tap.anchorEl || (mainUrl && urlsMatch(resolved, mainUrl)));
+                    if (!isExplicitDownload && (!matchesUserTap || isOverlayTrapNode(this))) {
+                        notifyHidden(resolved, mainUrl);
+                        return;
+                    }
+                }
+                return origAnchorClick.apply(this, arguments);
+            };
+        } catch (_) {}
+    })();
+""".trimIndent()
+
 

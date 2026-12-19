@@ -60,6 +60,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 sealed interface WebViewCommand {
     data class LoadUrl(val tabId: String, val url: String) : WebViewCommand
+    data class LoadUrlBypassHiddenGuard(val tabId: String, val url: String) : WebViewCommand
     data class GoBack(val tabId: String) : WebViewCommand
     data class GoForward(val tabId: String) : WebViewCommand
     data class Reload(val tabId: String) : WebViewCommand
@@ -398,6 +399,29 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
         if (resolved != HOME_URL) {
             _webViewCommands.tryEmit(WebViewCommand.LoadUrl(newTab.id, resolved))
+        }
+        persistTabs()
+    }
+
+    fun openBypassedUrlInTab(tabId: String, url: String) {
+        val rawResolved = resolveInputToUrl(url, settings.value.searchEngine)
+        val existingTab = _tabs.value.firstOrNull { it.id == tabId } ?: return
+        val effectiveDesktop = effectiveDesktopModeFor(rawResolved, existingTab.isDesktopMode)
+        val resolved = rewriteUrlForDesktopMode(rawResolved, effectiveDesktop)
+        updateTab(tabId) {
+            it.copy(
+                url = resolved,
+                title = if (resolved == HOME_URL) "New Tab" else it.title,
+                isDesktopMode = effectiveDesktop,
+                isLoading = resolved != HOME_URL,
+                progress = if (resolved == HOME_URL) 0 else 10,
+                hasRenderCrash = false,
+                isElementPickerActive = false,
+                lastAccessedAt = System.currentTimeMillis()
+            )
+        }
+        if (resolved != HOME_URL) {
+            _webViewCommands.tryEmit(WebViewCommand.LoadUrlBypassHiddenGuard(tabId, resolved))
         }
         persistTabs()
     }

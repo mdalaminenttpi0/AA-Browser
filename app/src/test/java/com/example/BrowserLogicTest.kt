@@ -733,4 +733,119 @@ class BrowserLogicTest {
         assertEquals(2, pptHits[0].slideNumber)
         assertEquals(3, pptHits[0].matchCount)
     }
+
+    @Test
+    fun hiddenLinkGuard_allowsVisibleMatchingLinksAndBlocksHiddenHijacks() {
+        val guard = com.example.browser.HiddenLinkGuard
+        val now = 1_000_000L
+
+        // 1. Matching visible <a href> click should navigate without prompt
+        val visibleTap = com.example.browser.TapTargetSnapshot(
+            mainUrl = "https://www.example.com/movies/123/",
+            isTrap = false,
+            capturedAtMs = now - 150L
+        )
+        val allowVisible = guard.evaluateHiddenNavigation(
+            targetUrl = "https://example.com/movies/123",
+            currentPageUrl = "https://example.com/",
+            isForMainFrame = true,
+            isRedirect = false,
+            hasGesture = true,
+            isBypassedDirectLoad = false,
+            tapSnapshot = visibleTap,
+            nowMs = now
+        )
+        assertFalse(allowVisible.intercept)
+
+        // 2. Link hijack: user tapped mainUrl, but a different hiddenUrl tries to navigate
+        val hijackedLink = guard.evaluateHiddenNavigation(
+            targetUrl = "https://promo-tracker.biz/popunder?id=9",
+            currentPageUrl = "https://example.com/",
+            isForMainFrame = true,
+            isRedirect = false,
+            hasGesture = true,
+            isBypassedDirectLoad = false,
+            tapSnapshot = visibleTap,
+            nowMs = now
+        )
+        assertTrue(hijackedLink.intercept)
+        assertEquals("https://promo-tracker.biz/popunder?id=9", hijackedLink.hiddenUrl)
+        assertEquals("https://www.example.com/movies/123/", hijackedLink.mainUrl)
+
+        // 3. Invisible / fullscreen overlay trap click should intercept with null mainUrl
+        val trapTap = com.example.browser.TapTargetSnapshot(
+            mainUrl = null,
+            isTrap = true,
+            capturedAtMs = now - 80L
+        )
+        val trapResult = guard.evaluateHiddenNavigation(
+            targetUrl = "https://ad-redirect.net/offer",
+            currentPageUrl = "https://example.com/watch",
+            isForMainFrame = true,
+            isRedirect = false,
+            hasGesture = true,
+            isBypassedDirectLoad = false,
+            tapSnapshot = trapTap,
+            nowMs = now
+        )
+        assertTrue(trapResult.intercept)
+        assertNull(trapResult.mainUrl)
+
+        // 4. Tapping empty page / non-link area triggering external domain should intercept,
+        // while same-site route navigation remains allowed
+        val nonLinkTap = com.example.browser.TapTargetSnapshot(
+            mainUrl = null,
+            isTrap = false,
+            capturedAtMs = now - 120L
+        )
+        val externalFromPageTap = guard.evaluateHiddenNavigation(
+            targetUrl = "https://unrelated-ads.org/click",
+            currentPageUrl = "https://sub.example.co.uk/home",
+            isForMainFrame = true,
+            isRedirect = false,
+            hasGesture = true,
+            isBypassedDirectLoad = false,
+            tapSnapshot = nonLinkTap,
+            nowMs = now
+        )
+        assertTrue(externalFromPageTap.intercept)
+        assertNull(externalFromPageTap.mainUrl)
+
+        val sameSiteFromCardTap = guard.evaluateHiddenNavigation(
+            targetUrl = "https://shop.example.co.uk/item/5",
+            currentPageUrl = "https://www.example.co.uk/home",
+            isForMainFrame = true,
+            isRedirect = false,
+            hasGesture = true,
+            isBypassedDirectLoad = false,
+            tapSnapshot = nonLinkTap,
+            nowMs = now
+        )
+        assertFalse(sameSiteFromCardTap.intercept)
+
+        // 5. Redirects, direct bypassed loads, and Cloudflare challenge pages are exempted
+        val cloudflareExempt = guard.evaluateHiddenNavigation(
+            targetUrl = "https://challenges.cloudflare.com/turnstile/v0/api.js",
+            currentPageUrl = "https://example.com/",
+            isForMainFrame = true,
+            isRedirect = false,
+            hasGesture = true,
+            isBypassedDirectLoad = false,
+            tapSnapshot = nonLinkTap,
+            nowMs = now
+        )
+        assertFalse(cloudflareExempt.intercept)
+
+        val bypassedMainLoad = guard.evaluateHiddenNavigation(
+            targetUrl = "https://promo-tracker.biz/popunder",
+            currentPageUrl = "https://example.com/",
+            isForMainFrame = true,
+            isRedirect = false,
+            hasGesture = false,
+            isBypassedDirectLoad = true,
+            tapSnapshot = visibleTap,
+            nowMs = now
+        )
+        assertFalse(bypassedMainLoad.intercept)
+    }
 }
