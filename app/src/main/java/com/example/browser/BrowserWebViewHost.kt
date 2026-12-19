@@ -18,6 +18,7 @@ import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -684,6 +685,7 @@ fun BrowserWebViewHost(
     onInstallCrxUrl: (String) -> Unit,
     onOpenUrlInNewTab: (String) -> Unit,
     onHiddenLinkRequested: (tabId: String, hiddenUrl: String, mainUrl: String?) -> Unit = { _, _, _ -> },
+    onPageLoadError: (tabId: String, error: WebLoadError) -> Unit = { _, _ -> },
     onFindMatchesUpdated: (Int, Int) -> Unit,
     onLongPressLink: (LinkContextAction) -> Unit,
     onElementPicked: (String, String, String) -> Unit,
@@ -713,6 +715,7 @@ fun BrowserWebViewHost(
     val latestIsHostedActive by rememberUpdatedState(isHostedActive)
     val latestOnOpenUrlInNewTab by rememberUpdatedState(onOpenUrlInNewTab)
     val latestOnHiddenLinkRequested by rememberUpdatedState(onHiddenLinkRequested)
+    val latestOnPageLoadError by rememberUpdatedState(onPageLoadError)
 
     var pullFraction by remember(activeTab.id) { mutableFloatStateOf(0f) }
     var pullRefreshing by remember(activeTab.id) { mutableStateOf(false) }
@@ -878,12 +881,27 @@ fun BrowserWebViewHost(
                                 return ChromeExtensionEngine.interceptExtensionAssetRequest(ext, reqUrl)
                             }
 
-                            if (request.isForMainFrame) return null
-                            if (isCloudflareVerificationUrl(reqUrl)) {
-                                return super.shouldInterceptRequest(view, request)
+                            val currentSettings = latestSettings
+                            if (request.isForMainFrame) {
+                                if (DohHttpTransport.shouldInterceptWithDoh(
+                                        dnsProvider = currentSettings.dnsProvider,
+                                        host = request.url?.host,
+                                        method = request.method,
+                                        requestHeaders = request.requestHeaders
+                                    )
+                                ) {
+                                    DohHttpTransport.fetchForWebView(
+                                        url = reqUrl,
+                                        method = request.method ?: "GET",
+                                        requestHeaders = request.requestHeaders,
+                                        dnsProvider = currentSettings.dnsProvider,
+                                        customDnsUrl = currentSettings.customDnsUrl
+                                    )?.let { return it }
+                                }
+                                return null
                             }
 
-                            val currentSettings = latestSettings
+                            val isCfSub = isCloudflareVerificationUrl(reqUrl)
                             val pageHost = runCatching {
                                 Uri.parse(latestTab.url).host?.lowercase()?.removePrefix("www.")
                             }.getOrNull()
@@ -893,43 +911,61 @@ fun BrowserWebViewHost(
                             val allowlisted = currentSettings.allowlistedHosts +
                                 if (siteOverride?.allowAds == true) setOf(pageHost) else emptySet()
 
-                            val blockReason = adBlockEngine.shouldBlock(
-                                requestUrl = reqUrl,
-                                pageHost = pageHost,
-                                adBlockEnabled = currentSettings.adBlockEnabled,
-                                allowlistedHosts = allowlisted,
-                                customRules = latestCustomRules,
-                                extraBlockedPatterns = latestExtDnrPatterns
-                            )
-                            if (blockReason != null) {
-                                val reqHost = request.url?.host ?: reqUrl
-                                wv.post {
-                                    onRequestBlocked(
-                                        tab.id,
-                                        BlockedRequestLog(
-                                            host = reqHost,
-                                            url = reqUrl,
-                                            reason = blockReason
-                                        )
-                                    )
-                                }
-                                val originHeader = request.requestHeaders?.entries
-                                    ?.firstOrNull { it.key.equals("Origin", ignoreCase = true) }
-                                    ?.value
-                                return adBlockEngine.createEmptyResponse(reqUrl, originHeader)
-                            }
-
-                            if (currentSettings.captureMediaEnabled) {
-                                val normalizedUrl = normalizeCapturedResourceUrl(reqUrl)
-                                if (seenCapturedUrls.size < 160 && seenCapturedUrls.add(normalizedUrl)) {
-                                    val category = classifyResourceUrl(normalizedUrl)
+                            if (!isCfSub) {
+                                val blockReason = adBlockEngine.shouldBlock(
+                                    requestUrl = reqUrl,
+                                    pageHost = pageHost,
+                                    adBlockEnabled = currentSettings.adBlockEnabled,
+                                    allowlistedHosts = allowlisted,
+                                    customRules = latestCustomRules,
+                                    extraBlockedPatterns = latestExtDnrPatterns
+                                )
+                                if (blockReason != null) {
+                                    val reqHost = request.url?.host ?: reqUrl
                                     wv.post {
-                                        onResourceCaptured(
+                                        onRequestBlocked(
                                             tab.id,
-                                            CapturedResource(url = normalizedUrl, category = category)
+                                            BlockedRequestLog(
+                                                host = reqHost,
+                                                url = reqUrl,
+                                                reason = blockReason
+                                            )
                                         )
                                     }
+                                    val originHeader = request.requestHeaders?.entries
+                                        ?.firstOrNull { it.key.equals("Origin", ignoreCase = true) }
+                                        ?.value
+                                    return adBlockEngine.createEmptyResponse(reqUrl, originHeader)
                                 }
+
+                                if (currentSettings.captureMediaEnabled) {
+                                    val normalizedUrl = normalizeCapturedResourceUrl(reqUrl)
+                                    if (seenCapturedUrls.size < 160 && seenCapturedUrls.add(normalizedUrl)) {
+                                        val category = classifyResourceUrl(normalizedUrl)
+                                        wv.post {
+                                            onResourceCaptured(
+                                                tab.id,
+                                                CapturedResource(url = normalizedUrl, category = category)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (DohHttpTransport.shouldInterceptWithDoh(
+                                    dnsProvider = currentSettings.dnsProvider,
+                                    host = request.url?.host,
+                                    method = request.method,
+                                    requestHeaders = request.requestHeaders
+                                )
+                            ) {
+                                DohHttpTransport.fetchForWebView(
+                                    url = reqUrl,
+                                    method = request.method ?: "GET",
+                                    requestHeaders = request.requestHeaders,
+                                    dnsProvider = currentSettings.dnsProvider,
+                                    customDnsUrl = currentSettings.customDnsUrl
+                                )?.let { return it }
                             }
                             return super.shouldInterceptRequest(view, request)
                         }
@@ -993,7 +1029,7 @@ fun BrowserWebViewHost(
 
                         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                             val safeUrl = url ?: return
-                            if (safeUrl == "about:blank") return
+                            if (safeUrl == "about:blank" || safeUrl.startsWith("chrome-error://")) return
                             seenCapturedUrls.clear()
                             pool.clearTapSnapshot(tab.id)
                             view?.keepScreenOn = false
@@ -1041,8 +1077,11 @@ fun BrowserWebViewHost(
 
                         override fun onPageFinished(view: WebView?, url: String?) {
                             val safeUrl = url ?: return
-                            if (safeUrl == "about:blank") return
-                            val isCloudflarePage = isCloudflareVerificationUrl(safeUrl)
+                            if (safeUrl == "about:blank" || safeUrl.startsWith("chrome-error://")) return
+                            val pageTitle = view?.title.orEmpty()
+                            val isCloudflarePage = isCloudflareVerificationUrl(safeUrl) ||
+                                pageTitle.contains("Just a moment", ignoreCase = true) ||
+                                pageTitle.contains("Attention Required", ignoreCase = true)
                             val currentSettings = latestSettings
                             val pageHost = runCatching {
                                 Uri.parse(safeUrl).host?.lowercase()?.removePrefix("www.")
@@ -1134,6 +1173,37 @@ fun BrowserWebViewHost(
                                 view?.canGoBack() == true,
                                 view?.canGoForward() == true
                             )
+                        }
+
+                        override fun onReceivedError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            error: WebResourceError?
+                        ) {
+                            if (request?.isForMainFrame != true) return
+                            val rawDesc = error?.description?.toString()?.trim().orEmpty()
+                            val code = error?.errorCode ?: ERROR_UNKNOWN
+                            if (rawDesc.equals("net::ERR_ABORTED", ignoreCase = true)) return
+                            val failingUrl = request.url?.toString() ?: latestTab.url
+                            val friendlyDesc = when {
+                                rawDesc.isNotBlank() -> rawDesc
+                                code == ERROR_TIMEOUT -> "net::ERR_TIMED_OUT"
+                                code == ERROR_HOST_LOOKUP -> "net::ERR_NAME_NOT_RESOLVED"
+                                code == ERROR_CONNECT -> "net::ERR_CONNECTION_FAILED"
+                                code == ERROR_IO -> "net::ERR_CONNECTION_RESET"
+                                code == ERROR_REDIRECT_LOOP -> "net::ERR_TOO_MANY_REDIRECTS"
+                                else -> "net::ERR_FAILED ($code)"
+                            }
+                            wv.post {
+                                latestOnPageLoadError(
+                                    tab.id,
+                                    WebLoadError(
+                                        errorCode = code,
+                                        description = friendlyDesc,
+                                        failingUrl = failingUrl
+                                    )
+                                )
+                            }
                         }
 
                         @RequiresApi(Build.VERSION_CODES.O)
@@ -1405,7 +1475,8 @@ private fun applyWebSettingsIfChanged(
 
     val ws = webView.settings
     ws.javaScriptEnabled = desired.javaScriptEnabled
-    ws.domStorageEnabled = !desired.isIncognito
+    ws.domStorageEnabled = true
+    ws.databaseEnabled = true
     ws.textZoom = desired.textZoom
     ws.builtInZoomControls = true
     ws.displayZoomControls = false
@@ -1645,7 +1716,10 @@ fun executeWebViewCommand(
                     pool.setAppliedConfig(cmd.tabId, prev.copy(isDesktopMode = cmd.desktopMode))
                 }
                 val currentUrl = wv.url.orEmpty()
-                if (cmd.targetUrl.isNotBlank() && cmd.targetUrl != HOME_URL && cmd.targetUrl != currentUrl) {
+                if (cmd.targetUrl.isNotBlank() &&
+                    cmd.targetUrl != HOME_URL &&
+                    (cmd.targetUrl != currentUrl || currentUrl.startsWith("chrome-error://"))
+                ) {
                     pool.markDirectLoadUrl(cmd.tabId, cmd.targetUrl)
                     wv.loadUrl(cmd.targetUrl)
                 } else {
@@ -1687,13 +1761,22 @@ internal fun buildBrowserUserAgents(defaultUa: String): BrowserUserAgents {
 
 internal fun isCloudflareVerificationUrl(url: String): Boolean {
     val lower = url.lowercase()
-    return lower.contains("://challenges.cloudflare.com") || lower.contains("/cdn-cgi/")
+    return lower.contains("://challenges.cloudflare.com") ||
+        lower.contains("/cdn-cgi/") ||
+        lower.contains("__cf_chl_")
 }
 
 private val DESKTOP_MODE_JS = """
     (function() {
         try {
-            if (location.hostname === 'challenges.cloudflare.com' || location.pathname.indexOf('/cdn-cgi/') === 0) {
+            if (location.hostname === 'challenges.cloudflare.com' ||
+                location.pathname.indexOf('/cdn-cgi/') === 0 ||
+                location.search.indexOf('__cf_chl_') !== -1 ||
+                !!window._cf_chl_opt ||
+                !!document.getElementById('challenge-form') ||
+                !!document.getElementById('cf-turnstile') ||
+                (document.title && document.title.indexOf('Just a moment') !== -1)
+            ) {
                 return;
             }
             window.__aaDesktopMode = true;
@@ -1927,51 +2010,59 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
                 }, true);
             });
             try {
+                var isCfPage = function() {
+                    return location.hostname === 'challenges.cloudflare.com' ||
+                        location.pathname.indexOf('/cdn-cgi/') === 0 ||
+                        location.search.indexOf('__cf_chl_') !== -1 ||
+                        !!window._cf_chl_opt ||
+                        !!document.getElementById('challenge-form') ||
+                        !!document.getElementById('cf-turnstile');
+                };
                 var origHidden = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
                 var origVis = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState');
                 var origHasFocus = Document.prototype.hasFocus;
                 Object.defineProperty(document, 'hidden', {
                     configurable: true,
                     get: function() {
-                        if (window.__aaBgPlay) return false;
+                        if (window.__aaBgPlay && !isCfPage()) return false;
                         return origHidden && origHidden.get ? origHidden.get.call(document) : false;
                     }
                 });
                 Object.defineProperty(document, 'webkitHidden', {
                     configurable: true,
                     get: function() {
-                        if (window.__aaBgPlay) return false;
+                        if (window.__aaBgPlay && !isCfPage()) return false;
                         return origHidden && origHidden.get ? origHidden.get.call(document) : false;
                     }
                 });
                 Object.defineProperty(document, 'visibilityState', {
                     configurable: true,
                     get: function() {
-                        if (window.__aaBgPlay) return 'visible';
+                        if (window.__aaBgPlay && !isCfPage()) return 'visible';
                         return origVis && origVis.get ? origVis.get.call(document) : 'visible';
                     }
                 });
                 Object.defineProperty(document, 'webkitVisibilityState', {
                     configurable: true,
                     get: function() {
-                        if (window.__aaBgPlay) return 'visible';
+                        if (window.__aaBgPlay && !isCfPage()) return 'visible';
                         return origVis && origVis.get ? origVis.get.call(document) : 'visible';
                     }
                 });
                 document.hasFocus = function() {
-                    if (window.__aaBgPlay) return true;
+                    if (window.__aaBgPlay && !isCfPage()) return true;
                     return origHasFocus ? origHasFocus.call(document) : true;
                 };
             } catch (_) {}
 
             ['visibilitychange', 'webkitvisibilitychange', 'pagehide', 'freeze'].forEach(function(ev) {
                 document.addEventListener(ev, function(e) {
-                    if (window.__aaBgPlay) {
+                    if (window.__aaBgPlay && !window._cf_chl_opt && !document.getElementById('cf-turnstile')) {
                         e.stopImmediatePropagation();
                     }
                 }, true);
                 window.addEventListener(ev, function(e) {
-                    if (window.__aaBgPlay) {
+                    if (window.__aaBgPlay && !window._cf_chl_opt && !document.getElementById('cf-turnstile')) {
                         e.stopImmediatePropagation();
                     }
                 }, true);
@@ -2316,7 +2407,16 @@ private val YOUTUBE_COMPAT_JS = """
 private val HIDDEN_LINK_GUARD_JS = """
     (function() {
         try {
-            if (location.hostname === 'challenges.cloudflare.com' || location.pathname.indexOf('/cdn-cgi/') === 0) {
+            function isCfChallengeNow() {
+                return location.hostname === 'challenges.cloudflare.com' ||
+                    location.pathname.indexOf('/cdn-cgi/') === 0 ||
+                    location.search.indexOf('__cf_chl_') !== -1 ||
+                    !!window._cf_chl_opt ||
+                    !!document.getElementById('challenge-form') ||
+                    !!document.getElementById('cf-turnstile') ||
+                    (document.title && document.title.indexOf('Just a moment') !== -1);
+            }
+            if (isCfChallengeNow()) {
                 return;
             }
             if (window.__aaHiddenGuardHooked) return;
@@ -2415,6 +2515,7 @@ private val HIDDEN_LINK_GUARD_JS = """
             }
 
             function captureTap(e) {
+                if (isCfChallengeNow()) return;
                 var raw = e && e.target;
                 var el = (raw && raw.nodeType === 1) ? raw : (raw && raw.parentElement ? raw.parentElement : null);
                 if (!el) return;
@@ -2455,6 +2556,7 @@ private val HIDDEN_LINK_GUARD_JS = """
             });
 
             window.addEventListener('click', function(e) {
+                if (isCfChallengeNow()) return;
                 var raw = e && e.target;
                 var el = (raw && raw.nodeType === 1) ? raw : (raw && raw.parentElement ? raw.parentElement : null);
                 if (!el) return;
@@ -2480,6 +2582,7 @@ private val HIDDEN_LINK_GUARD_JS = """
 
             var origOpen = window.open;
             window.open = function(url, target, features) {
+                if (isCfChallengeNow()) return origOpen.apply(window, arguments);
                 var tap = getRecentTap();
                 var mainUrl = (tap && !tap.isTrap) ? tap.mainUrl : '';
                 var rawStr = (url === undefined || url === null) ? '' : String(url).trim();
@@ -2525,6 +2628,7 @@ private val HIDDEN_LINK_GUARD_JS = """
 
             var origAnchorClick = HTMLAnchorElement.prototype.click;
             HTMLAnchorElement.prototype.click = function() {
+                if (isCfChallengeNow()) return origAnchorClick.apply(this, arguments);
                 var resolved = resolveHttpUrl(this.href || this.getAttribute('href'));
                 if (resolved) {
                     var tap = getRecentTap();

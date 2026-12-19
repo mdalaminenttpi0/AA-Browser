@@ -121,6 +121,8 @@ class AdBlockEngine {
             reqHost == "cloudflare.com" ||
             reqHost.endsWith(".cloudflare.com") ||
             reqHost == "cloudflareinsights.com" ||
+            reqHost == "cloudflare-dns.com" ||
+            reqHost == "one.one.one.one" ||
             parts.path.startsWith("/cdn-cgi/", ignoreCase = true)
         ) {
             return null

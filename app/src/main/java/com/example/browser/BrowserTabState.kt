@@ -55,6 +55,12 @@ data class ReaderArticle(
     val paragraphs: List<String>
 )
 
+data class WebLoadError(
+    val errorCode: Int,
+    val description: String,
+    val failingUrl: String
+)
+
 data class BrowserTab(
     val id: String = UUID.randomUUID().toString(),
     val url: String = HOME_URL,
@@ -70,6 +76,7 @@ data class BrowserTab(
     val capturedResources: List<CapturedResource> = emptyList(),
     val favicon: Bitmap? = null,
     val hasRenderCrash: Boolean = false,
+    val webError: WebLoadError? = null,
     val isElementPickerActive: Boolean = false,
     val isMuted: Boolean = false,
     val lastAccessedAt: Long = System.currentTimeMillis()

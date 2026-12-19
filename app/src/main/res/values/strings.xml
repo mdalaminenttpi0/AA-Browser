@@ -37,4 +37,11 @@
     <string name="hidden_link_yes_open_new_tab">Yes, New Tab</string>
     <string name="hidden_link_no_open_main">No, Open Main</string>
     <string name="hidden_link_no_block">No, Block</string>
+    <string name="web_error_title">Connection Failed</string>
+    <string name="web_error_subtitle">The page timed out or was blocked by your network. Try retrying with Cloudflare 1.1.1.1 DNS (IPv4) or switching modes.</string>
+    <string name="web_error_retry">Retry</string>
+    <string name="web_error_retry_doh">Retry with 1.1.1.1 DNS (IPv4)</string>
+    <string name="web_error_switch_mobile">Switch to Mobile Mode</string>
+    <string name="web_error_switch_desktop">Switch to Desktop Mode</string>
+    <string name="web_error_open_external">Open in External Browser</string>
 </resources>

@@ -47,18 +47,27 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Login
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DesktopWindows
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.HideImage
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -95,6 +104,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -132,6 +142,7 @@ import com.example.ui.components.ExtensionPopupSheet
 import com.example.ui.components.FindInPageBar
 import com.example.ui.components.GrabberAndResourcesSheet
 import com.example.ui.components.ImportCookiesDialog
+import com.example.ui.components.LAUNCH_INTRO_EXIT_FADE_MS
 import com.example.ui.components.LaunchIntroOverlay
 import com.example.ui.components.LocalIconEffectPhase
 import com.example.ui.components.OmniboxSuggestionOverlay
@@ -432,9 +443,9 @@ fun AABrowseApp(
         CompositionLocalProvider(LocalIconEffectPhase provides sharedIconEffectPhase) {
         val isDarkTheme = LocalBrowserColors.current.isDark
 
-        // Handle hardware back while launch intro video is playing
+        // Consume hardware back while the 3-second launch intro animation is playing (no skip)
         BackHandler(enabled = showLaunchIntro && !isInPictureInPictureMode) {
-            onLaunchIntroFinished()
+            // Intentionally blocked so the 3-second intro cannot be skipped
         }
 
         // Handle hardware back when HTML5 fullscreen video is showing
@@ -1005,11 +1016,164 @@ fun AABrowseApp(
                                                 onRenderProcessCrashed = { crashedTabId ->
                                                     viewModel.recoverFromRendererCrash(crashedTabId)
                                                 },
+                                                onPageLoadError = viewModel::onPageLoadError,
                                                 onPullToRefresh = {
                                                     viewModel.reloadPage()
                                                 },
                                                 isHostedActive = visibleWebTabId == activeTab.id
                                             )
+
+                                            activeTab.webError?.let { loadErr ->
+                                                Surface(
+                                                    color = MaterialTheme.colorScheme.background,
+                                                    modifier = Modifier
+                                                        .fillMaxSize()
+                                                        .testTag("web_error_recovery_card")
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .fillMaxSize()
+                                                            .verticalScroll(rememberScrollState())
+                                                            .padding(24.dp),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        Surface(
+                                                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                                            shape = MaterialTheme.shapes.extraLarge,
+                                                            tonalElevation = 2.dp,
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .widthIn(max = 460.dp)
+                                                        ) {
+                                                            Column(
+                                                                modifier = Modifier.padding(24.dp),
+                                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                                                            ) {
+                                                                Surface(
+                                                                    color = MaterialTheme.colorScheme.errorContainer,
+                                                                    shape = MaterialTheme.shapes.large
+                                                                ) {
+                                                                    Icon(
+                                                                        imageVector = Icons.Rounded.WifiOff,
+                                                                        contentDescription = null,
+                                                                        tint = MaterialTheme.colorScheme.onErrorContainer,
+                                                                        modifier = Modifier
+                                                                            .padding(14.dp)
+                                                                            .size(32.dp)
+                                                                    )
+                                                                }
+                                                                Text(
+                                                                    text = stringResource(R.string.web_error_title),
+                                                                    style = MaterialTheme.typography.titleLarge,
+                                                                    fontWeight = FontWeight.Bold,
+                                                                    textAlign = TextAlign.Center
+                                                                )
+                                                                Surface(
+                                                                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f),
+                                                                    shape = MaterialTheme.shapes.small
+                                                                ) {
+                                                                    Text(
+                                                                        text = loadErr.description,
+                                                                        style = MaterialTheme.typography.labelMedium,
+                                                                        fontWeight = FontWeight.SemiBold,
+                                                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                                                    )
+                                                                }
+                                                                Text(
+                                                                    text = loadErr.failingUrl,
+                                                                    style = MaterialTheme.typography.bodySmall,
+                                                                    color = MaterialTheme.colorScheme.primary,
+                                                                    maxLines = 2,
+                                                                    overflow = TextOverflow.Ellipsis,
+                                                                    textAlign = TextAlign.Center
+                                                                )
+                                                                Text(
+                                                                    text = stringResource(R.string.web_error_subtitle),
+                                                                    style = MaterialTheme.typography.bodyMedium,
+                                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                                    textAlign = TextAlign.Center
+                                                                )
+                                                                Spacer(Modifier.height(4.dp))
+                                                                Button(
+                                                                    onClick = { viewModel.retryWithCloudflareDoh(activeTab.id) },
+                                                                    modifier = Modifier
+                                                                        .fillMaxWidth()
+                                                                        .heightIn(min = 48.dp)
+                                                                        .testTag("web_error_doh_retry_button")
+                                                                ) {
+                                                                    Icon(
+                                                                        imageVector = Icons.Rounded.Dns,
+                                                                        contentDescription = null,
+                                                                        modifier = Modifier.size(18.dp)
+                                                                    )
+                                                                    Spacer(Modifier.size(8.dp))
+                                                                    Text(stringResource(R.string.web_error_retry_doh))
+                                                                }
+                                                                FilledTonalButton(
+                                                                    onClick = { viewModel.reloadPage() },
+                                                                    modifier = Modifier
+                                                                        .fillMaxWidth()
+                                                                        .heightIn(min = 48.dp)
+                                                                        .testTag("web_error_retry_button")
+                                                                ) {
+                                                                    Icon(
+                                                                        imageVector = Icons.Rounded.Refresh,
+                                                                        contentDescription = null,
+                                                                        modifier = Modifier.size(18.dp)
+                                                                    )
+                                                                    Spacer(Modifier.size(8.dp))
+                                                                    Text(stringResource(R.string.web_error_retry))
+                                                                }
+                                                                OutlinedButton(
+                                                                    onClick = { viewModel.toggleDesktopModeForActiveTab() },
+                                                                    modifier = Modifier
+                                                                        .fillMaxWidth()
+                                                                        .heightIn(min = 48.dp)
+                                                                        .testTag("web_error_toggle_ua_button")
+                                                                ) {
+                                                                    Icon(
+                                                                        imageVector = if (activeTab.isDesktopMode) Icons.Rounded.Smartphone else Icons.Rounded.DesktopWindows,
+                                                                        contentDescription = null,
+                                                                        modifier = Modifier.size(18.dp)
+                                                                    )
+                                                                    Spacer(Modifier.size(8.dp))
+                                                                    Text(
+                                                                        if (activeTab.isDesktopMode) {
+                                                                            stringResource(R.string.web_error_switch_mobile)
+                                                                        } else {
+                                                                            stringResource(R.string.web_error_switch_desktop)
+                                                                        }
+                                                                    )
+                                                                }
+                                                                TextButton(
+                                                                    onClick = {
+                                                                        openUrlInExternalBrowser(
+                                                                            context = context,
+                                                                            url = loadErr.failingUrl,
+                                                                            chooserTitle = "Open link in browser",
+                                                                            onMessage = viewModel::notifyMessage
+                                                                        )
+                                                                    },
+                                                                    modifier = Modifier
+                                                                        .fillMaxWidth()
+                                                                        .heightIn(min = 48.dp)
+                                                                        .testTag("web_error_external_browser_button")
+                                                                ) {
+                                                                    Icon(
+                                                                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                                                        contentDescription = null,
+                                                                        modifier = Modifier.size(18.dp)
+                                                                    )
+                                                                    Spacer(Modifier.size(8.dp))
+                                                                    Text(stringResource(R.string.web_error_open_external))
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
 
                                         OmniboxSuggestionOverlay(
@@ -1419,7 +1583,7 @@ fun AABrowseApp(
             AnimatedVisibility(
                 visible = showLaunchIntro && !isInPictureInPictureMode,
                 enter = EnterTransition.None,
-                exit = fadeOut(tween(420))
+                exit = fadeOut(tween(LAUNCH_INTRO_EXIT_FADE_MS))
             ) {
                 LaunchIntroOverlay(onFinished = onLaunchIntroFinished)
             }

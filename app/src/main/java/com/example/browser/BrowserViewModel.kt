@@ -367,6 +367,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 isLoading = resolved != HOME_URL,
                 progress = if (resolved == HOME_URL) 0 else 10,
                 hasRenderCrash = false,
+                webError = null,
                 isElementPickerActive = false,
                 blockedCount = 0,
                 blockedLogs = emptyList(),
@@ -416,6 +417,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 isLoading = resolved != HOME_URL,
                 progress = if (resolved == HOME_URL) 0 else 10,
                 hasRenderCrash = false,
+                webError = null,
                 isElementPickerActive = false,
                 lastAccessedAt = System.currentTimeMillis()
             )
@@ -572,6 +574,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 canGoBack = false,
                 canGoForward = false,
                 hasRenderCrash = false,
+                webError = null,
                 isElementPickerActive = false,
                 blockedCount = 0,
                 blockedLogs = emptyList(),
@@ -594,9 +597,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun reloadOrStop() {
         val tab = currentTab()
         if (tab.isHome) return
-        if (tab.hasRenderCrash) {
-            updateTab(tab.id) { it.copy(hasRenderCrash = false, isLoading = true, progress = 10) }
-            _webViewCommands.tryEmit(WebViewCommand.LoadUrl(tab.id, tab.url))
+        if (tab.hasRenderCrash || tab.webError != null) {
+            val targetUrl = tab.webError?.failingUrl?.takeIf { it.isNotBlank() } ?: tab.url
+            updateTab(tab.id) {
+                it.copy(hasRenderCrash = false, webError = null, isLoading = true, progress = 10)
+            }
+            _webViewCommands.tryEmit(WebViewCommand.LoadUrlBypassHiddenGuard(tab.id, targetUrl))
             return
         }
         if (tab.isLoading) {
@@ -609,29 +615,34 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun reloadPage() {
         val tab = currentTab()
         if (tab.isHome) return
-        if (tab.hasRenderCrash) {
-            updateTab(tab.id) { it.copy(hasRenderCrash = false, isLoading = true, progress = 15) }
-            _webViewCommands.tryEmit(WebViewCommand.LoadUrl(tab.id, tab.url))
+        if (tab.hasRenderCrash || tab.webError != null) {
+            val targetUrl = tab.webError?.failingUrl?.takeIf { it.isNotBlank() } ?: tab.url
+            updateTab(tab.id) {
+                it.copy(hasRenderCrash = false, webError = null, isLoading = true, progress = 15)
+            }
+            _webViewCommands.tryEmit(WebViewCommand.LoadUrlBypassHiddenGuard(tab.id, targetUrl))
         } else {
-            updateTab(tab.id) { it.copy(isLoading = true, progress = 15) }
+            updateTab(tab.id) { it.copy(webError = null, isLoading = true, progress = 15) }
             _webViewCommands.tryEmit(WebViewCommand.Reload(tab.id))
         }
     }
 
     fun toggleDesktopModeForActiveTab() {
         val tab = currentTab()
+        val baseUrl = tab.webError?.failingUrl?.takeIf { it.isNotBlank() } ?: tab.url
         val cleanHost = tab.displayHost.lowercase().removePrefix("www.")
         val existingOverride = if (tab.isHome) null else {
             siteSettings.value.firstOrNull { it.host.equals(cleanHost, ignoreCase = true) }
         }
         val currentEffective = existingOverride?.desktopMode ?: tab.isDesktopMode
         val next = !currentEffective
-        val nextUrl = if (tab.isHome) tab.url else rewriteUrlForDesktopMode(tab.url, next)
+        val nextUrl = if (tab.isHome) tab.url else rewriteUrlForDesktopMode(baseUrl, next)
 
         updateTab(tab.id) {
             it.copy(
                 isDesktopMode = next,
                 url = nextUrl,
+                webError = null,
                 isLoading = !tab.isHome,
                 progress = if (tab.isHome) 0 else 15
             )
@@ -673,6 +684,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 progress = 15,
                 canGoBack = canGoBack,
                 canGoForward = canGoForward,
+                webError = null,
                 isElementPickerActive = false,
                 blockedCount = if (urlChanged) 0 else it.blockedCount,
                 blockedLogs = if (urlChanged) emptyList() else it.blockedLogs,
@@ -680,6 +692,37 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 lastAccessedAt = System.currentTimeMillis()
             )
         }
+    }
+
+    fun onPageLoadError(tabId: String, error: WebLoadError) {
+        updateTab(tabId) {
+            it.copy(
+                isLoading = false,
+                progress = 0,
+                webError = error
+            )
+        }
+    }
+
+    fun retryWithCloudflareDoh(tabId: String) {
+        val tab = _tabs.value.firstOrNull { it.id == tabId } ?: return
+        val targetUrl = tab.webError?.failingUrl?.takeIf { it.isNotBlank() } ?: tab.url
+        val host = runCatching { Uri.parse(targetUrl).host }.getOrNull() ?: tab.displayHost
+        DohHttpTransport.enableFallbackForHost(host)
+        updateTab(tabId) {
+            it.copy(
+                hasRenderCrash = false,
+                webError = null,
+                isLoading = true,
+                progress = 15
+            )
+        }
+        if (targetUrl.isNotBlank() && targetUrl != HOME_URL) {
+            _webViewCommands.tryEmit(WebViewCommand.LoadUrlBypassHiddenGuard(tabId, targetUrl))
+        } else {
+            _webViewCommands.tryEmit(WebViewCommand.Reload(tabId))
+        }
+        _snackbarMessages.tryEmit("Retrying via 1.1.1.1 DNS (IPv4)...")
     }
 
     fun onPageFinished(tabId: String, url: String, title: String?, canGoBack: Boolean, canGoForward: Boolean) {
@@ -697,7 +740,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         persistTabs()
 
         val tab = _tabs.value.firstOrNull { it.id == tabId }
-        if (tab != null && !tab.isIncognito && !url.startsWith("aa://") && !url.startsWith("file://")) {
+        if (tab != null && tab.webError == null && !tab.isIncognito && !url.startsWith("aa://") && !url.startsWith("file://")) {
             val pair = url to safeTitle
             if (lastRecordedHistoryUrl != pair) {
                 lastRecordedHistoryUrl = pair
@@ -1785,7 +1828,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (!tab.isHome && enabled) _webViewCommands.tryEmit(WebViewCommand.Reload(tab.id))
     }
     fun setDnsConfig(provider: DnsProvider, customUrl: String) =
-        viewModelScope.launch { prefsRepo.setDnsConfig(provider, customUrl) }
+        viewModelScope.launch {
+            DohHttpTransport.clearHostCache()
+            prefsRepo.setDnsConfig(provider, customUrl)
+        }
 
     fun toggleAllowlistForHost(host: String) {
         val clean = host.trim().lowercase().removePrefix("www.")
@@ -1855,7 +1901,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun recoverFromRendererCrash(tabId: String) {
         updateTab(tabId) {
-            it.copy(isLoading = false, progress = 0, hasRenderCrash = true)
+            it.copy(isLoading = false, progress = 0, webError = null, hasRenderCrash = true)
         }
     }
 

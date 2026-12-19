@@ -389,6 +389,15 @@ class BrowserLogicTest {
         assertEquals(1.0416666f, portraitFill.scaleX, 0.001f)
         assertEquals(1.0f, portraitFill.scaleY, 0.001f)
 
+        val tallPhoneFullScreen = com.example.ui.components.computeAdaptiveVideoNdcScale(
+            viewWidth = 1080,
+            viewHeight = 2400,
+            videoWidth = 1080,
+            videoHeight = 1920
+        )
+        assertEquals(1.25f, tallPhoneFullScreen.scaleX, 0.001f)
+        assertEquals(1.0f, tallPhoneFullScreen.scaleY, 0.001f)
+
         val landscapeFit = com.example.ui.components.computeAdaptiveVideoNdcScale(
             viewWidth = 2400,
             viewHeight = 1080,
@@ -645,6 +654,7 @@ class BrowserLogicTest {
 
         assertTrue(com.example.browser.isCloudflareVerificationUrl("https://challenges.cloudflare.com/turnstile/v0/api.js"))
         assertTrue(com.example.browser.isCloudflareVerificationUrl("https://example.org/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"))
+        assertTrue(com.example.browser.isCloudflareVerificationUrl("https://mlwbd.study/?__cf_chl_rt_tk=abc123"))
         assertFalse(com.example.browser.isCloudflareVerificationUrl("https://example.org/article"))
 
         val engine = AdBlockEngine()
@@ -847,5 +857,107 @@ class BrowserLogicTest {
             nowMs = now
         )
         assertFalse(bypassedMainLoad.intercept)
+    }
+
+    @Test
+    fun dohHttpTransport_parsesIpv4FirstResolvesContentTypeAndRoutesSelectively() {
+        val sampleDohJson = """
+            {
+              "Status": 0,
+              "Answer": [
+                {"name": "mlwbd.study", "type": 28, "TTL": 300, "data": "2606:4700:3030::6815:1001"},
+                {"name": "mlwbd.study", "type": 5, "TTL": 300, "data": "alias.example.net"},
+                {"name": "mlwbd.study", "type": 1, "TTL": 300, "data": "104.21.16.1"},
+                {"name": "mlwbd.study", "type": 1, "TTL": 300, "data": "0.0.0.0"},
+                {"name": "mlwbd.study", "type": 1, "TTL": 300, "data": "172.67.204.2"}
+              ]
+            }
+        """.trimIndent()
+        val parsed = com.example.browser.DohHttpTransport.parseDohJsonAddresses(sampleDohJson)
+        assertEquals(
+            listOf("104.21.16.1", "172.67.204.2", "2606:4700:3030::6815:1001"),
+            parsed
+        )
+        assertEquals(emptyList<String>(), com.example.browser.DohHttpTransport.parseDohJsonAddresses("{}"))
+
+        assertEquals(
+            "text/html" to "utf-8",
+            com.example.browser.DohHttpTransport.parseContentTypeAndCharset(null)
+        )
+        assertEquals(
+            "application/javascript" to "iso-8859-1",
+            com.example.browser.DohHttpTransport.parseContentTypeAndCharset("Application/JavaScript; Charset=\"ISO-8859-1\"")
+        )
+
+        val noFallbacks = emptySet<String>()
+        assertTrue(
+            com.example.browser.DohHttpTransport.shouldUseDohForRequest(
+                dnsProvider = com.example.data.prefs.DnsProvider.CLOUDFLARE,
+                host = "mlwbd.study",
+                method = "GET",
+                hasRangeHeader = false,
+                fallbackHosts = noFallbacks
+            )
+        )
+        assertFalse(
+            com.example.browser.DohHttpTransport.shouldUseDohForRequest(
+                dnsProvider = com.example.data.prefs.DnsProvider.CLOUDFLARE,
+                host = "mlwbd.study",
+                method = "POST",
+                hasRangeHeader = false,
+                fallbackHosts = noFallbacks
+            )
+        )
+        assertFalse(
+            com.example.browser.DohHttpTransport.shouldUseDohForRequest(
+                dnsProvider = com.example.data.prefs.DnsProvider.CLOUDFLARE,
+                host = "cdn.example.com",
+                method = "GET",
+                hasRangeHeader = true,
+                fallbackHosts = setOf("cdn.example.com")
+            )
+        )
+        assertFalse(
+            com.example.browser.DohHttpTransport.shouldUseDohForRequest(
+                dnsProvider = com.example.data.prefs.DnsProvider.CLOUDFLARE,
+                host = "challenges.cloudflare.com",
+                method = "GET",
+                hasRangeHeader = false,
+                fallbackHosts = noFallbacks
+            )
+        )
+        assertTrue(
+            com.example.browser.DohHttpTransport.shouldUseDohForRequest(
+                dnsProvider = com.example.data.prefs.DnsProvider.SYSTEM,
+                host = "mlwbd.study",
+                method = "GET",
+                hasRangeHeader = false,
+                fallbackHosts = setOf("mlwbd.study")
+            )
+        )
+        assertFalse(
+            com.example.browser.DohHttpTransport.shouldUseDohForRequest(
+                dnsProvider = com.example.data.prefs.DnsProvider.SYSTEM,
+                host = "mlwbd.study",
+                method = "GET",
+                hasRangeHeader = false,
+                fallbackHosts = noFallbacks
+            )
+        )
+    }
+
+    @Test
+    fun launchIntro_usesThreeSecondDurationAndScalesLongerVideo() {
+        assertEquals(3_000L, com.example.ui.components.LAUNCH_INTRO_DURATION_MS)
+        val scaleFor5s = com.example.ui.components.computeIntroTimeScale(
+            trackDurationUs = 5_000_000L,
+            targetDurationMs = com.example.ui.components.LAUNCH_INTRO_DURATION_MS
+        )
+        assertEquals(0.6, scaleFor5s, 0.001)
+        val scaleFor2s = com.example.ui.components.computeIntroTimeScale(
+            trackDurationUs = 2_000_000L,
+            targetDurationMs = com.example.ui.components.LAUNCH_INTRO_DURATION_MS
+        )
+        assertEquals(1.0, scaleFor2s, 0.001)
     }
 }

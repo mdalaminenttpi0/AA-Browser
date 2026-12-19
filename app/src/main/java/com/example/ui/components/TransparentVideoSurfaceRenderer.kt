@@ -49,7 +49,7 @@ internal fun computeAdaptiveVideoNdcScale(
     val fitScale = minOf(scaleXFit, scaleYFit)
     val fillScale = maxOf(scaleXFit, scaleYFit)
 
-    val targetScale = if (viewH >= viewW && (fillScale / scaleXFit) <= 1.12f) {
+    val targetScale = if (viewH >= viewW && (fillScale / scaleXFit) <= 1.50f) {
         fillScale
     } else {
         fitScale
@@ -97,6 +97,15 @@ internal data class DecodedIntroFrame(
     val frameIndex: Int
 )
 
+internal fun computeIntroTimeScale(
+    trackDurationUs: Long,
+    targetDurationMs: Long
+): Double {
+    if (targetDurationMs <= 0L || trackDurationUs <= 0L) return 1.0
+    val targetUs = targetDurationMs * 1_000L
+    return (targetUs.toDouble() / trackDurationUs.toDouble()).coerceIn(0.2, 1.0)
+}
+
 /**
  * Software-buffer MediaCodec decoder that converts raw H.264/AAC launch video frames into
  * transparent ARGB [ImageBitmap] frames and PCM audio without using TextureView, SurfaceTexture,
@@ -105,8 +114,9 @@ internal data class DecodedIntroFrame(
 internal class TransparentVideoPlayer(
     private val context: Context,
     @RawRes private val rawResId: Int,
+    private val targetDurationMs: Long = 3_000L,
     private val onFrame: (DecodedIntroFrame) -> Unit,
-    private val onFinished: () -> Unit
+    private val onFinished: (decodedAnyFrame: Boolean) -> Unit
 ) {
     @Volatile
     private var paused = false
@@ -123,15 +133,16 @@ internal class TransparentVideoPlayer(
             audioJob = launch(Dispatchers.IO) {
                 runCatching { decodeAndPlayAudio() }
             }
-            val success = runCatching { decodeAndRenderVideo() }.getOrElse { err ->
+            var decodedAny = false
+            val success = runCatching {
+                decodeAndRenderVideo { decodedAny = true }
+            }.getOrElse { err ->
                 if (err is CancellationException) throw err
                 false
             }
             audioJob?.cancel()
-            if (!stopped && !success) {
-                withContext(Dispatchers.Main) { onFinished() }
-            } else if (!stopped) {
-                withContext(Dispatchers.Main) { onFinished() }
+            if (!stopped) {
+                withContext(Dispatchers.Main) { onFinished(success && decodedAny) }
             }
         }
     }
@@ -155,7 +166,8 @@ internal class TransparentVideoPlayer(
         return System.nanoTime() - pauseStart
     }
 
-    private suspend fun decodeAndRenderVideo(): Boolean {
+    private suspend fun decodeAndRenderVideo(onDecodedFrame: () -> Unit): Boolean {
+        val sessionStartNs = System.nanoTime()
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         try {
@@ -177,6 +189,12 @@ internal class TransparentVideoPlayer(
 
             extractor.selectTrack(videoTrackIndex)
             val mime = videoFormat.getString(MediaFormat.KEY_MIME) ?: return false
+            val trackDurationUs = if (videoFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                videoFormat.getLong(MediaFormat.KEY_DURATION)
+            } else {
+                0L
+            }
+            var timeScale = computeIntroTimeScale(trackDurationUs, targetDurationMs)
 
             codec = MediaCodec.createDecoderByType(mime).apply {
                 val configured = runCatching {
@@ -199,6 +217,7 @@ internal class TransparentVideoPlayer(
             var firstPtsUs = -1L
             var startWallNs = 0L
             var pausedTotalNs = 0L
+            var renderedFrames = 0
 
             // Double-buffered bitmaps so UI never reads a bitmap while the decoder writes to it
             var argbBuffer: IntArray? = null
@@ -246,83 +265,92 @@ internal class TransparentVideoPlayer(
                 if (outIdx >= 0) {
                     val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                     if (bufferInfo.size > 0 && !stopped) {
-                        val image = runCatching { codec.getOutputImage(outIdx) }.getOrNull()
-                        if (image != null && image.format == ImageFormat.YUV_420_888) {
-                            try {
-                                val crop = image.cropRect
-                                val srcW = crop.width().coerceAtLeast(2)
-                                val srcH = crop.height().coerceAtLeast(2)
-                                val step = if (srcW >= 720) 2 else 1
-                                val outW = (srcW / step).coerceAtLeast(1)
-                                val outH = (srcH / step).coerceAtLeast(1)
+                        if (firstPtsUs < 0L) {
+                            firstPtsUs = bufferInfo.presentationTimeUs
+                            startWallNs = System.nanoTime()
+                            val setupElapsedMs = ((startWallNs - sessionStartNs) / 1_000_000L)
+                                .coerceIn(0L, targetDurationMs / 2)
+                            val remainingBudgetMs = (targetDurationMs - setupElapsedMs).coerceAtLeast(1_200L)
+                            timeScale = computeIntroTimeScale(trackDurationUs, remainingBudgetMs)
+                        }
+                        val targetNs = ((bufferInfo.presentationTimeUs - firstPtsUs) * timeScale * 1_000.0).toLong()
+                        val elapsedNs = System.nanoTime() - startWallNs - pausedTotalNs
+                        val behindSchedule = renderedFrames > 0 && !isEos && (elapsedNs - targetNs) > 35_000_000L
 
-                                val pixels = argbBuffer?.takeIf { it.size == outW * outH }
-                                    ?: IntArray(outW * outH).also { argbBuffer = it }
-                                val bitmaps = backBitmaps
-                                    ?.takeIf { it[0].width == outW && it[0].height == outH }
-                                    ?: arrayOf(
-                                        Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888),
-                                        Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-                                    ).also {
-                                        backBitmaps = it
-                                        imageBitmaps = arrayOf(it[0].asImageBitmap(), it[1].asImageBitmap())
-                                    }
+                        if (!behindSchedule) {
+                            val image = runCatching { codec.getOutputImage(outIdx) }.getOrNull()
+                            if (image != null && image.format == ImageFormat.YUV_420_888) {
+                                try {
+                                    val crop = image.cropRect
+                                    val srcW = crop.width().coerceAtLeast(2)
+                                    val srcH = crop.height().coerceAtLeast(2)
+                                    val step = if (srcW >= 720) 2 else 1
+                                    val outW = (srcW / step).coerceAtLeast(1)
+                                    val outH = (srcH / step).coerceAtLeast(1)
 
-                                val yRowSize = image.planes[0].rowStride
-                                val uvRowSize = image.planes[1].rowStride
-                                val vRowSize = image.planes[2].rowStride
-                                val yBufTmp = rowBuffer?.takeIf { it.size >= yRowSize }
-                                    ?: ByteArray(yRowSize).also { rowBuffer = it }
-                                val uBufTmp = uRowBuffer?.takeIf { it.size >= uvRowSize }
-                                    ?: ByteArray(uvRowSize).also { uRowBuffer = it }
-                                val vBufTmp = vRowBuffer?.takeIf { it.size >= vRowSize }
-                                    ?: ByteArray(vRowSize).also { vRowBuffer = it }
+                                    val pixels = argbBuffer?.takeIf { it.size == outW * outH }
+                                        ?: IntArray(outW * outH).also { argbBuffer = it }
+                                    val bitmaps = backBitmaps
+                                        ?.takeIf { it[0].width == outW && it[0].height == outH }
+                                        ?: arrayOf(
+                                            Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888),
+                                            Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                                        ).also {
+                                            backBitmaps = it
+                                            imageBitmaps = arrayOf(it[0].asImageBitmap(), it[1].asImageBitmap())
+                                        }
 
-                                convertAndKeyYuvImage(
-                                    image = image,
-                                    outWidth = outW,
-                                    outHeight = outH,
-                                    step = step,
-                                    outPixels = pixels,
-                                    yRowBuf = yBufTmp,
-                                    uRowBuf = uBufTmp,
-                                    vRowBuf = vBufTmp
-                                )
+                                    val yRowSize = image.planes[0].rowStride
+                                    val uvRowSize = image.planes[1].rowStride
+                                    val vRowSize = image.planes[2].rowStride
+                                    val yBufTmp = rowBuffer?.takeIf { it.size >= yRowSize }
+                                        ?: ByteArray(yRowSize).also { rowBuffer = it }
+                                    val uBufTmp = uRowBuffer?.takeIf { it.size >= uvRowSize }
+                                        ?: ByteArray(uvRowSize).also { uRowBuffer = it }
+                                    val vBufTmp = vRowBuffer?.takeIf { it.size >= vRowSize }
+                                        ?: ByteArray(vRowSize).also { vRowBuffer = it }
 
-                                val slot = bufferIndex and 1
-                                bufferIndex++
-                                val targetBitmap = bitmaps[slot]
-                                targetBitmap.setPixels(pixels, 0, outW, 0, 0, outW, outH)
-                                val frameBitmap = imageBitmaps!![slot]
+                                    convertAndKeyYuvImage(
+                                        image = image,
+                                        outWidth = outW,
+                                        outHeight = outH,
+                                        step = step,
+                                        outPixels = pixels,
+                                        yRowBuf = yBufTmp,
+                                        uRowBuf = uBufTmp,
+                                        vRowBuf = vBufTmp
+                                    )
 
-                                if (firstPtsUs < 0L) {
-                                    firstPtsUs = bufferInfo.presentationTimeUs
-                                    startWallNs = System.nanoTime()
-                                } else {
-                                    val targetNs = (bufferInfo.presentationTimeUs - firstPtsUs) * 1_000L
-                                    val elapsedNs = System.nanoTime() - startWallNs - pausedTotalNs
-                                    val waitMs = (targetNs - elapsedNs) / 1_000_000L
+                                    val slot = bufferIndex and 1
+                                    bufferIndex++
+                                    renderedFrames++
+                                    val targetBitmap = bitmaps[slot]
+                                    targetBitmap.setPixels(pixels, 0, outW, 0, 0, outW, outH)
+                                    val frameBitmap = imageBitmaps!![slot]
+
+                                    val waitMs = (targetNs - (System.nanoTime() - startWallNs - pausedTotalNs)) / 1_000_000L
                                     if (waitMs > 2L) {
                                         delay(waitMs.coerceAtMost(120L))
                                     }
-                                }
 
-                                if (!stopped) {
-                                    withContext(Dispatchers.Main) {
-                                        if (!stopped) {
-                                            onFrame(
-                                                DecodedIntroFrame(
-                                                    bitmap = frameBitmap,
-                                                    videoWidth = srcW,
-                                                    videoHeight = srcH,
-                                                    frameIndex = bufferIndex
+                                    if (!stopped) {
+                                        onDecodedFrame()
+                                        withContext(Dispatchers.Main) {
+                                            if (!stopped) {
+                                                onFrame(
+                                                    DecodedIntroFrame(
+                                                        bitmap = frameBitmap,
+                                                        videoWidth = srcW,
+                                                        videoHeight = srcH,
+                                                        frameIndex = bufferIndex
+                                                    )
                                                 )
-                                            )
+                                            }
                                         }
                                     }
+                                } finally {
+                                    image.close()
                                 }
-                            } finally {
-                                image.close()
                             }
                         }
                     }
@@ -465,6 +493,13 @@ internal class TransparentVideoPlayer(
                 AudioFormat.ENCODING_PCM_16BIT
             ).coerceAtLeast(4096)
 
+            val audioDurationUs = if (audioFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                audioFormat.getLong(MediaFormat.KEY_DURATION)
+            } else {
+                0L
+            }
+            val audioScale = computeIntroTimeScale(audioDurationUs, targetDurationMs)
+
             audioTrack = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
@@ -482,7 +517,13 @@ internal class TransparentVideoPlayer(
                 .setBufferSizeInBytes(minBuf * 2)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
-                .apply { play() }
+                .apply {
+                    if (audioScale < 0.99) {
+                        val speed = (1.0 / audioScale).toFloat().coerceIn(1.0f, 2.0f)
+                        runCatching { playbackParams = playbackParams.setSpeed(speed) }
+                    }
+                    play()
+                }
 
             codec = MediaCodec.createDecoderByType(mime).apply {
                 configure(audioFormat, null, null, 0)
