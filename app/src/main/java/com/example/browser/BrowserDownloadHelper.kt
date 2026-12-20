@@ -133,14 +133,31 @@ object BrowserDownloadHelper {
             }
 
             val activeConn = conn
-            val appendMode = isPartial && activeConn.responseCode == 206 && currentBytes > 0L
+            val contentRangeHeader = activeConn.getHeaderField("Content-Range")
+            val rangeStartMatches = parseStartFromContentRange(contentRangeHeader) == currentBytes
+            val appendMode = isPartial && activeConn.responseCode == 206 && currentBytes > 0L && rangeStartMatches
             if (!appendMode) {
-                currentBytes = 0L
+                if (isPartial && activeConn.responseCode == 206 && currentBytes > 0L && !rangeStartMatches) {
+                    activeConn.disconnect()
+                    currentBytes = 0L
+                    val (freshConn, _) = openHttpConnectionWithRedirects(
+                        url = url,
+                        userAgent = userAgent,
+                        rangeStart = 0L
+                    )
+                    conn = freshConn
+                    if (freshConn.responseCode !in 200..299) {
+                        throw IOException("HTTP ${freshConn.responseCode}")
+                    }
+                } else {
+                    currentBytes = 0L
+                }
             }
 
-            val contentLen = activeConn.contentLengthLong
+            val finalConn = conn
+            val contentLen = finalConn.contentLengthLong
             totalBytes = if (appendMode) {
-                parseTotalFromContentRange(activeConn.getHeaderField("Content-Range"))
+                parseTotalFromContentRange(contentRangeHeader)
                     ?: if (contentLen > 0L) currentBytes + contentLen else -1L
             } else {
                 if (contentLen > 0L) contentLen else -1L
@@ -150,7 +167,7 @@ object BrowserDownloadHelper {
 
             val buffer = ByteArray(8192)
             var lastEmitTime = System.currentTimeMillis()
-            activeConn.inputStream.use { input ->
+            finalConn.inputStream.use { input ->
                 FileOutputStream(targetFile, appendMode).use { output ->
                     while (true) {
                         currentCoroutineContext().ensureActive()
@@ -197,6 +214,7 @@ object BrowserDownloadHelper {
                 connectTimeout = 15_000
                 readTimeout = 30_000
                 requestMethod = "GET"
+                setRequestProperty("Accept-Encoding", "identity")
                 if (!userAgent.isNullOrBlank()) {
                     setRequestProperty("User-Agent", userAgent)
                 }
@@ -227,6 +245,12 @@ object BrowserDownloadHelper {
             return conn to (rangeStart > 0L && code == 206)
         }
         throw IOException("Too many redirects")
+    }
+
+    internal fun parseStartFromContentRange(header: String?): Long? {
+        if (header.isNullOrBlank()) return null
+        val match = Regex("""bytes\s+(\d+)-""", RegexOption.IGNORE_CASE).find(header) ?: return null
+        return match.groupValues.getOrNull(1)?.toLongOrNull()
     }
 
     internal fun parseTotalFromContentRange(header: String?): Long? {

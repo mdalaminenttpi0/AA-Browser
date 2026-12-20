@@ -320,6 +320,8 @@ class BrowserLogicTest {
         }
 
         assertEquals(2048L, com.example.browser.BrowserDownloadHelper.parseTotalFromContentRange("bytes 512-2047/2048"))
+        assertEquals(512L, com.example.browser.BrowserDownloadHelper.parseStartFromContentRange("bytes 512-2047/2048"))
+        assertNull(com.example.browser.BrowserDownloadHelper.parseStartFromContentRange("bytes */2048"))
         assertNull(com.example.browser.BrowserDownloadHelper.parseTotalFromContentRange("bytes 0-511/*"))
         assertNull(com.example.browser.BrowserDownloadHelper.parseTotalFromContentRange(null))
     }
