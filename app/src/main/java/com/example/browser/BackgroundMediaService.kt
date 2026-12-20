@@ -12,8 +12,6 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.BitmapFactory
 import android.graphics.drawable.Icon
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaSession
@@ -22,7 +20,9 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import com.example.AABrowseApplication
 import com.example.MainActivity
 import com.example.R
 
@@ -31,58 +31,23 @@ class BackgroundMediaService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var mediaSession: MediaSession? = null
-    private var audioManager: AudioManager? = null
-    private var audioFocusRequest: AudioFocusRequest? = null
-    private var hasAudioFocus: Boolean = false
-    private var resumeOnAudioFocusGain: Boolean = false
     private var noisyReceiverRegistered: Boolean = false
+    private var isForegroundStarted: Boolean = false
 
     private var currentTitle: String = "Background media playing"
     private var currentHost: String = "AA browse"
     private var currentIsPlaying: Boolean = true
-
-    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
-        when (focusChange) {
-            AudioManager.AUDIOFOCUS_LOSS -> {
-                resumeOnAudioFocusGain = false
-                hasAudioFocus = false
-                if (currentIsPlaying) {
-                    currentIsPlaying = false
-                    sendMediaCommand(CMD_PAUSE)
-                    refreshSessionAndNotification()
-                }
-            }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                if (currentIsPlaying) {
-                    resumeOnAudioFocusGain = true
-                    currentIsPlaying = false
-                    sendMediaCommand(CMD_PAUSE)
-                    refreshSessionAndNotification()
-                }
-            }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                if (currentIsPlaying) {
-                    sendMediaCommand(CMD_DUCK_START)
-                }
-            }
-            AudioManager.AUDIOFOCUS_GAIN -> {
-                hasAudioFocus = true
-                sendMediaCommand(CMD_DUCK_END)
-                if (resumeOnAudioFocusGain) {
-                    resumeOnAudioFocusGain = false
-                    currentIsPlaying = true
-                    sendMediaCommand(CMD_PLAY)
-                    refreshSessionAndNotification()
-                }
-            }
-        }
-    }
+    private var currentPositionMs: Long = PlaybackState.PLAYBACK_POSITION_UNKNOWN
+    private var currentDurationMs: Long = -1L
+    private var lastUserControlAtMs: Long = 0L
+    private var lastUserControlPlaying: Boolean = false
 
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && currentIsPlaying) {
-                resumeOnAudioFocusGain = false
+                recordUserControl(playing = false)
                 currentIsPlaying = false
+                releaseWakeLocks()
                 sendMediaCommand(CMD_PAUSE)
                 refreshSessionAndNotification()
             }
@@ -94,7 +59,6 @@ class BackgroundMediaService : Service() {
     override fun onCreate() {
         super.onCreate()
         ensureChannel()
-        audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         initMediaSession()
         runCatching {
             ContextCompat.registerReceiver(
@@ -110,29 +74,57 @@ class BackgroundMediaService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                if (!isForegroundStarted) {
+                    runCatching {
+                        startForegroundCompat(
+                            buildNotification(currentTitle, currentHost, isPlaying = false)
+                        )
+                    }
+                }
                 handleStopAll()
                 return START_NOT_STICKY
             }
             ACTION_PLAY_PAUSE -> {
                 if (currentIsPlaying) {
-                    resumeOnAudioFocusGain = false
-                    currentIsPlaying = false
-                    sendMediaCommand(CMD_PAUSE)
+                    applyUserPause()
                 } else {
-                    resumeOnAudioFocusGain = false
-                    requestAudioFocusIfNeeded()
-                    currentIsPlaying = true
-                    sendMediaCommand(CMD_PLAY)
+                    applyUserPlay()
                 }
-                refreshSessionAndNotification()
             }
             ACTION_REWIND -> {
+                if (currentPositionMs >= 0L) {
+                    currentPositionMs = (currentPositionMs - 10_000L).coerceAtLeast(0L)
+                }
                 sendMediaCommand(CMD_REWIND)
                 refreshSessionAndNotification()
             }
             ACTION_FORWARD -> {
+                if (currentPositionMs >= 0L) {
+                    val next = currentPositionMs + 10_000L
+                    currentPositionMs = if (currentDurationMs > 0L) next.coerceAtMost(currentDurationMs) else next
+                }
                 sendMediaCommand(CMD_FORWARD)
                 refreshSessionAndNotification()
+            }
+            ACTION_UPDATE_PROGRESS -> {
+                if (intent.hasExtra(EXTRA_POSITION_MS)) {
+                    currentPositionMs = intent.getLongExtra(EXTRA_POSITION_MS, PlaybackState.PLAYBACK_POSITION_UNKNOWN)
+                }
+                if (intent.hasExtra(EXTRA_DURATION_MS)) {
+                    currentDurationMs = intent.getLongExtra(EXTRA_DURATION_MS, -1L)
+                }
+                if (intent.hasExtra(EXTRA_IS_PLAYING)) {
+                    val incomingPlaying = intent.getBooleanExtra(EXTRA_IS_PLAYING, currentIsPlaying)
+                    val sinceControl = SystemClock.elapsedRealtime() - lastUserControlAtMs
+                    if (sinceControl > 1400L || incomingPlaying == lastUserControlPlaying) {
+                        currentIsPlaying = incomingPlaying
+                    }
+                }
+                if (!isForegroundStarted) {
+                    refreshSessionAndNotification()
+                } else {
+                    updateMediaSessionState()
+                }
             }
             else -> {
                 val titleExtra = intent?.getStringExtra(EXTRA_TITLE)?.trim()
@@ -140,10 +132,19 @@ class BackgroundMediaService : Service() {
                 if (!titleExtra.isNullOrBlank()) currentTitle = titleExtra
                 if (!hostExtra.isNullOrBlank()) currentHost = hostExtra
                 if (intent?.hasExtra(EXTRA_IS_PLAYING) == true) {
-                    currentIsPlaying = intent.getBooleanExtra(EXTRA_IS_PLAYING, true)
+                    val incomingPlaying = intent.getBooleanExtra(EXTRA_IS_PLAYING, true)
+                    val sinceControl = SystemClock.elapsedRealtime() - lastUserControlAtMs
+                    if (sinceControl > 1400L || incomingPlaying == lastUserControlPlaying) {
+                        currentIsPlaying = incomingPlaying
+                    }
+                }
+                if (intent?.hasExtra(EXTRA_POSITION_MS) == true) {
+                    currentPositionMs = intent.getLongExtra(EXTRA_POSITION_MS, currentPositionMs)
+                }
+                if (intent?.hasExtra(EXTRA_DURATION_MS) == true) {
+                    currentDurationMs = intent.getLongExtra(EXTRA_DURATION_MS, currentDurationMs)
                 }
                 if (currentIsPlaying) {
-                    requestAudioFocusIfNeeded()
                     acquireWakeLocks()
                 } else {
                     releaseWakeLocks()
@@ -155,7 +156,6 @@ class BackgroundMediaService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        abandonAudioFocus()
         releaseWakeLocks()
         stopForegroundCompat()
         stopSelf()
@@ -163,11 +163,11 @@ class BackgroundMediaService : Service() {
     }
 
     override fun onDestroy() {
+        isForegroundStarted = false
         if (noisyReceiverRegistered) {
             runCatching { unregisterReceiver(becomingNoisyReceiver) }
             noisyReceiverRegistered = false
         }
-        abandonAudioFocus()
         releaseWakeLocks()
         runCatching {
             mediaSession?.isActive = false
@@ -192,36 +192,43 @@ class BackgroundMediaService : Service() {
             setSessionActivity(openPending)
             setCallback(object : MediaSession.Callback() {
                 override fun onPlay() {
-                    resumeOnAudioFocusGain = false
-                    requestAudioFocusIfNeeded()
-                    currentIsPlaying = true
-                    sendMediaCommand(CMD_PLAY)
-                    acquireWakeLocks()
-                    refreshSessionAndNotification()
+                    applyUserPlay()
                 }
 
                 override fun onPause() {
-                    resumeOnAudioFocusGain = false
-                    currentIsPlaying = false
-                    sendMediaCommand(CMD_PAUSE)
-                    releaseWakeLocks()
-                    refreshSessionAndNotification()
+                    applyUserPause()
                 }
 
                 override fun onFastForward() {
+                    if (currentPositionMs >= 0L) {
+                        val next = currentPositionMs + 10_000L
+                        currentPositionMs = if (currentDurationMs > 0L) next.coerceAtMost(currentDurationMs) else next
+                    }
                     sendMediaCommand(CMD_FORWARD)
+                    refreshSessionAndNotification()
                 }
 
                 override fun onRewind() {
+                    if (currentPositionMs >= 0L) {
+                        currentPositionMs = (currentPositionMs - 10_000L).coerceAtLeast(0L)
+                    }
                     sendMediaCommand(CMD_REWIND)
+                    refreshSessionAndNotification()
                 }
 
                 override fun onSkipToNext() {
-                    sendMediaCommand(CMD_FORWARD)
+                    onFastForward()
                 }
 
                 override fun onSkipToPrevious() {
-                    sendMediaCommand(CMD_REWIND)
+                    onRewind()
+                }
+
+                override fun onSeekTo(pos: Long) {
+                    val safePos = pos.coerceAtLeast(0L)
+                    currentPositionMs = safePos
+                    sendMediaCommand(CMD_SEEK, seekPosMs = safePos)
+                    refreshSessionAndNotification()
                 }
 
                 override fun onStop() {
@@ -232,11 +239,35 @@ class BackgroundMediaService : Service() {
         }
     }
 
-    private fun handleStopAll() {
-        resumeOnAudioFocusGain = false
+    private fun recordUserControl(playing: Boolean) {
+        lastUserControlAtMs = SystemClock.elapsedRealtime()
+        lastUserControlPlaying = playing
+    }
+
+    private fun applyUserPlay() {
+        recordUserControl(playing = true)
+        currentIsPlaying = true
+        acquireWakeLocks()
+        sendMediaCommand(CMD_PLAY)
+        refreshSessionAndNotification()
+    }
+
+    private fun applyUserPause() {
+        recordUserControl(playing = false)
         currentIsPlaying = false
-        sendBroadcast(Intent(ACTION_BG_PLAY_STOPPED).setPackage(packageName))
-        abandonAudioFocus()
+        releaseWakeLocks()
+        sendMediaCommand(CMD_PAUSE)
+        refreshSessionAndNotification()
+    }
+
+    private fun handleStopAll() {
+        recordUserControl(playing = false)
+        currentIsPlaying = false
+        val handledDirectly = (application as? AABrowseApplication)
+            ?.notifyBackgroundPlayStoppedFromNotification() == true
+        if (!handledDirectly) {
+            sendBroadcast(Intent(ACTION_BG_PLAY_STOPPED).setPackage(packageName))
+        }
         releaseWakeLocks()
         runCatching {
             mediaSession?.setPlaybackState(
@@ -250,12 +281,19 @@ class BackgroundMediaService : Service() {
         stopSelf()
     }
 
-    private fun sendMediaCommand(command: String) {
-        val intent = Intent(ACTION_BG_MEDIA_COMMAND).apply {
-            setPackage(packageName)
-            putExtra(EXTRA_COMMAND, command)
+    private fun sendMediaCommand(command: String, seekPosMs: Long = -1L) {
+        val handledDirectly = (application as? AABrowseApplication)
+            ?.dispatchBackgroundMediaCommand(command, seekPosMs = seekPosMs) == true
+        if (!handledDirectly) {
+            val intent = Intent(ACTION_BG_MEDIA_COMMAND).apply {
+                setPackage(packageName)
+                putExtra(EXTRA_COMMAND, command)
+                if (seekPosMs >= 0L) {
+                    putExtra(EXTRA_SEEK_POS_MS, seekPosMs)
+                }
+            }
+            sendBroadcast(intent)
         }
-        sendBroadcast(intent)
     }
 
     private fun refreshSessionAndNotification() {
@@ -277,7 +315,8 @@ class BackgroundMediaService : Service() {
             PlaybackState.ACTION_REWIND or
             PlaybackState.ACTION_FAST_FORWARD or
             PlaybackState.ACTION_SKIP_TO_PREVIOUS or
-            PlaybackState.ACTION_SKIP_TO_NEXT
+            PlaybackState.ACTION_SKIP_TO_NEXT or
+            PlaybackState.ACTION_SEEK_TO
 
         val stateCode = if (currentIsPlaying) {
             PlaybackState.STATE_PLAYING
@@ -290,60 +329,20 @@ class BackgroundMediaService : Service() {
                 .setActions(actions)
                 .setState(
                     stateCode,
-                    PlaybackState.PLAYBACK_POSITION_UNKNOWN,
+                    currentPositionMs,
                     if (currentIsPlaying) 1.0f else 0f
                 )
                 .build()
         )
-        session.setMetadata(
-            MediaMetadata.Builder()
-                .putString(MediaMetadata.METADATA_KEY_TITLE, currentTitle)
-                .putString(MediaMetadata.METADATA_KEY_ARTIST, currentHost)
-                .putString(MediaMetadata.METADATA_KEY_ALBUM, "AA browse")
-                .putLong(MediaMetadata.METADATA_KEY_DURATION, -1L)
-                .build()
-        )
+        val metaBuilder = MediaMetadata.Builder()
+            .putString(MediaMetadata.METADATA_KEY_TITLE, currentTitle)
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, currentHost)
+            .putString(MediaMetadata.METADATA_KEY_ALBUM, "AA browse")
+        if (currentDurationMs > 0L) {
+            metaBuilder.putLong(MediaMetadata.METADATA_KEY_DURATION, currentDurationMs)
+        }
+        session.setMetadata(metaBuilder.build())
         session.isActive = true
-    }
-
-    private fun requestAudioFocusIfNeeded() {
-        if (hasAudioFocus) return
-        val am = audioManager ?: return
-        val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val req = audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build()
-                )
-                .setAcceptsDelayedFocusGain(true)
-                .setWillPauseWhenDucked(false)
-                .setOnAudioFocusChangeListener(audioFocusListener)
-                .build().also { audioFocusRequest = it }
-            am.requestAudioFocus(req)
-        } else {
-            @Suppress("DEPRECATION")
-            am.requestAudioFocus(
-                audioFocusListener,
-                AudioManager.STREAM_MUSIC,
-                AudioManager.AUDIOFOCUS_GAIN
-            )
-        }
-        hasAudioFocus = (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
-    }
-
-    private fun abandonAudioFocus() {
-        val am = audioManager ?: return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            audioFocusRequest?.let { req ->
-                runCatching { am.abandonAudioFocusRequest(req) }
-            }
-        } else {
-            @Suppress("DEPRECATION")
-            runCatching { am.abandonAudioFocus(audioFocusListener) }
-        }
-        hasAudioFocus = false
     }
 
     private fun startForegroundCompat(notification: Notification) {
@@ -356,9 +355,11 @@ class BackgroundMediaService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+        isForegroundStarted = true
     }
 
     private fun stopForegroundCompat() {
+        isForegroundStarted = false
         stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
@@ -380,6 +381,18 @@ class BackgroundMediaService : Service() {
         }
     }
 
+    private fun serviceActionPendingIntent(requestCode: Int, actionName: String): PendingIntent {
+        val intent = Intent(this, BackgroundMediaService::class.java).apply {
+            action = actionName
+        }
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            PendingIntent.getForegroundService(this, requestCode, intent, flags)
+        } else {
+            PendingIntent.getService(this, requestCode, intent, flags)
+        }
+    }
+
     private fun buildNotification(title: String, host: String, isPlaying: Boolean): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -391,30 +404,10 @@ class BackgroundMediaService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val rewindPending = PendingIntent.getService(
-            this,
-            102,
-            Intent(this, BackgroundMediaService::class.java).apply { action = ACTION_REWIND },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val playPausePending = PendingIntent.getService(
-            this,
-            103,
-            Intent(this, BackgroundMediaService::class.java).apply { action = ACTION_PLAY_PAUSE },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val forwardPending = PendingIntent.getService(
-            this,
-            104,
-            Intent(this, BackgroundMediaService::class.java).apply { action = ACTION_FORWARD },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val stopPending = PendingIntent.getService(
-            this,
-            101,
-            Intent(this, BackgroundMediaService::class.java).apply { action = ACTION_STOP },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        val rewindPending = serviceActionPendingIntent(102, ACTION_REWIND)
+        val playPausePending = serviceActionPendingIntent(103, ACTION_PLAY_PAUSE)
+        val forwardPending = serviceActionPendingIntent(104, ACTION_FORWARD)
+        val stopPending = serviceActionPendingIntent(101, ACTION_STOP)
 
         val rewindAction = Notification.Action.Builder(
             Icon.createWithResource(this, R.drawable.ic_bg_media_rewind),
@@ -450,7 +443,7 @@ class BackgroundMediaService : Service() {
             Notification.Builder(this)
         }
 
-        val statusSuffix = if (isPlaying) "Playing in background" else "Paused"
+        val statusSuffix = if (isPlaying) "Playing" else "Paused"
         builder.setSmallIcon(R.drawable.ic_bg_play_notification)
             .setContentTitle(title)
             .setContentText("$host • $statusSuffix")
@@ -532,6 +525,7 @@ class BackgroundMediaService : Service() {
         const val CHANNEL_ID = "aa_bg_media_channel"
         const val NOTIFICATION_ID = 4102
         const val ACTION_START_OR_UPDATE = "com.example.browser.ACTION_BG_PLAY_START"
+        const val ACTION_UPDATE_PROGRESS = "com.example.browser.ACTION_BG_PLAY_PROGRESS"
         const val ACTION_PLAY_PAUSE = "com.example.browser.ACTION_BG_PLAY_PAUSE"
         const val ACTION_REWIND = "com.example.browser.ACTION_BG_PLAY_REWIND"
         const val ACTION_FORWARD = "com.example.browser.ACTION_BG_PLAY_FORWARD"
@@ -542,12 +536,16 @@ class BackgroundMediaService : Service() {
         const val EXTRA_HOST = "extra_host"
         const val EXTRA_IS_PLAYING = "extra_is_playing"
         const val EXTRA_COMMAND = "extra_command"
+        const val EXTRA_SEEK_POS_MS = "extra_seek_pos_ms"
+        const val EXTRA_POSITION_MS = "extra_position_ms"
+        const val EXTRA_DURATION_MS = "extra_duration_ms"
 
         const val CMD_PLAY = "play"
         const val CMD_PAUSE = "pause"
         const val CMD_TOGGLE = "toggle"
         const val CMD_REWIND = "rewind"
         const val CMD_FORWARD = "forward"
+        const val CMD_SEEK = "seek"
         const val CMD_DUCK_START = "duck_start"
         const val CMD_DUCK_END = "duck_end"
 
@@ -565,6 +563,23 @@ class BackgroundMediaService : Service() {
             }
             runCatching {
                 ContextCompat.startForegroundService(context, intent)
+            }
+        }
+
+        fun updateProgress(
+            context: Context,
+            isPlaying: Boolean,
+            positionMs: Long,
+            durationMs: Long
+        ) {
+            val intent = Intent(context, BackgroundMediaService::class.java).apply {
+                action = ACTION_UPDATE_PROGRESS
+                putExtra(EXTRA_IS_PLAYING, isPlaying)
+                putExtra(EXTRA_POSITION_MS, positionMs)
+                putExtra(EXTRA_DURATION_MS, durationMs)
+            }
+            runCatching {
+                context.startService(intent)
             }
         }
 

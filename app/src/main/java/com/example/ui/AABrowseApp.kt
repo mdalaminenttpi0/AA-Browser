@@ -333,6 +333,8 @@ fun AABrowseApp(
     var fullscreenVideoView by remember { mutableStateOf<View?>(null) }
     var customViewCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
     var playingMediaTabIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var lastMediaTabId by remember { mutableStateOf<String?>(null) }
+    var mediaNotificationPausedHold by remember { mutableStateOf(false) }
 
     LaunchedEffect(audioEffectConfig) {
         kotlinx.coroutines.delay(35L)
@@ -344,6 +346,9 @@ fun AABrowseApp(
         val pruned = playingMediaTabIds.intersect(validIds)
         if (pruned != playingMediaTabIds) {
             playingMediaTabIds = pruned
+        }
+        if (lastMediaTabId != null && !validIds.contains(lastMediaTabId)) {
+            lastMediaTabId = null
         }
     }
 
@@ -373,6 +378,8 @@ fun AABrowseApp(
     ) { /* Foreground service continues gracefully even if notification is denied */ }
 
     val latestPlayingMediaTabIds by rememberUpdatedState(playingMediaTabIds)
+    val latestLastMediaTabId by rememberUpdatedState(lastMediaTabId)
+    val latestMediaNotificationPausedHold by rememberUpdatedState(mediaNotificationPausedHold)
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -381,6 +388,7 @@ fun AABrowseApp(
                     val bgEnabled = latestSettings.backgroundPlayEnabled
                     webViewPool.prepareForBackground(bgEnabled)
                     val playingTab = latestTabs.firstOrNull { !it.isHome && latestPlayingMediaTabIds.contains(it.id) }
+                        ?: latestLastMediaTabId?.let { id -> latestTabs.firstOrNull { !it.isHome && it.id == id } }
                         ?: latestTabs.firstOrNull { !it.isHome && it.id == latestActiveTab.id }
                         ?: latestTabs.firstOrNull { !it.isHome }
                     if (bgEnabled && playingTab != null) {
@@ -393,7 +401,12 @@ fun AABrowseApp(
                     }
                 }
                 Lifecycle.Event.ON_STOP -> {
-                    webViewPool.onAppBackgrounded(latestSettings.backgroundPlayEnabled)
+                    val bgEnabled = latestSettings.backgroundPlayEnabled
+                    webViewPool.onAppBackgrounded(bgEnabled)
+                    if (!bgEnabled) {
+                        mediaNotificationPausedHold = false
+                        BackgroundMediaService.stop(context)
+                    }
                 }
                 Lifecycle.Event.ON_START,
                 Lifecycle.Event.ON_RESUME -> {
@@ -416,18 +429,45 @@ fun AABrowseApp(
         DohTunnelProxy.syncWithWebView(settings.dnsProvider, settings.customDnsUrl)
     }
 
+    val hasWebTab = tabs.any { !it.isHome }
+    val shouldRunMediaService = hasWebTab &&
+        (settings.backgroundPlayEnabled || playingMediaTabIds.isNotEmpty() || mediaNotificationPausedHold)
+    val latestMediaServiceActive by rememberUpdatedState(shouldRunMediaService)
+
+    LaunchedEffect(playingMediaTabIds, lastMediaTabId, activeTab.id, activeTab.isHome) {
+        val app = context.applicationContext as? com.example.AABrowseApplication
+        app?.activeMediaTabId = playingMediaTabIds.firstOrNull()
+            ?: lastMediaTabId
+            ?: activeTab.id.takeIf { !activeTab.isHome }
+    }
+
     DisposableEffect(context) {
+        val app = context.applicationContext as? com.example.AABrowseApplication
+        app?.activeWebViewPool = webViewPool
+        app?.onBackgroundPlayStoppedByUser = {
+            mediaNotificationPausedHold = false
+            viewModel.setBackgroundPlayEnabled(false)
+        }
+        app?.onMediaNotificationUserAction = {
+            mediaNotificationPausedHold = true
+        }
         val mediaReceiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 when (intent?.action) {
                     BackgroundMediaService.ACTION_BG_PLAY_STOPPED -> {
+                        mediaNotificationPausedHold = false
                         viewModel.setBackgroundPlayEnabled(false)
                         webViewPool.stopBackgroundPlayAndPauseMedia()
                     }
                     BackgroundMediaService.ACTION_BG_MEDIA_COMMAND -> {
                         val cmd = intent.getStringExtra(BackgroundMediaService.EXTRA_COMMAND)
+                        val seekPos = intent.getLongExtra(BackgroundMediaService.EXTRA_SEEK_POS_MS, -1L)
                         if (!cmd.isNullOrBlank()) {
-                            webViewPool.controlBackgroundMedia(cmd)
+                            webViewPool.controlBackgroundMedia(
+                                command = cmd,
+                                preferredTabId = latestPlayingMediaTabIds.firstOrNull() ?: latestLastMediaTabId,
+                                seekPosMs = seekPos
+                            )
                         }
                     }
                 }
@@ -444,21 +484,28 @@ fun AABrowseApp(
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
         onDispose {
+            if (app?.activeWebViewPool === webViewPool) {
+                app.activeWebViewPool = null
+                app.onBackgroundPlayStoppedByUser = null
+                app.onMediaNotificationUserAction = null
+            }
             runCatching { context.unregisterReceiver(mediaReceiver) }
         }
     }
 
-    val hasWebTab = tabs.any { !it.isHome }
     LaunchedEffect(
+        shouldRunMediaService,
         settings.backgroundPlayEnabled,
         activeTab.id,
         activeTab.isHome,
         activeTab.title,
         hasWebTab,
-        playingMediaTabIds
+        playingMediaTabIds,
+        lastMediaTabId
     ) {
-        if (settings.backgroundPlayEnabled && hasWebTab) {
+        if (shouldRunMediaService) {
             val target = tabs.firstOrNull { !it.isHome && playingMediaTabIds.contains(it.id) }
+                ?: lastMediaTabId?.let { id -> tabs.firstOrNull { !it.isHome && it.id == id } }
                 ?: if (!activeTab.isHome) activeTab else tabs.first { !it.isHome }
             BackgroundMediaService.startOrUpdate(
                 context = context,
@@ -1095,10 +1142,28 @@ fun AABrowseApp(
                                                 onLoginSubmitted = viewModel::onLoginSubmitted,
                                                 onLoginFormPresence = viewModel::onLoginFormPresence,
                                                 onMediaPlayingChanged = { tabId, playing ->
+                                                    if (playing) {
+                                                        lastMediaTabId = tabId
+                                                        mediaNotificationPausedHold = true
+                                                    }
                                                     playingMediaTabIds = if (playing) {
                                                         playingMediaTabIds + tabId
                                                     } else {
                                                         playingMediaTabIds - tabId
+                                                    }
+                                                },
+                                                onMediaProgressChanged = { tabId, playing, posMs, durMs ->
+                                                    if (playing) {
+                                                        lastMediaTabId = tabId
+                                                        mediaNotificationPausedHold = true
+                                                    }
+                                                    if (latestMediaServiceActive) {
+                                                        BackgroundMediaService.updateProgress(
+                                                            context = context,
+                                                            isPlaying = playing,
+                                                            positionMs = posMs,
+                                                            durationMs = durMs
+                                                        )
                                                     }
                                                 },
                                                 onShowFullscreenView = { view, callback ->

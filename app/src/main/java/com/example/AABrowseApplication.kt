@@ -56,6 +56,48 @@ class AABrowseApplication : Application() {
         }
     }
 
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    @Volatile
+    var activeWebViewPool: com.example.browser.WebViewPool? = null
+
+    @Volatile
+    var activeMediaTabId: String? = null
+
+    @Volatile
+    var onBackgroundPlayStoppedByUser: (() -> Unit)? = null
+
+    @Volatile
+    var onMediaNotificationUserAction: ((isPlaying: Boolean) -> Unit)? = null
+
+    fun dispatchBackgroundMediaCommand(command: String, seekPosMs: Long = -1L): Boolean {
+        val pool = activeWebViewPool ?: return false
+        mainHandler.post {
+            if (command == com.example.browser.BackgroundMediaService.CMD_PLAY) {
+                onMediaNotificationUserAction?.invoke(true)
+            } else if (command == com.example.browser.BackgroundMediaService.CMD_PAUSE) {
+                onMediaNotificationUserAction?.invoke(false)
+            }
+            pool.controlBackgroundMedia(
+                command = command,
+                preferredTabId = activeMediaTabId,
+                seekPosMs = seekPosMs
+            )
+        }
+        return true
+    }
+
+    fun notifyBackgroundPlayStoppedFromNotification(): Boolean {
+        val pool = activeWebViewPool
+        val callback = onBackgroundPlayStoppedByUser
+        if (pool == null && callback == null) return false
+        mainHandler.post {
+            callback?.invoke()
+            pool?.stopBackgroundPlayAndPauseMedia()
+        }
+        return true
+    }
+
     fun persistAudioEffectConfigAsync(config: com.example.audio.AudioEffectConfig) {
         audioEffectManager.applyConfig(config)
         appScope.launch {

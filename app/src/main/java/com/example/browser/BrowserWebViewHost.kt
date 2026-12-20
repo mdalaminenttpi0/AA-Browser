@@ -152,6 +152,12 @@ class WebViewPool {
     private var lastBackgroundPlayApplied: Boolean? = null
     internal var isAppInBackground: Boolean = false
         private set
+    @Volatile
+    private var lastMediaTabId: String? = null
+
+    internal fun markMediaTabActive(tabId: String) {
+        lastMediaTabId = tabId
+    }
 
     internal fun updateTapSnapshot(tabId: String, mainUrl: String?, isTrap: Boolean) {
         tapSnapshots[tabId] = TapTargetSnapshot(
@@ -387,14 +393,46 @@ class WebViewPool {
         }
     }
 
-    fun controlBackgroundMedia(command: String) {
-        val quoted = JSONObject.quote(command)
-        views.values.forEach { wv ->
+    fun controlBackgroundMedia(
+        command: String,
+        preferredTabId: String? = null,
+        seekPosMs: Long = -1L
+    ) {
+        val quotedCmd = JSONObject.quote(command)
+        val argExpr = if (seekPosMs >= 0L) (seekPosMs / 1000.0).toString() else "undefined"
+        val isBroadcastAll = command == BackgroundMediaService.CMD_PAUSE ||
+            command == BackgroundMediaService.CMD_DUCK_START ||
+            command == BackgroundMediaService.CMD_DUCK_END
+
+        val targetViews: Collection<WebView> = if (isBroadcastAll) {
+            views.values
+        } else {
+            val chosen = preferredTabId?.let { views[it] }
+                ?: lastMediaTabId?.let { views[it] }
+            if (chosen != null) listOf(chosen) else views.values
+        }
+
+        val wakeWebView = command == BackgroundMediaService.CMD_PLAY ||
+            command == BackgroundMediaService.CMD_TOGGLE ||
+            command == BackgroundMediaService.CMD_REWIND ||
+            command == BackgroundMediaService.CMD_FORWARD ||
+            command == BackgroundMediaService.CMD_SEEK
+
+        targetViews.forEach { wv ->
             wv.post {
-                wv.evaluateJavascript(
-                    "window.__aaControlBgMedia && window.__aaControlBgMedia($quoted);",
-                    null
+                if (wakeWebView) {
+                    wv.onResume()
+                    wv.resumeTimers()
+                }
+                val fallbackInit = buildBackgroundPlayJs(
+                    enabled = (wv as? BackgroundPlayWebView)?.keepAliveInBackground == true,
+                    inBackground = isAppInBackground
                 )
+                val script = """
+                    if (!window.__aaControlBgMedia) { $fallbackInit }
+                    window.__aaControlBgMedia && window.__aaControlBgMedia($quotedCmd, $argExpr);
+                """.trimIndent()
+                wv.evaluateJavascript(script, null)
             }
         }
     }
@@ -656,6 +694,7 @@ private class AABrowseJsBridge(
     private val onLoginSubmittedCallback: (tabId: String, pageUrl: String, username: String, password: String) -> Unit,
     private val onLoginFormPresenceCallback: (tabId: String, hasPasswordField: Boolean) -> Unit,
     private val onMediaPlayingCallback: (tabId: String, isPlaying: Boolean) -> Unit,
+    private val onMediaProgressCallback: (tabId: String, isPlaying: Boolean, positionMs: Long, durationMs: Long) -> Unit,
     private val onWebAudioDspActiveCallback: (tabId: String, active: Boolean) -> Unit,
     private val onTapTargetCapturedCallback: (tabId: String, mainUrl: String?, isTrap: Boolean) -> Unit,
     private val onHiddenLinkDetectedCallback: (tabId: String, hiddenUrl: String, mainUrl: String?) -> Unit
@@ -678,6 +717,11 @@ private class AABrowseJsBridge(
     @JavascriptInterface
     fun onMediaPlaying(isPlaying: Boolean) {
         onMediaPlayingCallback(tabId, isPlaying)
+    }
+
+    @JavascriptInterface
+    fun onMediaProgress(isPlaying: Boolean, positionMs: Long, durationMs: Long) {
+        onMediaProgressCallback(tabId, isPlaying, positionMs, durationMs)
     }
 
     @JavascriptInterface
@@ -732,6 +776,7 @@ fun BrowserWebViewHost(
     onLoginSubmitted: (String, String, String, String) -> Unit,
     onLoginFormPresence: (String, Boolean) -> Unit,
     onMediaPlayingChanged: (String, Boolean) -> Unit = { _, _ -> },
+    onMediaProgressChanged: (tabId: String, isPlaying: Boolean, positionMs: Long, durationMs: Long) -> Unit = { _, _, _, _ -> },
     onShowFullscreenView: (View, WebChromeClient.CustomViewCallback) -> Unit,
     onHideFullscreenView: () -> Unit,
     onRenderProcessCrashed: (String) -> Unit,
@@ -841,10 +886,18 @@ fun BrowserWebViewHost(
                             onMediaPlayingCallback = { tId, playing ->
                                 wv.post {
                                     wv.keepScreenOn = playing
-                                    if (!playing) {
+                                    if (playing) {
+                                        pool.markMediaTabActive(tId)
+                                    } else {
                                         appAudioManager?.setWebAudioDspActive(tId, false)
                                     }
                                     onMediaPlayingChanged(tId, playing)
+                                }
+                            },
+                            onMediaProgressCallback = { tId, playing, posMs, durMs ->
+                                wv.post {
+                                    if (playing) pool.markMediaTabActive(tId)
+                                    onMediaProgressChanged(tId, playing, posMs, durMs)
                                 }
                             },
                             onWebAudioDspActiveCallback = { tId, active ->
@@ -1190,12 +1243,13 @@ fun BrowserWebViewHost(
                                 if (latestTab.isMuted) {
                                     view?.evaluateJavascript(buildMuteJs(true), null)
                                 }
-                                if (currentSettings.backgroundPlayEnabled) {
-                                    view?.evaluateJavascript(
-                                        buildBackgroundPlayJs(enabled = true, inBackground = pool.isAppInBackground),
-                                        null
-                                    )
-                                }
+                                view?.evaluateJavascript(
+                                    buildBackgroundPlayJs(
+                                        enabled = currentSettings.backgroundPlayEnabled,
+                                        inBackground = pool.isAppInBackground
+                                    ),
+                                    null
+                                )
                                 if (safeUrl.startsWith("http://", true) || safeUrl.startsWith("https://", true)) {
                                     view?.evaluateJavascript(HIDDEN_LINK_GUARD_JS, null)
                                     view?.evaluateJavascript(LOGIN_WATCHER_JS, null)
@@ -2044,8 +2098,36 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
     (function() {
         window.__aaBgPlay = $enabled;
         window.__aaInBg = $inBackground;
+        window.__aaFindMediaElements = window.__aaFindMediaElements || function() {
+            var found = [];
+            var seenDocs = [];
+            function walkRoot(root) {
+                if (!root || seenDocs.indexOf(root) !== -1) return;
+                seenDocs.push(root);
+                try {
+                    var media = root.querySelectorAll('video, audio');
+                    for (var i = 0; i < media.length; i++) {
+                        if (found.indexOf(media[i]) === -1) found.push(media[i]);
+                    }
+                    var all = root.querySelectorAll('*');
+                    for (var j = 0; j < all.length; j++) {
+                        if (all[j].shadowRoot) walkRoot(all[j].shadowRoot);
+                    }
+                    var iframes = root.querySelectorAll('iframe');
+                    for (var k = 0; k < iframes.length; k++) {
+                        try {
+                            var cd = iframes[k].contentDocument;
+                            if (cd) walkRoot(cd);
+                        } catch (_) {}
+                    }
+                } catch (_) {}
+            }
+            walkRoot(document);
+            return found;
+        };
+
         if (window.__aaBgPlay) {
-            document.querySelectorAll('video, audio').forEach(function(el) {
+            window.__aaFindMediaElements().forEach(function(el) {
                 if (!el.paused && !el.ended) {
                     el.__aaWantPlay = true;
                 }
@@ -2054,6 +2136,8 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
         if (!window.__aaBgHooked) {
             window.__aaBgHooked = true;
             window.__aaLastUserTap = 0;
+            window.__aaBgPaused = false;
+            window.__aaAllowSystemPause = false;
             ['pointerdown', 'touchstart', 'keydown', 'click'].forEach(function(ev) {
                 document.addEventListener(ev, function() {
                     window.__aaLastUserTap = Date.now();
@@ -2071,42 +2155,43 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
                         !!document.querySelector('script[src*="challenges.cloudflare.com"], iframe[src*="challenges.cloudflare.com"]') ||
                         (document.title && (document.title.indexOf('Just a moment') !== -1 || document.title.indexOf('Attention Required') !== -1));
                 };
-                if (isCfPage()) return;
-                var origHidden = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
-                var origVis = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState');
-                var origHasFocus = Document.prototype.hasFocus;
-                Object.defineProperty(document, 'hidden', {
-                    configurable: true,
-                    get: function() {
-                        if (window.__aaBgPlay && !isCfPage()) return false;
-                        return origHidden && origHidden.get ? origHidden.get.call(document) : false;
-                    }
-                });
-                Object.defineProperty(document, 'webkitHidden', {
-                    configurable: true,
-                    get: function() {
-                        if (window.__aaBgPlay && !isCfPage()) return false;
-                        return origHidden && origHidden.get ? origHidden.get.call(document) : false;
-                    }
-                });
-                Object.defineProperty(document, 'visibilityState', {
-                    configurable: true,
-                    get: function() {
-                        if (window.__aaBgPlay && !isCfPage()) return 'visible';
-                        return origVis && origVis.get ? origVis.get.call(document) : 'visible';
-                    }
-                });
-                Object.defineProperty(document, 'webkitVisibilityState', {
-                    configurable: true,
-                    get: function() {
-                        if (window.__aaBgPlay && !isCfPage()) return 'visible';
-                        return origVis && origVis.get ? origVis.get.call(document) : 'visible';
-                    }
-                });
-                document.hasFocus = function() {
-                    if (window.__aaBgPlay && !isCfPage()) return true;
-                    return origHasFocus ? origHasFocus.call(document) : true;
-                };
+                if (!isCfPage()) {
+                    var origHidden = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
+                    var origVis = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState');
+                    var origHasFocus = Document.prototype.hasFocus;
+                    Object.defineProperty(document, 'hidden', {
+                        configurable: true,
+                        get: function() {
+                            if (window.__aaBgPlay && !isCfPage()) return false;
+                            return origHidden && origHidden.get ? origHidden.get.call(document) : false;
+                        }
+                    });
+                    Object.defineProperty(document, 'webkitHidden', {
+                        configurable: true,
+                        get: function() {
+                            if (window.__aaBgPlay && !isCfPage()) return false;
+                            return origHidden && origHidden.get ? origHidden.get.call(document) : false;
+                        }
+                    });
+                    Object.defineProperty(document, 'visibilityState', {
+                        configurable: true,
+                        get: function() {
+                            if (window.__aaBgPlay && !isCfPage()) return 'visible';
+                            return origVis && origVis.get ? origVis.get.call(document) : 'visible';
+                        }
+                    });
+                    Object.defineProperty(document, 'webkitVisibilityState', {
+                        configurable: true,
+                        get: function() {
+                            if (window.__aaBgPlay && !isCfPage()) return 'visible';
+                            return origVis && origVis.get ? origVis.get.call(document) : 'visible';
+                        }
+                    });
+                    document.hasFocus = function() {
+                        if (window.__aaBgPlay && !isCfPage()) return true;
+                        return origHasFocus ? origHasFocus.call(document) : true;
+                    };
+                }
             } catch (_) {}
 
             ['visibilitychange', 'webkitvisibilitychange', 'pagehide', 'freeze'].forEach(function(ev) {
@@ -2135,6 +2220,8 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
                     var el = e && e.target;
                     if (el && (el.tagName === 'VIDEO' || el.tagName === 'AUDIO')) {
                         el.__aaWantPlay = true;
+                        el.__aaWasControlled = true;
+                        window.__aaBgPaused = false;
                     }
                 }, true);
             });
@@ -2150,7 +2237,7 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
             window.__aaOrigMediaPause = origPause;
             HTMLMediaElement.prototype.pause = function() {
                 var sinceTap = Date.now() - (window.__aaLastUserTap || 0);
-                if (window.__aaBgPlay && !this.ended) {
+                if (window.__aaBgPlay && !window.__aaAllowSystemPause && !this.ended) {
                     if (window.__aaInBg || (sinceTap > 1200 && this.currentTime > 0 && !this.paused)) {
                         return;
                     }
@@ -2162,9 +2249,9 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
             document.addEventListener('pause', function(e) {
                 var el = e && e.target;
                 if (!el || (el.tagName !== 'VIDEO' && el.tagName !== 'AUDIO')) return;
-                if (window.__aaBgPlay && window.__aaInBg && el.__aaWantPlay && !el.ended) {
+                if (window.__aaBgPlay && window.__aaInBg && !window.__aaBgPaused && el.__aaWantPlay && !el.ended) {
                     setTimeout(function() {
-                        if (window.__aaBgPlay && window.__aaInBg && el.__aaWantPlay && el.paused && !el.ended) {
+                        if (window.__aaBgPlay && window.__aaInBg && !window.__aaBgPaused && el.__aaWantPlay && el.paused && !el.ended) {
                             try {
                                 var p = el.play();
                                 if (p && p.catch) p.catch(function() {});
@@ -2180,9 +2267,9 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
             }, true);
 
             window.__aaResumeBgMedia = function() {
-                if (!window.__aaBgPlay) return;
-                document.querySelectorAll('video, audio').forEach(function(el) {
-                    if (el.__aaWantPlay && el.paused && !el.ended) {
+                if (!window.__aaBgPlay || window.__aaBgPaused) return;
+                window.__aaFindMediaElements().forEach(function(el) {
+                    if (el.__aaWantPlay && !el.__aaUserPaused && el.paused && !el.ended) {
                         try {
                             var p = el.play();
                             if (p && p.catch) p.catch(function() {});
@@ -2191,9 +2278,11 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
                 });
             };
 
-            window.__aaControlBgMedia = function(cmd) {
-                var list = Array.prototype.slice.call(document.querySelectorAll('video, audio'));
-                if (!list.length) return;
+            window.__aaControlBgMedia = function(cmd, arg) {
+                var list = window.__aaFindMediaElements();
+                var mp = null;
+                try { mp = document.getElementById('movie_player'); } catch (_) {}
+                if (!list.length && !mp) return;
                 var primary = null;
                 for (var i = 0; i < list.length; i++) {
                     if (!list[i].paused && !list[i].ended) {
@@ -2209,44 +2298,101 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
                         }
                     }
                 }
-                if (!primary) primary = list[0];
+                if (!primary) {
+                    for (var r = 0; r < list.length; r++) {
+                        if (list[r].readyState >= 1 || list[r].currentSrc || list[r].srcObject) {
+                            primary = list[r];
+                            break;
+                        }
+                    }
+                }
+                if (!primary && list.length) primary = list[0];
 
                 if (cmd === 'pause') {
-                    list.forEach(function(el) {
-                        if (!el.paused || el.__aaWantPlay) el.__aaWasControlled = true;
-                        el.__aaWantPlay = false;
-                        try {
-                            if (window.__aaOrigMediaPause) {
-                                window.__aaOrigMediaPause.call(el);
-                            } else {
-                                el.pause();
-                            }
-                        } catch (_) {}
-                    });
+                    window.__aaBgPaused = true;
+                    window.__aaAllowSystemPause = true;
+                    try {
+                        if (mp && typeof mp.pauseVideo === 'function') {
+                            try { mp.pauseVideo(); } catch (_) {}
+                        }
+                        list.forEach(function(el) {
+                            if (!el.paused || el.__aaWantPlay) el.__aaWasControlled = true;
+                            el.__aaWantPlay = false;
+                            el.__aaUserPaused = true;
+                            try {
+                                if (window.__aaOrigMediaPause) {
+                                    window.__aaOrigMediaPause.call(el);
+                                } else {
+                                    el.pause();
+                                }
+                            } catch (_) {}
+                        });
+                    } finally {
+                        window.__aaAllowSystemPause = false;
+                    }
                     if (window.__aaReportMediaState) window.__aaReportMediaState(true);
                 } else if (cmd === 'play') {
-                    primary.__aaWasControlled = true;
-                    primary.__aaWantPlay = true;
+                    window.__aaBgPaused = false;
                     try {
-                        var pp = primary.play();
-                        if (pp && pp.catch) pp.catch(function() {});
+                        if (window.__aaAudioCtx && window.__aaAudioCtx.state === 'suspended') {
+                            window.__aaAudioCtx.resume().catch(function() {});
+                        }
                     } catch (_) {}
-                    if (window.__aaReportMediaState) window.__aaReportMediaState(true);
+                    if (mp && typeof mp.playVideo === 'function') {
+                        try { mp.playVideo(); } catch (_) {}
+                    }
+                    if (primary) {
+                        primary.__aaWasControlled = true;
+                        primary.__aaWantPlay = true;
+                        primary.__aaUserPaused = false;
+                        try {
+                            var pp = primary.play();
+                            if (pp && pp.catch) pp.catch(function() {});
+                        } catch (_) {}
+                    }
+                    if (window.__aaReportMediaState) {
+                        window.__aaReportMediaState(true);
+                        setTimeout(function() { window.__aaReportMediaState(true); }, 250);
+                    }
                 } else if (cmd === 'toggle') {
-                    if (!primary.paused && !primary.ended) {
+                    var mpPlaying = false;
+                    try { mpPlaying = !!(mp && typeof mp.getPlayerState === 'function' && mp.getPlayerState() === 1); } catch (_) {}
+                    var elPlaying = !!(primary && !primary.paused && !primary.ended);
+                    if (elPlaying || mpPlaying) {
                         window.__aaControlBgMedia('pause');
                     } else {
                         window.__aaControlBgMedia('play');
                     }
                 } else if (cmd === 'rewind') {
                     try {
-                        primary.currentTime = Math.max(0, (primary.currentTime || 0) - 10);
+                        if (mp && typeof mp.getCurrentTime === 'function' && typeof mp.seekTo === 'function') {
+                            mp.seekTo(Math.max(0, mp.getCurrentTime() - 10), true);
+                        } else if (primary) {
+                            primary.currentTime = Math.max(0, (primary.currentTime || 0) - 10);
+                        }
                     } catch (_) {}
+                    if (window.__aaReportMediaProgress) window.__aaReportMediaProgress();
                 } else if (cmd === 'forward') {
                     try {
-                        var dur = (typeof primary.duration === 'number' && isFinite(primary.duration)) ? primary.duration : 1e9;
-                        primary.currentTime = Math.min(dur, (primary.currentTime || 0) + 10);
+                        if (mp && typeof mp.getCurrentTime === 'function' && typeof mp.seekTo === 'function') {
+                            var mpDur = (typeof mp.getDuration === 'function' && mp.getDuration() > 0) ? mp.getDuration() : 1e9;
+                            mp.seekTo(Math.min(mpDur, mp.getCurrentTime() + 10), true);
+                        } else if (primary) {
+                            var dur = (typeof primary.duration === 'number' && isFinite(primary.duration)) ? primary.duration : 1e9;
+                            primary.currentTime = Math.min(dur, (primary.currentTime || 0) + 10);
+                        }
                     } catch (_) {}
+                    if (window.__aaReportMediaProgress) window.__aaReportMediaProgress();
+                } else if (cmd === 'seek') {
+                    var targetSec = Math.max(0, Number(arg) || 0);
+                    try {
+                        if (mp && typeof mp.seekTo === 'function') {
+                            mp.seekTo(targetSec, true);
+                        } else if (primary) {
+                            primary.currentTime = targetSec;
+                        }
+                    } catch (_) {}
+                    if (window.__aaReportMediaProgress) window.__aaReportMediaProgress();
                 } else if (cmd === 'duck_start') {
                     list.forEach(function(el) {
                         if (el.__aaOrigVol === undefined) el.__aaOrigVol = el.volume;
@@ -2370,14 +2516,39 @@ private val LOGIN_WATCHER_JS = """
 
 private val MEDIA_PLAYBACK_WATCHER_JS = """
     (function() {
+        function getAllMedia() {
+            if (window.__aaFindMediaElements) return window.__aaFindMediaElements();
+            return Array.prototype.slice.call(document.querySelectorAll('video, audio'));
+        }
         function isAnyMediaPlaying() {
-            var els = document.querySelectorAll('video, audio');
+            var els = getAllMedia();
             for (var i = 0; i < els.length; i++) {
                 var el = els[i];
                 if (!el.paused && !el.ended) return true;
             }
             return false;
         }
+        function findPrimaryMedia() {
+            var els = getAllMedia();
+            for (var i = 0; i < els.length; i++) {
+                if (!els[i].paused && !els[i].ended) return els[i];
+            }
+            for (var j = 0; j < els.length; j++) {
+                if (els[j].__aaWasControlled || els[j].currentTime > 0) return els[j];
+            }
+            return els[0] || null;
+        }
+        window.__aaReportMediaProgress = function() {
+            if (!window.AABrowseBridge || !window.AABrowseBridge.onMediaProgress) return;
+            var el = findPrimaryMedia();
+            if (!el) return;
+            var playing = (!el.paused && !el.ended) || isAnyMediaPlaying();
+            var posMs = Math.max(0, Math.round((el.currentTime || 0) * 1000));
+            var durMs = (typeof el.duration === 'number' && isFinite(el.duration) && el.duration > 0)
+                ? Math.round(el.duration * 1000)
+                : -1;
+            window.AABrowseBridge.onMediaProgress(playing, posMs, durMs);
+        };
         var pauseDebounce = null;
         window.__aaReportMediaState = function(immediate) {
             var playing = isAnyMediaPlaying();
@@ -2392,6 +2563,7 @@ private val MEDIA_PLAYBACK_WATCHER_JS = """
                         window.AABrowseBridge.onMediaPlaying(true);
                     }
                 }
+                window.__aaReportMediaProgress();
                 return;
             }
             var notifyStopped = function() {
@@ -2403,6 +2575,7 @@ private val MEDIA_PLAYBACK_WATCHER_JS = """
                         window.AABrowseBridge.onMediaPlaying(stillPlaying);
                     }
                 }
+                window.__aaReportMediaProgress();
             };
             if (immediate) {
                 if (pauseDebounce) clearTimeout(pauseDebounce);
@@ -2433,9 +2606,24 @@ private val MEDIA_PLAYBACK_WATCHER_JS = """
                 }
             }, true);
         });
+        document.addEventListener('seeked', function(e) {
+            var t = e && e.target;
+            if (t && (t.tagName === 'VIDEO' || t.tagName === 'AUDIO')) {
+                window.__aaReportMediaProgress();
+            }
+        }, true);
         window.addEventListener('yt-navigate-finish', function() {
             setTimeout(function() { window.__aaReportMediaState(false); }, 300);
         }, true);
+        setInterval(function() {
+            if (isAnyMediaPlaying()) {
+                if (window.__aaLastReportedPlaying !== true) {
+                    window.__aaReportMediaState(true);
+                } else {
+                    window.__aaReportMediaProgress();
+                }
+            }
+        }, 1200);
         window.__aaReportMediaState(true);
     })();
 """.trimIndent()
@@ -2507,8 +2695,8 @@ private val YOUTUBE_COMPAT_JS = """
                     var v = videos[j];
                     if (!v.isConnected) continue;
                     var sinceTap = Date.now() - (window.__aaYtLastTap || 0);
-                    var allowBgRecover = window.__aaBgPlay && window.__aaInBg;
-                    if (v.__aaSeenPlayback && !v.__aaUserPaused && v.paused && !v.ended && v.currentTime > 1.0 && v.readyState >= 2 && (allowBgRecover || sinceTap > 1600)) {
+                    var allowBgRecover = window.__aaBgPlay && window.__aaInBg && !window.__aaBgPaused;
+                    if (v.__aaSeenPlayback && !v.__aaUserPaused && !window.__aaBgPaused && v.paused && !v.ended && v.currentTime > 1.0 && v.readyState >= 2 && (allowBgRecover || sinceTap > 1600)) {
                         var now = Date.now();
                         if (now - recoverWindowStart > 15000) {
                             recoverWindowStart = now;
