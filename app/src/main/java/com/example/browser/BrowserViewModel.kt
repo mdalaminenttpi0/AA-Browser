@@ -16,8 +16,10 @@ import com.example.adblock.BlockedRequestLog
 import com.example.audio.AudioDspMath
 import com.example.audio.AudioDspStatus
 import com.example.audio.AudioEffectConfig
+import com.example.audio.AudioPreviewPlayer
 import com.example.audio.BUILT_IN_EQ_PRESETS
 import com.example.audio.EqBandCount
+import com.example.audio.EqDspEngine
 import com.example.audio.EqPreset
 import com.example.audio.ReverbRoom
 import com.example.audio.SurroundSpeaker
@@ -124,6 +126,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val prefsRepo = app.preferencesRepository
     val adBlockEngine = app.adBlockEngine
     val ttsManager = BrowserTtsManager(application)
+    private val audioPreviewPlayer = AudioPreviewPlayer(app.audioEffectManager)
+    val isAudioPreviewPlaying: StateFlow<Boolean> = audioPreviewPlayer.isPlaying
     val audioDspStatus: StateFlow<AudioDspStatus> = app.audioEffectManager.status
 
     val settings: StateFlow<BrowserSettings> = prefsRepo.settingsFlow.stateIn(
@@ -309,6 +313,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     override fun onCleared() {
         eqPersistJob?.cancel()
         eqPersistJob = null
+        audioPreviewPlayer.stop()
         _liveEqOverlay.value?.let { pending ->
             app.persistAudioEffectConfigAsync(pending)
             _liveEqOverlay.value = null
@@ -1948,6 +1953,23 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun setEqDspEngine(engine: EqDspEngine) {
+        updateAudioConfigImmediate { cfg ->
+            cfg.copy(dspEngine = engine)
+        }
+    }
+
+    fun toggleAudioPreview() {
+        if (!currentAudioConfig().enabled) {
+            setEqEnabled(true)
+        }
+        audioPreviewPlayer.toggle()
+    }
+
+    fun stopAudioPreview() {
+        audioPreviewPlayer.stop()
+    }
+
     fun resetEqAnd3D() {
         val flat = BUILT_IN_EQ_PRESETS.first { it.id == "flat" }
         updateAudioConfigImmediate { cfg ->
@@ -1961,7 +1983,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 loudnessGain = 0f,
                 reverbRoom = ReverbRoom.NONE,
                 speakerMask = 0xFF,
-                customPresets = cfg.customPresets
+                customPresets = cfg.customPresets,
+                dspEngine = cfg.dspEngine
             )
         }
         _snackbarMessages.tryEmit("Equalizer & 3D Surround reset")

@@ -164,6 +164,12 @@ enum class ReverbRoom(val presetId: Short, val label: String) {
     PLATE(6, "Vocal Plate")
 }
 
+enum class EqDspEngine(val label: String) {
+    AUTO("Auto Studio"),
+    STUDIO_DP("Studio 20-Band"),
+    CLASSIC_HW("Classic HW EQ")
+}
+
 data class EqPreset(
     val id: String,
     val name: String,
@@ -188,6 +194,7 @@ data class AudioEffectConfig(
     val reverbRoom: ReverbRoom = ReverbRoom.NONE,
     val speakerMask: Int = DEFAULT_SPEAKER_MASK,
     val speakerRotationDeg: Float = 0f,
+    val dspEngine: EqDspEngine = EqDspEngine.AUTO,
     val customPresets: List<EqPreset> = emptyList()
 ) {
     fun displayedBandGains(): List<Float> = AudioDspMath.extractBandsForMode(bands20Db, bandCount)
@@ -202,7 +209,15 @@ data class SpatialDspProfile(
     val effectiveBassStrength: Int,
     val effectiveVirtualizerStrength: Int,
     val effectiveLoudnessMb: Int,
-    val effectiveReverbPreset: Short
+    val effectiveReverbPreset: Short,
+    val leftInputGainDb: Float = 0f,
+    val rightInputGainDb: Float = 0f,
+    val leftStageGain: Float = 1f,
+    val rightStageGain: Float = 1f,
+    val centerStageGain: Float = 1f,
+    val subStageGain: Float = 1f,
+    val rearDepthFactor: Float = 1f,
+    val stereoWidth: Float = 1f
 )
 
 data class AudioDspStatus(
@@ -614,13 +629,21 @@ object AudioDspMath {
 
         if (activeCount == 0) {
             return SpatialDspProfile(
-                centerChannelGainsDb = activeGains.map { (it - 3.5f).coerceAtLeast(MIN_EQ_DB) },
-                leftChannelGainsDb = activeGains.map { (it - 3.5f).coerceAtLeast(MIN_EQ_DB) },
-                rightChannelGainsDb = activeGains.map { (it - 3.5f).coerceAtLeast(MIN_EQ_DB) },
+                centerChannelGainsDb = activeGains.map { (it - 8.0f).coerceAtLeast(MIN_EQ_DB) },
+                leftChannelGainsDb = activeGains.map { (it - 8.0f).coerceAtLeast(MIN_EQ_DB) },
+                rightChannelGainsDb = activeGains.map { (it - 8.0f).coerceAtLeast(MIN_EQ_DB) },
                 effectiveBassStrength = 0,
                 effectiveVirtualizerStrength = 0,
                 effectiveLoudnessMb = 0,
-                effectiveReverbPreset = ReverbRoom.NONE.presetId
+                effectiveReverbPreset = ReverbRoom.NONE.presetId,
+                leftInputGainDb = -36f,
+                rightInputGainDb = -36f,
+                leftStageGain = 0.04f,
+                rightStageGain = 0.04f,
+                centerStageGain = 0.04f,
+                subStageGain = 0f,
+                rearDepthFactor = 0f,
+                stereoWidth = 0f
             )
         }
 
@@ -630,51 +653,83 @@ object AudioDspMath {
         val subOn = SurroundSpeaker.SUBWOOFER_LFE.isEnabledIn(config.speakerMask)
         val rearCount = enabledSpeakers.count { it.frontBackBias < -0.1f }
 
-        // Differential L/R balance based on left/right speaker bank toggling (subtle acoustic staging)
+        // Distinct L/R speaker-bank staging so muting a side or switching stage presets is immediately audible
         val maxSideWeight = 2.6f
-        val leftLevelBiasDb = ((leftWeightSum - rightWeightSum) / maxSideWeight).coerceIn(-1f, 1f) * 3.8f +
-            if (leftWeightSum <= 0.01f) -6.0f else 0f
-        val rightLevelBiasDb = ((rightWeightSum - leftWeightSum) / maxSideWeight).coerceIn(-1f, 1f) * 3.8f +
-            if (rightWeightSum <= 0.01f) -6.0f else 0f
+        val leftRatio = (leftWeightSum / maxSideWeight).coerceIn(0f, 1f)
+        val rightRatio = (rightWeightSum / maxSideWeight).coerceIn(0f, 1f)
+        val leftInputGainDb = when {
+            leftWeightSum <= 0.01f && centerOn -> -18.0f
+            leftWeightSum <= 0.01f -> -26.0f
+            else -> (-3.5f * (1f - leftRatio)).coerceAtMost(0f)
+        }
+        val rightInputGainDb = when {
+            rightWeightSum <= 0.01f && centerOn -> -18.0f
+            rightWeightSum <= 0.01f -> -26.0f
+            else -> (-3.5f * (1f - rightRatio)).coerceAtMost(0f)
+        }
+        val leftStageGain = when {
+            leftWeightSum <= 0.01f -> if (centerOn) 0.18f else 0.05f
+            else -> (0.55f + 0.45f * leftRatio).coerceIn(0.4f, 1.1f)
+        }
+        val rightStageGain = when {
+            rightWeightSum <= 0.01f -> if (centerOn) 0.18f else 0.05f
+            else -> (0.55f + 0.45f * rightRatio).coerceIn(0.4f, 1.1f)
+        }
+
+        val leftLevelBiasDb = ((leftWeightSum - rightWeightSum) / maxSideWeight).coerceIn(-1f, 1f) * 3.5f
+        val rightLevelBiasDb = ((rightWeightSum - leftWeightSum) / maxSideWeight).coerceIn(-1f, 1f) * 3.5f
+        val virtUnitRaw = clampEffectUnit(config.virtualizer3D)
 
         val freqs = config.bandCount.frequenciesHz
         val leftChannel = activeGains.mapIndexed { idx, baseDb ->
             val hz = freqs[idx]
             val subAdj = when {
-                hz <= 125 && subOn -> 1.4f
-                hz <= 125 && !subOn -> -2.2f
+                hz <= 125 && subOn -> 2.0f
+                hz <= 125 && !subOn -> -5.5f
                 else -> 0f
             }
             val vocalAdj = when {
-                hz in 400..3600 && centerOn -> 0.8f
-                hz in 400..3600 && !centerOn -> -1.4f
+                hz in 400..3600 && centerOn -> 1.1f
+                hz in 400..3600 && !centerOn -> -2.4f
                 else -> 0f
             }
-            val airAdj = if (hz >= 4000 && rearCount > 0) (rearCount / 3f) * 1.1f else 0f
-            clampEqDb(baseDb + leftLevelBiasDb + subAdj + vocalAdj + airAdj)
+            val spatialTilt = when {
+                hz in 1000..2600 -> virtUnitRaw * 1.1f
+                hz in 3500..7500 -> -virtUnitRaw * 0.6f
+                else -> 0f
+            }
+            val airAdj = if (hz >= 4000 && rearCount > 0) (rearCount / 3f) * (1.2f + virtUnitRaw * 1.2f) else 0f
+            clampEqDb(baseDb + leftLevelBiasDb + subAdj + vocalAdj + spatialTilt + airAdj)
         }
 
         val rightChannel = activeGains.mapIndexed { idx, baseDb ->
             val hz = freqs[idx]
             val subAdj = when {
-                hz <= 125 && subOn -> 1.4f
-                hz <= 125 && !subOn -> -2.2f
+                hz <= 125 && subOn -> 2.0f
+                hz <= 125 && !subOn -> -5.5f
                 else -> 0f
             }
             val vocalAdj = when {
-                hz in 400..3600 && centerOn -> 0.8f
-                hz in 400..3600 && !centerOn -> -1.4f
+                hz in 400..3600 && centerOn -> 1.1f
+                hz in 400..3600 && !centerOn -> -2.4f
                 else -> 0f
             }
-            val airAdj = if (hz >= 4000 && rearCount > 0) (rearCount / 3f) * 1.1f else 0f
-            clampEqDb(baseDb + rightLevelBiasDb + subAdj + vocalAdj + airAdj)
+            val spatialTilt = when {
+                hz in 1000..2600 -> -virtUnitRaw * 0.6f
+                hz in 3500..7500 -> virtUnitRaw * 1.1f
+                else -> 0f
+            }
+            val airAdj = if (hz >= 4000 && rearCount > 0) (rearCount / 3f) * (1.2f + virtUnitRaw * 1.2f) else 0f
+            clampEqDb(baseDb + rightLevelBiasDb + subAdj + vocalAdj + spatialTilt + airAdj)
         }
 
-        val bassUnit = clampEffectUnit(config.bassBoost) * (if (subOn) 1.0f else 0.35f)
-        val surroundEngagement = (activeCount / 8f).coerceIn(0.15f, 1f) *
-            ((rearCount + if (centerOn) 1 else 0).coerceAtLeast(1) / 5f).coerceIn(0.35f, 1f)
-        val virtUnit = clampEffectUnit(config.virtualizer3D) * surroundEngagement
-        val loudMb = (clampEffectUnit(config.loudnessGain) * 1100f * (if (centerOn) 1.0f else 0.72f)).roundToInt()
+        val bassUnit = clampEffectUnit(config.bassBoost) * (if (subOn) 1.0f else 0.25f)
+        val rearDepthFactor = (rearCount / 4f).coerceIn(0.15f, 1.0f)
+        val surroundEngagement = (activeCount / 8f).coerceIn(0.25f, 1f) *
+            ((rearCount + if (centerOn) 1 else 0).coerceAtLeast(1) / 5f).coerceIn(0.45f, 1f)
+        val virtUnit = virtUnitRaw * surroundEngagement
+        val loudMb = (clampEffectUnit(config.loudnessGain) * 1200f * (if (centerOn) 1.0f else 0.72f)).roundToInt()
+        val stereoWidth = 1.0f + virtUnitRaw * 1.45f * (0.35f + 0.65f * rearDepthFactor)
 
         return SpatialDspProfile(
             centerChannelGainsDb = activeGains,
@@ -683,8 +738,42 @@ object AudioDspMath {
             effectiveBassStrength = (bassUnit * 1000f).roundToInt().coerceIn(0, 1000),
             effectiveVirtualizerStrength = (virtUnit * 1000f).roundToInt().coerceIn(0, 1000),
             effectiveLoudnessMb = loudMb.coerceIn(0, 1200),
-            effectiveReverbPreset = config.reverbRoom.presetId
+            effectiveReverbPreset = config.reverbRoom.presetId,
+            leftInputGainDb = leftInputGainDb,
+            rightInputGainDb = rightInputGainDb,
+            leftStageGain = leftStageGain,
+            rightStageGain = rightStageGain,
+            centerStageGain = if (centerOn) 1.0f else 0.40f,
+            subStageGain = if (subOn) (0.75f + 0.75f * clampEffectUnit(config.bassBoost)) else 0.15f,
+            rearDepthFactor = rearDepthFactor,
+            stereoWidth = stereoWidth
         )
+    }
+
+    fun toWebAudioPayloadJson(config: AudioEffectConfig): String {
+        val gains = extractBandsForMode(config.bands20Db, config.bandCount)
+        val freqs = config.bandCount.frequenciesHz
+        val profile = computeSpatialDspProfile(config)
+        val freqsJson = freqs.joinToString(",")
+        val gainsJson = gains.joinToString(",") { String.format(Locale.US, "%.2f", clampEqDb(it)) }
+        return buildString {
+            append('{')
+            append("\"enabled\":").append(config.enabled).append(',')
+            append("\"bandCount\":").append(config.bandCount.count).append(',')
+            append("\"freqs\":[").append(freqsJson).append("],")
+            append("\"gains\":[").append(gainsJson).append("],")
+            append("\"bassBoost\":").append(String.format(Locale.US, "%.3f", clampEffectUnit(config.bassBoost))).append(',')
+            append("\"virtualizer3D\":").append(String.format(Locale.US, "%.3f", clampEffectUnit(config.virtualizer3D))).append(',')
+            append("\"loudnessGain\":").append(String.format(Locale.US, "%.3f", clampEffectUnit(config.loudnessGain))).append(',')
+            append("\"reverbRoom\":\"").append(config.reverbRoom.name).append("\",")
+            append("\"leftGain\":").append(String.format(Locale.US, "%.3f", profile.leftStageGain)).append(',')
+            append("\"rightGain\":").append(String.format(Locale.US, "%.3f", profile.rightStageGain)).append(',')
+            append("\"centerGain\":").append(String.format(Locale.US, "%.3f", profile.centerStageGain)).append(',')
+            append("\"subGain\":").append(String.format(Locale.US, "%.3f", profile.subStageGain)).append(',')
+            append("\"rearDepth\":").append(String.format(Locale.US, "%.3f", profile.rearDepthFactor)).append(',')
+            append("\"stereoWidth\":").append(String.format(Locale.US, "%.3f", profile.stereoWidth))
+            append('}')
+        }
     }
 
     fun formatDb(db: Float): String {

@@ -1311,6 +1311,7 @@ class BrowserLogicTest {
                     loudnessGain = 0.33f,
                     reverbRoom = com.example.audio.ReverbRoom.MEDIUM_HALL,
                     speakerMask = 0b10101011,
+                    dspEngine = com.example.audio.EqDspEngine.STUDIO_DP,
                     customPresets = listOf(
                         com.example.audio.EqPreset(
                             id = "user_eq_9",
@@ -1364,6 +1365,7 @@ class BrowserLogicTest {
         assertEquals(6.5f, importedSettings.audioEffectConfig.bands20Db[0], 0.01f)
         assertEquals(com.example.audio.ReverbRoom.MEDIUM_HALL, importedSettings.audioEffectConfig.reverbRoom)
         assertEquals(0b10101011, importedSettings.audioEffectConfig.speakerMask)
+        assertEquals(com.example.audio.EqDspEngine.STUDIO_DP, importedSettings.audioEffectConfig.dspEngine)
         assertEquals("Car 3D", importedSettings.audioEffectConfig.customPresets.single().name)
 
         // Selective export excludes omitted categories
@@ -1511,5 +1513,30 @@ class BrowserLogicTest {
         assertEquals(com.example.audio.ReverbRoom.MEDIUM_HALL, decoded.single().reverbRoom)
         assertEquals(0b10101011, decoded.single().speakerMask)
         assertEquals(8.5f, decoded.single().bands20Db[0], 0.05f)
+
+        // 6. Left-bank mute creates clear L/R input gain & stage separation and stereo width scales with 3D
+        val rightOnlyMask = (1 shl com.example.audio.SurroundSpeaker.FRONT_RIGHT.index) or
+            (1 shl com.example.audio.SurroundSpeaker.RIGHT_SURROUND.index) or
+            (1 shl com.example.audio.SurroundSpeaker.REAR_RIGHT.index)
+        val rightOnlyProfile = com.example.audio.AudioDspMath.computeSpatialDspProfile(
+            baseCfg.copy(speakerMask = rightOnlyMask)
+        )
+        assertTrue(rightOnlyProfile.leftInputGainDb <= -20f)
+        assertTrue(rightOnlyProfile.rightInputGainDb > -4f)
+        assertTrue(rightOnlyProfile.leftStageGain < 0.25f)
+        assertTrue(rightOnlyProfile.rightStageGain > 0.85f)
+
+        val low3dProfile = com.example.audio.AudioDspMath.computeSpatialDspProfile(baseCfg.copy(virtualizer3D = 0f))
+        assertTrue(allOnProfile.stereoWidth > low3dProfile.stereoWidth)
+
+        // 7. Web Audio DSP JSON payload includes bands, 3D width, and speaker staging fields
+        val payloadJson = com.example.audio.AudioDspMath.toWebAudioPayloadJson(
+            baseCfg.copy(bandCount = com.example.audio.EqBandCount.TWENTY)
+        )
+        assertTrue(payloadJson.contains("\"enabled\":true"))
+        assertTrue(payloadJson.contains("\"bandCount\":20"))
+        assertTrue(payloadJson.contains("\"freqs\":[31,45,62"))
+        assertTrue(payloadJson.contains("\"stereoWidth\":"))
+        assertTrue(payloadJson.contains("\"leftGain\":"))
     }
 }

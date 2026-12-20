@@ -63,6 +63,8 @@ import kotlin.math.abs
 import kotlinx.coroutines.delay
 import com.example.adblock.AdBlockEngine
 import com.example.adblock.BlockedRequestLog
+import com.example.audio.AudioDspMath
+import com.example.audio.AudioEffectConfig
 import com.example.data.local.CosmeticRuleEntity
 import com.example.data.local.CustomAdRuleEntity
 import com.example.data.local.ExtensionEntity
@@ -406,6 +408,22 @@ class WebViewPool {
         }
     }
 
+    fun dispatchAudioDspConfig(config: AudioEffectConfig) {
+        val payloadJson = AudioDspMath.toWebAudioPayloadJson(config)
+        val fullInitJs = buildWebAudioDspJs(config)
+        views.values.forEach { wv ->
+            wv.post {
+                val u = wv.url.orEmpty()
+                if (u.isNotBlank() && u != "about:blank" && !u.startsWith("chrome-error://")) {
+                    wv.evaluateJavascript(
+                        "if(window.__aaUpdateDspConfig){window.__aaUpdateDspConfig($payloadJson);}else{$fullInitJs}",
+                        null
+                    )
+                }
+            }
+        }
+    }
+
     fun syncParkedViews(
         parkContainer: ViewGroup,
         visibleTabId: String?,
@@ -677,6 +695,7 @@ fun BrowserWebViewHost(
     pool: WebViewPool,
     activeTab: BrowserTab,
     settings: BrowserSettings,
+    audioEffectConfig: AudioEffectConfig = settings.audioEffectConfig,
     customAdRules: List<CustomAdRuleEntity>,
     siteSettings: List<SiteSettingEntity>,
     cosmeticRules: List<CosmeticRuleEntity>,
@@ -712,6 +731,7 @@ fun BrowserWebViewHost(
     modifier: Modifier = Modifier
 ) {
     val latestSettings by rememberUpdatedState(settings)
+    val latestAudioEffectConfig by rememberUpdatedState(audioEffectConfig)
     val latestCustomRules by rememberUpdatedState(customAdRules)
     val latestSiteSettings by rememberUpdatedState(siteSettings)
     val latestCosmeticRules by rememberUpdatedState(cosmeticRules)
@@ -1167,6 +1187,7 @@ fun BrowserWebViewHost(
                                         view?.evaluateJavascript(YOUTUBE_COMPAT_JS, null)
                                     }
                                 }
+                                view?.evaluateJavascript(buildWebAudioDspJs(latestAudioEffectConfig), null)
                                 view?.evaluateJavascript(BijoyUnicodeConverter.BIJOY_WEB_DOM_CONVERTER_JS, null)
                             }
 
@@ -2734,5 +2755,362 @@ private val HIDDEN_LINK_GUARD_JS = """
         } catch (_) {}
     })();
 """.trimIndent()
+
+internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
+    val payloadJson = AudioDspMath.toWebAudioPayloadJson(config)
+    return """
+        (function() {
+            var cfg = $payloadJson;
+            window.__aaDspConfig = cfg;
+
+            if (window.__aaWebAudioDspInstalled) {
+                if (window.__aaUpdateDspConfig) window.__aaUpdateDspConfig(cfg);
+                return;
+            }
+            window.__aaWebAudioDspInstalled = true;
+
+            var AC = window.AudioContext || window.webkitAudioContext;
+            if (!AC) {
+                window.__aaUpdateDspConfig = function(next) { window.__aaDspConfig = next; };
+                return;
+            }
+
+            var dsp = null;
+            var hookedSet = (typeof WeakSet === 'function') ? new WeakSet() : null;
+            var impulseCache = {};
+
+            function buildImpulse(ctx, room) {
+                if (!room || room === 'NONE') return null;
+                if (impulseCache[room]) return impulseCache[room];
+                var duration = 0.7;
+                var decay = 3.2;
+                if (room === 'SMALL_ROOM') { duration = 0.45; decay = 3.8; }
+                else if (room === 'MEDIUM_ROOM') { duration = 0.85; decay = 3.1; }
+                else if (room === 'LARGE_ROOM') { duration = 1.25; decay = 2.6; }
+                else if (room === 'MEDIUM_HALL') { duration = 1.65; decay = 2.2; }
+                else if (room === 'LARGE_HALL') { duration = 2.2; decay = 1.9; }
+                else if (room === 'PLATE') { duration = 1.1; decay = 2.9; }
+                var rate = ctx.sampleRate || 44100;
+                var len = Math.max(1024, Math.floor(rate * duration));
+                var buf = ctx.createBuffer(2, len, rate);
+                for (var ch = 0; ch < 2; ch++) {
+                    var data = buf.getChannelData(ch);
+                    for (var i = 0; i < len; i++) {
+                        var env = Math.pow(1 - (i / len), decay);
+                        data[i] = (Math.random() * 2 - 1) * env * 0.42;
+                    }
+                }
+                impulseCache[room] = buf;
+                return buf;
+            }
+
+            function ensureDsp() {
+                if (dsp) return dsp;
+                var ctx = new AC();
+
+                var inputNode = ctx.createGain();
+                var bassShelf = ctx.createBiquadFilter();
+                bassShelf.type = 'lowshelf';
+                bassShelf.frequency.value = 78;
+
+                var eqFilters = [];
+                var head = bassShelf;
+                inputNode.connect(bassShelf);
+                for (var i = 0; i < 20; i++) {
+                    var f = ctx.createBiquadFilter();
+                    f.type = 'peaking';
+                    f.Q.value = 2.4;
+                    f.frequency.value = 1000;
+                    f.gain.value = 0;
+                    head.connect(f);
+                    head = f;
+                    eqFilters.push(f);
+                }
+
+                // True Mid-Side Stereo Matrix + Haas Cross-Feed 3D Surround
+                var splitter = ctx.createChannelSplitter(2);
+                head.connect(splitter);
+
+                var midL = ctx.createGain(); midL.gain.value = 0.5;
+                var midR = ctx.createGain(); midR.gain.value = 0.5;
+                var midBus = ctx.createGain(); midBus.gain.value = 1.0;
+                splitter.connect(midL, 0);
+                splitter.connect(midR, 1);
+                midL.connect(midBus);
+                midR.connect(midBus);
+
+                var sideL = ctx.createGain(); sideL.gain.value = 0.5;
+                var sideR = ctx.createGain(); sideR.gain.value = -0.5;
+                var sideBus = ctx.createGain(); sideBus.gain.value = 1.0;
+                splitter.connect(sideL, 0);
+                splitter.connect(sideR, 1);
+                sideL.connect(sideBus);
+                sideR.connect(sideBus);
+
+                var midToL = ctx.createGain(); midToL.gain.value = 1.0;
+                var midToR = ctx.createGain(); midToR.gain.value = 1.0;
+                var sideToL = ctx.createGain(); sideToL.gain.value = 1.0;
+                var sideToR = ctx.createGain(); sideToR.gain.value = -1.0;
+                midBus.connect(midToL);
+                midBus.connect(midToR);
+                sideBus.connect(sideToL);
+                sideBus.connect(sideToR);
+
+                var leftPre = ctx.createGain();
+                var rightPre = ctx.createGain();
+                midToL.connect(leftPre);
+                sideToL.connect(leftPre);
+                midToR.connect(rightPre);
+                sideToR.connect(rightPre);
+
+                // Haas 3D surround cross-ambience delay (~11ms / ~13ms)
+                var haasDelayL = ctx.createDelay(0.05);
+                haasDelayL.delayTime.value = 0.011;
+                var haasDelayR = ctx.createDelay(0.05);
+                haasDelayR.delayTime.value = 0.013;
+                var haasGainL = ctx.createGain(); haasGainL.gain.value = 0.0;
+                var haasGainR = ctx.createGain(); haasGainR.gain.value = 0.0;
+                splitter.connect(haasDelayL, 1);
+                haasDelayL.connect(haasGainL);
+                haasGainL.connect(leftPre);
+                splitter.connect(haasDelayR, 0);
+                haasDelayR.connect(haasGainR);
+                haasGainR.connect(rightPre);
+
+                var leftStage = ctx.createGain(); leftStage.gain.value = 1.0;
+                var rightStage = ctx.createGain(); rightStage.gain.value = 1.0;
+                leftPre.connect(leftStage);
+                rightPre.connect(rightStage);
+
+                var merger = ctx.createChannelMerger(2);
+                leftStage.connect(merger, 0, 0);
+                rightStage.connect(merger, 0, 1);
+
+                // Dry + Room Acoustics Convolver + Loudness + Soft Safety Limiter
+                var dryGain = ctx.createGain(); dryGain.gain.value = 1.0;
+                var wetGain = ctx.createGain(); wetGain.gain.value = 0.0;
+                var convolver = ctx.createConvolver();
+                merger.connect(dryGain);
+                merger.connect(convolver);
+                convolver.connect(wetGain);
+
+                var postGain = ctx.createGain(); postGain.gain.value = 1.0;
+                dryGain.connect(postGain);
+                wetGain.connect(postGain);
+
+                var limiter = ctx.createDynamicsCompressor();
+                limiter.threshold.value = -2.0;
+                limiter.knee.value = 6.0;
+                limiter.ratio.value = 4.0;
+                limiter.attack.value = 0.004;
+                limiter.release.value = 0.09;
+
+                postGain.connect(limiter);
+                limiter.connect(ctx.destination);
+
+                dsp = {
+                    ctx: ctx,
+                    input: inputNode,
+                    bassShelf: bassShelf,
+                    eqFilters: eqFilters,
+                    midBus: midBus,
+                    sideToL: sideToL,
+                    sideToR: sideToR,
+                    haasGainL: haasGainL,
+                    haasGainR: haasGainR,
+                    leftStage: leftStage,
+                    rightStage: rightStage,
+                    dryGain: dryGain,
+                    wetGain: wetGain,
+                    convolver: convolver,
+                    postGain: postGain,
+                    lastRoom: 'NONE'
+                };
+                return dsp;
+            }
+
+            function applyParams(c) {
+                if (!dsp) return;
+                var now = dsp.ctx.currentTime;
+                var t = 0.025;
+                if (!c || !c.enabled) {
+                    dsp.bassShelf.gain.setTargetAtTime(0, now, t);
+                    for (var i = 0; i < 20; i++) {
+                        dsp.eqFilters[i].gain.setTargetAtTime(0, now, t);
+                    }
+                    dsp.midBus.gain.setTargetAtTime(1.0, now, t);
+                    dsp.sideToL.gain.setTargetAtTime(1.0, now, t);
+                    dsp.sideToR.gain.setTargetAtTime(-1.0, now, t);
+                    dsp.haasGainL.gain.setTargetAtTime(0.0, now, t);
+                    dsp.haasGainR.gain.setTargetAtTime(0.0, now, t);
+                    dsp.leftStage.gain.setTargetAtTime(1.0, now, t);
+                    dsp.rightStage.gain.setTargetAtTime(1.0, now, t);
+                    dsp.wetGain.gain.setTargetAtTime(0.0, now, t);
+                    dsp.dryGain.gain.setTargetAtTime(1.0, now, t);
+                    dsp.postGain.gain.setTargetAtTime(1.0, now, t);
+                    return;
+                }
+
+                var activeBands = Math.min(20, c.bandCount || 16);
+                var qVal = activeBands <= 8 ? 1.55 : (activeBands <= 16 ? 2.45 : 3.1);
+                var freqs = c.freqs || [];
+                var gains = c.gains || [];
+                for (var j = 0; j < 20; j++) {
+                    var node = dsp.eqFilters[j];
+                    if (j < activeBands && j < freqs.length && j < gains.length) {
+                        node.Q.setTargetAtTime(qVal, now, t);
+                        node.frequency.setTargetAtTime(Math.max(20, freqs[j]), now, t);
+                        node.gain.setTargetAtTime(gains[j], now, t);
+                    } else {
+                        node.gain.setTargetAtTime(0, now, t);
+                    }
+                }
+
+                var subScale = (typeof c.subGain === 'number') ? c.subGain : 1.0;
+                var bassDb = (c.bassBoost || 0) * 10.5 * Math.min(1.35, Math.max(0.15, subScale));
+                dsp.bassShelf.gain.setTargetAtTime(bassDb, now, t);
+
+                var width = (typeof c.stereoWidth === 'number') ? c.stereoWidth : (1.0 + (c.virtualizer3D || 0) * 1.4);
+                var center = (typeof c.centerGain === 'number') ? c.centerGain : 1.0;
+                dsp.midBus.gain.setTargetAtTime(0.45 + 0.55 * center, now, t);
+                dsp.sideToL.gain.setTargetAtTime(width, now, t);
+                dsp.sideToR.gain.setTargetAtTime(-width, now, t);
+
+                var haas = (c.virtualizer3D || 0) * 0.22 * ((typeof c.rearDepth === 'number') ? c.rearDepth : 1.0);
+                dsp.haasGainL.gain.setTargetAtTime(haas, now, t);
+                dsp.haasGainR.gain.setTargetAtTime(-haas, now, t);
+
+                dsp.leftStage.gain.setTargetAtTime((typeof c.leftGain === 'number') ? c.leftGain : 1.0, now, t);
+                dsp.rightStage.gain.setTargetAtTime((typeof c.rightGain === 'number') ? c.rightGain : 1.0, now, t);
+
+                var room = c.reverbRoom || 'NONE';
+                if (room === 'NONE') {
+                    dsp.wetGain.gain.setTargetAtTime(0.0, now, t);
+                    dsp.dryGain.gain.setTargetAtTime(1.0, now, t);
+                } else {
+                    if (dsp.lastRoom !== room) {
+                        var imp = buildImpulse(dsp.ctx, room);
+                        if (imp) dsp.convolver.buffer = imp;
+                        dsp.lastRoom = room;
+                    }
+                    var wet = 0.22;
+                    if (room === 'SMALL_ROOM') wet = 0.14;
+                    else if (room === 'MEDIUM_ROOM') wet = 0.20;
+                    else if (room === 'LARGE_ROOM') wet = 0.26;
+                    else if (room === 'MEDIUM_HALL') wet = 0.30;
+                    else if (room === 'LARGE_HALL') wet = 0.36;
+                    else if (room === 'PLATE') wet = 0.24;
+                    dsp.wetGain.gain.setTargetAtTime(wet, now, t);
+                    dsp.dryGain.gain.setTargetAtTime(0.92, now, t);
+                }
+
+                var loud = 1.0 + (c.loudnessGain || 0) * 0.65;
+                dsp.postGain.gain.setTargetAtTime(loud, now, t);
+            }
+
+            function isUntaintedMediaElement(el) {
+                if (!el) return false;
+                var curSrc = (el.currentSrc || el.getAttribute('src') || el.src || '').trim();
+                if (!curSrc) {
+                    var srcTag = el.querySelector && el.querySelector('source[src]');
+                    if (srcTag) {
+                        curSrc = (srcTag.getAttribute('src') || '').trim();
+                    } else {
+                        return !!el.srcObject || el.readyState >= 1;
+                    }
+                }
+                var lower = curSrc.toLowerCase();
+                if (lower.indexOf('blob:') === 0 || lower.indexOf('data:') === 0 || lower.indexOf('file:') === 0 || lower.indexOf('about:') === 0) {
+                    return true;
+                }
+                if (el.crossOrigin && el.crossOrigin.length > 0) return true;
+                try {
+                    var u = new URL(curSrc, location.href);
+                    if (u.origin === location.origin) return true;
+                } catch (_) {}
+                return false;
+            }
+
+            function hookElement(el) {
+                if (!el || !window.__aaDspConfig || !window.__aaDspConfig.enabled) return;
+                if (el.__aaDspHooked || (hookedSet && hookedSet.has(el))) return;
+                if (el.__aaDspBlockedCrossOrigin) return;
+                if (!isUntaintedMediaElement(el)) {
+                    if (el.currentSrc) el.__aaDspBlockedCrossOrigin = true;
+                    return;
+                }
+                try {
+                    var d = ensureDsp();
+                    if (d.ctx.state === 'suspended') {
+                        d.ctx.resume().catch(function() {});
+                    }
+                    var srcNode = d.ctx.createMediaElementSource(el);
+                    srcNode.connect(d.input);
+                    el.__aaDspHooked = true;
+                    if (hookedSet) hookedSet.add(el);
+                    applyParams(window.__aaDspConfig);
+                } catch (_) {}
+            }
+
+            function scanAllMedia() {
+                if (!window.__aaDspConfig || !window.__aaDspConfig.enabled) return;
+                var list = document.querySelectorAll('video, audio');
+                for (var i = 0; i < list.length; i++) {
+                    var el = list[i];
+                    if (!el.paused || el.currentSrc || el.readyState >= 1) {
+                        hookElement(el);
+                    }
+                }
+            }
+
+            window.__aaUpdateDspConfig = function(nextCfg) {
+                window.__aaDspConfig = nextCfg;
+                if (nextCfg && nextCfg.enabled) {
+                    scanAllMedia();
+                }
+                if (dsp) {
+                    if (nextCfg && nextCfg.enabled && dsp.ctx.state === 'suspended') {
+                        dsp.ctx.resume().catch(function() {});
+                    }
+                    applyParams(nextCfg);
+                }
+            };
+
+            ['play', 'playing', 'loadeddata'].forEach(function(ev) {
+                document.addEventListener(ev, function(e) {
+                    var t = e && e.target;
+                    if (t && (t.tagName === 'VIDEO' || t.tagName === 'AUDIO')) {
+                        hookElement(t);
+                        if (dsp && dsp.ctx.state === 'suspended') {
+                            dsp.ctx.resume().catch(function() {});
+                        }
+                    }
+                }, true);
+            });
+
+            ['pointerdown', 'touchstart', 'click'].forEach(function(ev) {
+                document.addEventListener(ev, function() {
+                    if (dsp && dsp.ctx.state === 'suspended') {
+                        dsp.ctx.resume().catch(function() {});
+                    }
+                }, true);
+            });
+
+            if (window.MutationObserver && document.documentElement) {
+                var dspTimer = null;
+                var obs = new MutationObserver(function() {
+                    if (dspTimer) return;
+                    dspTimer = setTimeout(function() {
+                        dspTimer = null;
+                        scanAllMedia();
+                    }, 350);
+                });
+                obs.observe(document.documentElement, { childList: true, subtree: true });
+            }
+
+            scanAllMedia();
+        })();
+    """.trimIndent()
+}
 
 

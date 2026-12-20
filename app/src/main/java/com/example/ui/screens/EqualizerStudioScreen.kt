@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -45,10 +46,12 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.SpeakerGroup
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -71,6 +74,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -106,6 +110,7 @@ import com.example.audio.AudioEffectConfig
 import com.example.audio.BUILT_IN_EQ_PRESETS
 import com.example.audio.DEFAULT_SPEAKER_MASK
 import com.example.audio.EqBandCount
+import com.example.audio.EqDspEngine
 import com.example.audio.EqPreset
 import com.example.audio.MAX_EQ_DB
 import com.example.audio.MIN_EQ_DB
@@ -132,6 +137,10 @@ private val StudioTextMuted = Color(0xFF94A3B8)
 fun EqualizerStudioScreen(
     config: AudioEffectConfig,
     status: AudioDspStatus,
+    isPreviewPlaying: Boolean = false,
+    onTogglePreview: () -> Unit = {},
+    onStopPreview: () -> Unit = {},
+    onSetDspEngine: (EqDspEngine) -> Unit = {},
     onSetEnabled: (Boolean) -> Unit,
     onSetBandCount: (EqBandCount) -> Unit,
     onUpdateBandGain: (bandIndex: Int, gainDb: Float) -> Unit,
@@ -148,6 +157,9 @@ fun EqualizerStudioScreen(
     onBack: () -> Unit
 ) {
     BackHandler(onBack = onBack)
+    DisposableEffect(Unit) {
+        onDispose { onStopPreview() }
+    }
 
     var selectedTab by remember { mutableIntStateOf(0) } // 0 = Equalizer, 1 = 3D Speakers
     var showAllPresetsSheet by remember { mutableStateOf(false) }
@@ -237,9 +249,44 @@ fun EqualizerStudioScreen(
                     }
                 }
 
+                Surface(
+                    onClick = onTogglePreview,
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (isPreviewPlaying) StudioMint.copy(alpha = 0.22f) else StudioCardSurface,
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (isPreviewPlaying) StudioMint else StudioCyan.copy(alpha = 0.45f)
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("eq_test_sound_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isPreviewPlaying) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                            contentDescription = if (isPreviewPlaying) "Stop 3D Sound Test" else "Play 3D Sound Test",
+                            tint = if (isPreviewPlaying) StudioMint else StudioCyan,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = if (isPreviewPlaying) "Stop" else "Test 3D",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isPreviewPlaying) StudioMint else StudioTextPrimary,
+                            maxLines = 1
+                        )
+                    }
+                }
+
                 TextButton(
                     onClick = { showSavePresetDialog = true },
-                    modifier = Modifier.testTag("eq_save_preset_button")
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("eq_save_preset_button")
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Save,
@@ -313,6 +360,7 @@ fun EqualizerStudioScreen(
                         onSetVirtualizer3D = onSetVirtualizer3D,
                         onSetLoudnessGain = onSetLoudnessGain,
                         onSetReverbRoom = onSetReverbRoom,
+                        onSetDspEngine = onSetDspEngine,
                         onOpenEqualizer = { selectedTab = 0 },
                         onResetAll = onResetAll,
                         onDone = onBack
@@ -930,6 +978,7 @@ private fun Surround3DSpeakersPanel(
     onSetVirtualizer3D: (Float) -> Unit,
     onSetLoudnessGain: (Float) -> Unit,
     onSetReverbRoom: (ReverbRoom) -> Unit,
+    onSetDspEngine: (EqDspEngine) -> Unit,
     onOpenEqualizer: () -> Unit,
     onResetAll: () -> Unit,
     onDone: () -> Unit
@@ -1146,7 +1195,35 @@ private fun Surround3DSpeakersPanel(
                                 selectedContainerColor = StudioCyan.copy(alpha = 0.25f),
                                 selectedLabelColor = StudioCyan
                             ),
-                            modifier = Modifier.testTag("reverb_room_${room.name.lowercase()}")
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("reverb_room_${room.name.lowercase()}")
+                        )
+                    }
+                }
+
+                Text(
+                    text = "DSP Engine Mode",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = StudioTextPrimary,
+                    fontWeight = FontWeight.SemiBold
+                )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(EqDspEngine.entries) { engine ->
+                        val selected = config.dspEngine == engine
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onSetDspEngine(engine) },
+                            label = { Text(engine.label) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = StudioCardElevated,
+                                labelColor = StudioTextMuted,
+                                selectedContainerColor = StudioMint.copy(alpha = 0.22f),
+                                selectedLabelColor = StudioMint
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("eq_engine_${engine.name.lowercase()}")
                         )
                     }
                 }

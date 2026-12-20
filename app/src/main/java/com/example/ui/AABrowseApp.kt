@@ -213,6 +213,7 @@ fun AABrowseApp(
     val ttsState by viewModel.ttsManager.state.collectAsStateWithLifecycle()
     val audioEffectConfig by viewModel.audioEffectConfig.collectAsStateWithLifecycle()
     val audioDspStatus by viewModel.audioDspStatus.collectAsStateWithLifecycle()
+    val isAudioPreviewPlaying by viewModel.isAudioPreviewPlaying.collectAsStateWithLifecycle()
     val canReopenClosedTab by viewModel.canReopenClosedTab.collectAsStateWithLifecycle()
 
     val activeTab = remember(tabs, activeTabId) {
@@ -332,6 +333,11 @@ fun AABrowseApp(
     var fullscreenVideoView by remember { mutableStateOf<View?>(null) }
     var customViewCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
     var playingMediaTabIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    LaunchedEffect(audioEffectConfig) {
+        kotlinx.coroutines.delay(35L)
+        webViewPool.dispatchAudioDspConfig(audioEffectConfig)
+    }
 
     LaunchedEffect(tabs) {
         val validIds = tabs.map { it.id }.toSet()
@@ -1034,6 +1040,7 @@ fun AABrowseApp(
                                                 pool = webViewPool,
                                                 activeTab = activeTab,
                                                 settings = settings,
+                                                audioEffectConfig = audioEffectConfig,
                                                 customAdRules = customAdRules,
                                                 siteSettings = siteSettings,
                                                 cosmeticRules = cosmeticRules,
@@ -1646,6 +1653,10 @@ fun AABrowseApp(
                             EqualizerStudioScreen(
                                 config = audioEffectConfig,
                                 status = audioDspStatus,
+                                isPreviewPlaying = isAudioPreviewPlaying,
+                                onTogglePreview = viewModel::toggleAudioPreview,
+                                onStopPreview = viewModel::stopAudioPreview,
+                                onSetDspEngine = viewModel::setEqDspEngine,
                                 onSetEnabled = viewModel::setEqEnabled,
                                 onSetBandCount = viewModel::setEqBandCount,
                                 onUpdateBandGain = viewModel::updateEqBandGain,

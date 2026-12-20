@@ -16,6 +16,7 @@ import com.example.audio.AudioEffectConfig
 import com.example.audio.BUILT_IN_EQ_PRESETS
 import com.example.audio.DEFAULT_SPEAKER_MASK
 import com.example.audio.EqBandCount
+import com.example.audio.EqDspEngine
 import com.example.audio.ReverbRoom
 import com.example.audio.clampEffectUnit
 import kotlinx.coroutines.flow.Flow
@@ -187,6 +188,7 @@ class BrowserPreferencesRepository(private val context: Context) {
         val EQ_REVERB_ROOM = stringPreferencesKey("eq_reverb_room")
         val EQ_SPEAKER_MASK = intPreferencesKey("eq_speaker_mask")
         val EQ_CUSTOM_PRESETS = stringPreferencesKey("eq_custom_presets")
+        val EQ_DSP_ENGINE = stringPreferencesKey("eq_dsp_engine")
     }
 
     val settingsFlow: Flow<BrowserSettings> = context.browserDataStore.data.map { prefs ->
@@ -260,6 +262,9 @@ class BrowserPreferencesRepository(private val context: Context) {
         val reverb = prefs[Keys.EQ_REVERB_ROOM]?.let {
             runCatching { ReverbRoom.valueOf(it) }.getOrNull()
         } ?: defaultPreset.reverbRoom
+        val dspEngine = prefs[Keys.EQ_DSP_ENGINE]?.let {
+            runCatching { EqDspEngine.valueOf(it) }.getOrNull()
+        } ?: EqDspEngine.AUTO
         return AudioEffectConfig(
             enabled = prefs[Keys.EQ_ENABLED] ?: true,
             bandCount = bandCount,
@@ -270,7 +275,8 @@ class BrowserPreferencesRepository(private val context: Context) {
             loudnessGain = clampEffectUnit(prefs[Keys.EQ_LOUDNESS_GAIN] ?: defaultPreset.loudnessGain),
             reverbRoom = reverb,
             speakerMask = (prefs[Keys.EQ_SPEAKER_MASK] ?: DEFAULT_SPEAKER_MASK) and 0xFF,
-            customPresets = customPresets
+            customPresets = customPresets,
+            dspEngine = dspEngine
         )
     }
 
@@ -505,6 +511,7 @@ class BrowserPreferencesRepository(private val context: Context) {
             prefs[Keys.EQ_REVERB_ROOM] = next.reverbRoom.name
             prefs[Keys.EQ_SPEAKER_MASK] = next.speakerMask and 0xFF
             prefs[Keys.EQ_CUSTOM_PRESETS] = AudioDspMath.encodeUserPresets(next.customPresets)
+            prefs[Keys.EQ_DSP_ENGINE] = next.dspEngine.name
         }
     }
 
@@ -554,6 +561,7 @@ class BrowserPreferencesRepository(private val context: Context) {
             it[Keys.EQ_REVERB_ROOM] = eq.reverbRoom.name
             it[Keys.EQ_SPEAKER_MASK] = eq.speakerMask and 0xFF
             it[Keys.EQ_CUSTOM_PRESETS] = AudioDspMath.encodeUserPresets(eq.customPresets)
+            it[Keys.EQ_DSP_ENGINE] = eq.dspEngine.name
         }
     }
 }

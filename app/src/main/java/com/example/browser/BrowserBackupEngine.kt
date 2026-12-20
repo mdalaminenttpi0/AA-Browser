@@ -22,6 +22,7 @@ import com.example.audio.AudioDspMath
 import com.example.audio.AudioEffectConfig
 import com.example.audio.DEFAULT_SPEAKER_MASK
 import com.example.audio.EqBandCount
+import com.example.audio.EqDspEngine
 import com.example.audio.ReverbRoom
 import com.example.audio.clampEffectUnit
 import com.example.data.prefs.clampSurfaceOpacity
@@ -631,7 +632,8 @@ object BrowserBackupEngine {
             "loudnessGain" to s.audioEffectConfig.loudnessGain.toDouble(),
             "reverbRoom" to s.audioEffectConfig.reverbRoom.name,
             "speakerMask" to s.audioEffectConfig.speakerMask,
-            "customPresetsRaw" to AudioDspMath.encodeUserPresets(s.audioEffectConfig.customPresets)
+            "customPresetsRaw" to AudioDspMath.encodeUserPresets(s.audioEffectConfig.customPresets),
+            "dspEngine" to s.audioEffectConfig.dspEngine.name
         )
     )
 
@@ -716,7 +718,10 @@ object BrowserBackupEngine {
                 runCatching { ReverbRoom.valueOf(r) }.getOrNull()
             } ?: defaults.reverbRoom,
             speakerMask = ((map["speakerMask"] as? Number)?.toInt() ?: DEFAULT_SPEAKER_MASK) and 0xFF,
-            customPresets = AudioDspMath.decodeUserPresets(map["customPresetsRaw"] as? String)
+            customPresets = AudioDspMath.decodeUserPresets(map["customPresetsRaw"] as? String),
+            dspEngine = (map["dspEngine"] as? String)?.let { e ->
+                runCatching { EqDspEngine.valueOf(e) }.getOrNull()
+            } ?: defaults.dspEngine
         )
     }
 
