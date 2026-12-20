@@ -61,9 +61,9 @@ class AudioPreviewPlayer(
         val channelConfig = AudioFormat.CHANNEL_OUT_STEREO
         val encoding = AudioFormat.ENCODING_PCM_16BIT
         val minBufBytes = AudioTrack.getMinBufferSize(sampleRate, channelConfig, encoding)
-            .coerceAtLeast(sampleRate / 10 * 4)
-        val bufferBytes = (minBufBytes * 2).coerceAtLeast(8192)
-        val frameSamples = 1024
+            .coerceAtLeast(sampleRate / 4 * 4)
+        val bufferBytes = (minBufBytes * 2).coerceAtLeast(sampleRate / 4 * 4)
+        val frameSamples = 2048
         val pcmBuffer = ShortArray(frameSamples * 2)
 
         val track = runCatching {
@@ -95,11 +95,15 @@ class AudioPreviewPlayer(
 
         val sessionId = track.audioSessionId
         activeSessionId = sessionId
-        effectManager.attachAudioSession(sessionId)
+        effectManager.attachAudioSession(sessionId, isExplicitAppTrack = true)
 
         var sampleCursor = 0L
         val invRate = 1.0 / sampleRate
         val twoPi = 2.0 * PI
+        var kickPhase = 0.0
+        var arpPhase = 0.0
+        var prevBeatIdx = -1L
+        var prevStepIdx = -1L
 
         try {
             track.play()
@@ -108,43 +112,59 @@ class AudioPreviewPlayer(
                     val t = sampleCursor * invRate
                     sampleCursor++
 
-                    // 4-second musical phrase: bass pulse + warm stereo chord + 3D orbiting sparkle
-                    val barPos = t % 4.0
-                    val beatPos = t % 0.5
-                    val kickEnv = exp(-beatPos * 9.5)
-                    val kickPitch = 48.0 + 75.0 * exp(-beatPos * 28.0)
-                    val subBass = sin(twoPi * kickPitch * beatPos) * kickEnv * 0.42 +
-                        sin(twoPi * 58.0 * t) * 0.22
-
-                    // Warm mid chord (220Hz A3, 277.2Hz C#4, 329.6Hz E4, 440Hz A4)
-                    val padL = (sin(twoPi * 220.0 * t) * 0.14 +
-                        sin(twoPi * 277.18 * t + 0.4) * 0.10 +
-                        sin(twoPi * 659.25 * t) * 0.06)
-                    val padR = (sin(twoPi * 220.0 * t + 0.3) * 0.14 +
-                        sin(twoPi * 329.63 * t) * 0.10 +
-                        sin(twoPi * 880.0 * t) * 0.06)
-
-                    // 3D spatial arpeggio bell rotating L <-> R with crisp highs (2.4kHz - 6.4kHz)
-                    val stepIdx = (t * 2.0).toInt() % 4
-                    val arpFreq = when (stepIdx) {
-                        0 -> 1318.5
-                        1 -> 1760.0
-                        2 -> 2637.0
-                        else -> 5274.0
+                    // Phase-continuous warm bass kick + sub drone
+                    val beatIdx = (t * 2.0).toLong()
+                    if (beatIdx != prevBeatIdx) {
+                        kickPhase = 0.0
+                        prevBeatIdx = beatIdx
                     }
-                    val stepFrac = (t * 2.0) % 1.0
-                    val bellEnv = exp(-stepFrac * 6.5) * 0.15
-                    val panAngle = (barPos / 4.0) * twoPi
-                    val panL = 0.5 + 0.45 * cos(panAngle)
-                    val panR = 0.5 - 0.45 * cos(panAngle)
-                    val bell = (sin(twoPi * arpFreq * t) + 0.35 * sin(twoPi * (arpFreq * 1.5) * t)) * bellEnv
+                    val beatPos = t - beatIdx * 0.5
+                    val kickEnv = exp(-beatPos * 9.0) * (beatPos / 0.006).coerceAtMost(1.0)
+                    val kickFreq = 52.0 + 68.0 * exp(-beatPos * 26.0)
+                    kickPhase += twoPi * kickFreq * invRate
+                    if (kickPhase > twoPi) kickPhase -= twoPi
+                    val subBass = sin(kickPhase) * kickEnv * 0.34 +
+                        sin(twoPi * 55.0 * t) * 0.16
 
-                    val outL = (subBass * 0.85 + padL + bell * panL).coerceIn(-0.95, 0.95)
-                    val outR = (subBass * 0.85 + padR + bell * panR).coerceIn(-0.95, 0.95)
+                    // Warm stereo pad (220Hz A3, 277.18Hz C#4, 329.63Hz E4, 440Hz A4)
+                    val padL = sin(twoPi * 220.0 * t) * 0.12 +
+                        sin(twoPi * 277.18 * t + 0.35) * 0.09 +
+                        sin(twoPi * 440.0 * t) * 0.06
+                    val padR = sin(twoPi * 220.0 * t + 0.25) * 0.12 +
+                        sin(twoPi * 329.63 * t) * 0.09 +
+                        sin(twoPi * 659.25 * t) * 0.05
+
+                    // Smooth phase-continuous 3D stereo chime (A4, C#5, E5, A5)
+                    val stepIdx = (t * 2.0).toLong()
+                    if (stepIdx != prevStepIdx) {
+                        arpPhase = 0.0
+                        prevStepIdx = stepIdx
+                    }
+                    val noteIndex = (stepIdx % 4).toInt()
+                    val arpFreq = when (noteIndex) {
+                        0 -> 440.0
+                        1 -> 554.37
+                        2 -> 659.25
+                        else -> 880.0
+                    }
+                    val stepPos = t - stepIdx * 0.5
+                    val attack = (stepPos / 0.012).coerceIn(0.0, 1.0)
+                    val release = ((0.5 - stepPos) / 0.025).coerceIn(0.0, 1.0)
+                    val bellEnv = attack * release * exp(-stepPos * 5.2) * 0.14
+                    arpPhase += twoPi * arpFreq * invRate
+                    if (arpPhase > twoPi) arpPhase -= twoPi
+                    val bellSample = (sin(arpPhase) + 0.28 * sin(arpPhase * 2.0)) * bellEnv
+
+                    val panAngle = ((t % 4.0) / 4.0) * twoPi
+                    val panL = 0.5 + 0.42 * cos(panAngle)
+                    val panR = 0.5 - 0.42 * cos(panAngle)
+
+                    val outL = (subBass * 0.85 + padL + bellSample * panL).coerceIn(-0.85, 0.85)
+                    val outR = (subBass * 0.85 + padR + bellSample * panR).coerceIn(-0.85, 0.85)
 
                     val idx = i * 2
-                    pcmBuffer[idx] = (outL * 32000.0).toInt().toShort()
-                    pcmBuffer[idx + 1] = (outR * 32000.0).toInt().toShort()
+                    pcmBuffer[idx] = (outL * 26000.0).toInt().toShort()
+                    pcmBuffer[idx + 1] = (outR * 26000.0).toInt().toShort()
                 }
                 val written = track.write(pcmBuffer, 0, pcmBuffer.size, AudioTrack.WRITE_BLOCKING)
                 if (written < 0) break

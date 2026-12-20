@@ -253,6 +253,9 @@ class WebViewPool {
         tapSnapshots.remove(tabId)
         bypassedDirectLoads.remove(tabId)
         views.remove(tabId)?.let { wv ->
+            (wv.context.applicationContext as? com.example.AABrowseApplication)
+                ?.audioEffectManager
+                ?.setWebAudioDspActive(tabId, false)
             teardownWebView(wv, rendererAlreadyGone = rendererAlreadyGone)
         }
     }
@@ -653,6 +656,7 @@ private class AABrowseJsBridge(
     private val onLoginSubmittedCallback: (tabId: String, pageUrl: String, username: String, password: String) -> Unit,
     private val onLoginFormPresenceCallback: (tabId: String, hasPasswordField: Boolean) -> Unit,
     private val onMediaPlayingCallback: (tabId: String, isPlaying: Boolean) -> Unit,
+    private val onWebAudioDspActiveCallback: (tabId: String, active: Boolean) -> Unit,
     private val onTapTargetCapturedCallback: (tabId: String, mainUrl: String?, isTrap: Boolean) -> Unit,
     private val onHiddenLinkDetectedCallback: (tabId: String, hiddenUrl: String, mainUrl: String?) -> Unit
 ) {
@@ -674,6 +678,11 @@ private class AABrowseJsBridge(
     @JavascriptInterface
     fun onMediaPlaying(isPlaying: Boolean) {
         onMediaPlayingCallback(tabId, isPlaying)
+    }
+
+    @JavascriptInterface
+    fun onWebAudioDspActive(active: Boolean) {
+        onWebAudioDspActiveCallback(tabId, active)
     }
 
     @JavascriptInterface
@@ -816,6 +825,7 @@ fun BrowserWebViewHost(
                         cm.setAcceptCookie(true)
                         cm.setAcceptThirdPartyCookies(wv, true)
                     }
+                    val appAudioManager = (container.context.applicationContext as? com.example.AABrowseApplication)?.audioEffectManager
                     wv.addJavascriptInterface(
                         AABrowseJsBridge(
                             tabId = tab.id,
@@ -831,8 +841,14 @@ fun BrowserWebViewHost(
                             onMediaPlayingCallback = { tId, playing ->
                                 wv.post {
                                     wv.keepScreenOn = playing
+                                    if (!playing) {
+                                        appAudioManager?.setWebAudioDspActive(tId, false)
+                                    }
                                     onMediaPlayingChanged(tId, playing)
                                 }
+                            },
+                            onWebAudioDspActiveCallback = { tId, active ->
+                                appAudioManager?.setWebAudioDspActive(tId, active)
                             },
                             onTapTargetCapturedCallback = { tId, mainUrl, isTrap ->
                                 pool.updateTapSnapshot(tId, mainUrl, isTrap)
@@ -1075,6 +1091,7 @@ fun BrowserWebViewHost(
                             if (safeUrl == "about:blank" || safeUrl.startsWith("chrome-error://")) return
                             seenCapturedUrls.clear()
                             pool.clearTapSnapshot(tab.id)
+                            appAudioManager?.setWebAudioDspActive(tab.id, false)
                             view?.keepScreenOn = false
                             onMediaPlayingChanged(tab.id, false)
                             val isCloudflarePage = isCloudflareVerificationUrl(safeUrl)
@@ -1236,6 +1253,7 @@ fun BrowserWebViewHost(
                             view: WebView?,
                             detail: RenderProcessGoneDetail?
                         ): Boolean {
+                            appAudioManager?.setWebAudioDspActive(tab.id, false)
                             onMediaPlayingChanged(tab.id, false)
                             pool.destroy(tab.id, rendererAlreadyGone = true)
                             onRenderProcessCrashed(tab.id)
@@ -2776,28 +2794,72 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
             }
 
             var dsp = null;
+            var hookedElements = [];
             var hookedSet = (typeof WeakSet === 'function') ? new WeakSet() : null;
             var impulseCache = {};
+            var lastActiveReport = null;
 
+            function syncBridgeState() {
+                var active = false;
+                var enabled = !!(window.__aaDspConfig && window.__aaDspConfig.enabled);
+                if (enabled && hookedElements.length > 0) {
+                    for (var i = 0; i < hookedElements.length; i++) {
+                        var el = hookedElements[i];
+                        if (el && el.isConnected && !el.paused && !el.ended && el.readyState >= 2) {
+                            active = true;
+                            break;
+                        }
+                    }
+                }
+                if (active !== lastActiveReport) {
+                    lastActiveReport = active;
+                    try {
+                        if (window.AABrowseBridge && window.AABrowseBridge.onWebAudioDspActive) {
+                            window.AABrowseBridge.onWebAudioDspActive(active);
+                        }
+                    } catch (_) {}
+                }
+            }
+
+            // Warm damped room impulse with pre-delay gap and high-cut damping (no harsh plastic hiss)
             function buildImpulse(ctx, room) {
                 if (!room || room === 'NONE') return null;
                 if (impulseCache[room]) return impulseCache[room];
-                var duration = 0.7;
-                var decay = 3.2;
-                if (room === 'SMALL_ROOM') { duration = 0.45; decay = 3.8; }
-                else if (room === 'MEDIUM_ROOM') { duration = 0.85; decay = 3.1; }
-                else if (room === 'LARGE_ROOM') { duration = 1.25; decay = 2.6; }
-                else if (room === 'MEDIUM_HALL') { duration = 1.65; decay = 2.2; }
-                else if (room === 'LARGE_HALL') { duration = 2.2; decay = 1.9; }
-                else if (room === 'PLATE') { duration = 1.1; decay = 2.9; }
+                var duration = 0.65;
+                var decay = 3.6;
+                var lpAlpha = 0.22;
+                if (room === 'SMALL_ROOM') { duration = 0.42; decay = 4.2; lpAlpha = 0.26; }
+                else if (room === 'MEDIUM_ROOM') { duration = 0.72; decay = 3.5; lpAlpha = 0.22; }
+                else if (room === 'LARGE_ROOM') { duration = 1.05; decay = 3.0; lpAlpha = 0.19; }
+                else if (room === 'MEDIUM_HALL') { duration = 1.35; decay = 2.6; lpAlpha = 0.16; }
+                else if (room === 'LARGE_HALL') { duration = 1.75; decay = 2.2; lpAlpha = 0.14; }
+                else if (room === 'PLATE') { duration = 0.90; decay = 3.2; lpAlpha = 0.28; }
                 var rate = ctx.sampleRate || 44100;
-                var len = Math.max(1024, Math.floor(rate * duration));
+                var preDelaySamples = Math.floor(rate * 0.014);
+                var len = Math.max(2048, Math.floor(rate * duration));
                 var buf = ctx.createBuffer(2, len, rate);
                 for (var ch = 0; ch < 2; ch++) {
                     var data = buf.getChannelData(ch);
+                    var lp1 = 0.0;
+                    var lp2 = 0.0;
+                    var hpPrevIn = 0.0;
+                    var hpPrevOut = 0.0;
                     for (var i = 0; i < len; i++) {
-                        var env = Math.pow(1 - (i / len), decay);
-                        data[i] = (Math.random() * 2 - 1) * env * 0.42;
+                        if (i < preDelaySamples) {
+                            data[i] = 0.0;
+                            continue;
+                        }
+                        var progress = (i - preDelaySamples) / Math.max(1, len - preDelaySamples);
+                        var attack = Math.min(1.0, (i - preDelaySamples) / Math.max(1, rate * 0.018));
+                        var env = attack * Math.pow(1 - progress, decay);
+                        var raw = (Math.random() * 2 - 1) * env * 0.20;
+                        // Warm 2-pole low-pass + 180Hz high-pass to eliminate metallic/watery static
+                        lp1 += lpAlpha * (raw - lp1);
+                        lp2 += lpAlpha * (lp1 - lp2);
+                        var hp = 0.975 * (hpPrevOut + lp2 - hpPrevIn);
+                        hpPrevIn = lp2;
+                        hpPrevOut = hp;
+                        data[i] = hp;
                     }
                 }
                 impulseCache[room] = buf;
@@ -2809,17 +2871,22 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
                 var ctx = new AC();
 
                 var inputNode = ctx.createGain();
+                var preGain = ctx.createGain();
+                preGain.gain.value = 1.0;
+
                 var bassShelf = ctx.createBiquadFilter();
                 bassShelf.type = 'lowshelf';
                 bassShelf.frequency.value = 78;
 
+                inputNode.connect(preGain);
+                preGain.connect(bassShelf);
+
                 var eqFilters = [];
                 var head = bassShelf;
-                inputNode.connect(bassShelf);
                 for (var i = 0; i < 20; i++) {
                     var f = ctx.createBiquadFilter();
                     f.type = 'peaking';
-                    f.Q.value = 2.4;
+                    f.Q.value = 1.45;
                     f.frequency.value = 1000;
                     f.gain.value = 0;
                     head.connect(f);
@@ -2827,7 +2894,7 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
                     eqFilters.push(f);
                 }
 
-                // True Mid-Side Stereo Matrix + Haas Cross-Feed 3D Surround
+                // Phase-clean Mid-Side Stereo Widener (no comb-filtering Haas delays!)
                 var splitter = ctx.createChannelSplitter(2);
                 head.connect(splitter);
 
@@ -2841,52 +2908,51 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
 
                 var sideL = ctx.createGain(); sideL.gain.value = 0.5;
                 var sideR = ctx.createGain(); sideR.gain.value = -0.5;
-                var sideBus = ctx.createGain(); sideBus.gain.value = 1.0;
+                var sideRaw = ctx.createGain(); sideRaw.gain.value = 1.0;
                 splitter.connect(sideL, 0);
                 splitter.connect(sideR, 1);
-                sideL.connect(sideBus);
-                sideR.connect(sideBus);
+                sideL.connect(sideRaw);
+                sideR.connect(sideRaw);
+
+                // Keep bass below 135Hz tight in mono center; widen mids & air cleanly above 135Hz
+                var sideBassPass = ctx.createBiquadFilter();
+                sideBassPass.type = 'lowpass';
+                sideBassPass.frequency.value = 135;
+                var sideWidthPass = ctx.createBiquadFilter();
+                sideWidthPass.type = 'highpass';
+                sideWidthPass.frequency.value = 135;
+                sideRaw.connect(sideBassPass);
+                sideRaw.connect(sideWidthPass);
 
                 var midToL = ctx.createGain(); midToL.gain.value = 1.0;
                 var midToR = ctx.createGain(); midToR.gain.value = 1.0;
-                var sideToL = ctx.createGain(); sideToL.gain.value = 1.0;
-                var sideToR = ctx.createGain(); sideToR.gain.value = -1.0;
+                var sideBaseToL = ctx.createGain(); sideBaseToL.gain.value = 1.0;
+                var sideBaseToR = ctx.createGain(); sideBaseToR.gain.value = -1.0;
+                var sideWideToL = ctx.createGain(); sideWideToL.gain.value = 1.0;
+                var sideWideToR = ctx.createGain(); sideWideToR.gain.value = -1.0;
+
                 midBus.connect(midToL);
                 midBus.connect(midToR);
-                sideBus.connect(sideToL);
-                sideBus.connect(sideToR);
-
-                var leftPre = ctx.createGain();
-                var rightPre = ctx.createGain();
-                midToL.connect(leftPre);
-                sideToL.connect(leftPre);
-                midToR.connect(rightPre);
-                sideToR.connect(rightPre);
-
-                // Haas 3D surround cross-ambience delay (~11ms / ~13ms)
-                var haasDelayL = ctx.createDelay(0.05);
-                haasDelayL.delayTime.value = 0.011;
-                var haasDelayR = ctx.createDelay(0.05);
-                haasDelayR.delayTime.value = 0.013;
-                var haasGainL = ctx.createGain(); haasGainL.gain.value = 0.0;
-                var haasGainR = ctx.createGain(); haasGainR.gain.value = 0.0;
-                splitter.connect(haasDelayL, 1);
-                haasDelayL.connect(haasGainL);
-                haasGainL.connect(leftPre);
-                splitter.connect(haasDelayR, 0);
-                haasDelayR.connect(haasGainR);
-                haasGainR.connect(rightPre);
+                sideBassPass.connect(sideBaseToL);
+                sideBassPass.connect(sideBaseToR);
+                sideWidthPass.connect(sideWideToL);
+                sideWidthPass.connect(sideWideToR);
 
                 var leftStage = ctx.createGain(); leftStage.gain.value = 1.0;
                 var rightStage = ctx.createGain(); rightStage.gain.value = 1.0;
-                leftPre.connect(leftStage);
-                rightPre.connect(rightStage);
+                midToL.connect(leftStage);
+                sideBaseToL.connect(leftStage);
+                sideWideToL.connect(leftStage);
+
+                midToR.connect(rightStage);
+                sideBaseToR.connect(rightStage);
+                sideWideToR.connect(rightStage);
 
                 var merger = ctx.createChannelMerger(2);
                 leftStage.connect(merger, 0, 0);
                 rightStage.connect(merger, 0, 1);
 
-                // Dry + Room Acoustics Convolver + Loudness + Soft Safety Limiter
+                // Dry + Warm Damped Convolver + Loudness + Transparent Soft Limiter
                 var dryGain = ctx.createGain(); dryGain.gain.value = 1.0;
                 var wetGain = ctx.createGain(); wetGain.gain.value = 0.0;
                 var convolver = ctx.createConvolver();
@@ -2899,11 +2965,11 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
                 wetGain.connect(postGain);
 
                 var limiter = ctx.createDynamicsCompressor();
-                limiter.threshold.value = -2.0;
-                limiter.knee.value = 6.0;
-                limiter.ratio.value = 4.0;
-                limiter.attack.value = 0.004;
-                limiter.release.value = 0.09;
+                limiter.threshold.value = -1.5;
+                limiter.knee.value = 10.0;
+                limiter.ratio.value = 3.5;
+                limiter.attack.value = 0.005;
+                limiter.release.value = 0.12;
 
                 postGain.connect(limiter);
                 limiter.connect(ctx.destination);
@@ -2911,13 +2977,12 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
                 dsp = {
                     ctx: ctx,
                     input: inputNode,
+                    preGain: preGain,
                     bassShelf: bassShelf,
                     eqFilters: eqFilters,
                     midBus: midBus,
-                    sideToL: sideToL,
-                    sideToR: sideToR,
-                    haasGainL: haasGainL,
-                    haasGainR: haasGainR,
+                    sideWideToL: sideWideToL,
+                    sideWideToR: sideWideToR,
                     leftStage: leftStage,
                     rightStage: rightStage,
                     dryGain: dryGain,
@@ -2932,17 +2997,16 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
             function applyParams(c) {
                 if (!dsp) return;
                 var now = dsp.ctx.currentTime;
-                var t = 0.025;
+                var t = 0.03;
                 if (!c || !c.enabled) {
+                    dsp.preGain.gain.setTargetAtTime(1.0, now, t);
                     dsp.bassShelf.gain.setTargetAtTime(0, now, t);
                     for (var i = 0; i < 20; i++) {
                         dsp.eqFilters[i].gain.setTargetAtTime(0, now, t);
                     }
                     dsp.midBus.gain.setTargetAtTime(1.0, now, t);
-                    dsp.sideToL.gain.setTargetAtTime(1.0, now, t);
-                    dsp.sideToR.gain.setTargetAtTime(-1.0, now, t);
-                    dsp.haasGainL.gain.setTargetAtTime(0.0, now, t);
-                    dsp.haasGainR.gain.setTargetAtTime(0.0, now, t);
+                    dsp.sideWideToL.gain.setTargetAtTime(1.0, now, t);
+                    dsp.sideWideToR.gain.setTargetAtTime(-1.0, now, t);
                     dsp.leftStage.gain.setTargetAtTime(1.0, now, t);
                     dsp.rightStage.gain.setTargetAtTime(1.0, now, t);
                     dsp.wetGain.gain.setTargetAtTime(0.0, now, t);
@@ -2952,33 +3016,37 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
                 }
 
                 var activeBands = Math.min(20, c.bandCount || 16);
-                var qVal = activeBands <= 8 ? 1.55 : (activeBands <= 16 ? 2.45 : 3.1);
+                var qVal = activeBands <= 8 ? 1.05 : (activeBands <= 16 ? 1.40 : 1.80);
                 var freqs = c.freqs || [];
                 var gains = c.gains || [];
+                var maxPosDb = 0.0;
                 for (var j = 0; j < 20; j++) {
                     var node = dsp.eqFilters[j];
                     if (j < activeBands && j < freqs.length && j < gains.length) {
+                        var g = gains[j];
+                        if (g > maxPosDb) maxPosDb = g;
                         node.Q.setTargetAtTime(qVal, now, t);
                         node.frequency.setTargetAtTime(Math.max(20, freqs[j]), now, t);
-                        node.gain.setTargetAtTime(gains[j], now, t);
+                        node.gain.setTargetAtTime(g, now, t);
                     } else {
                         node.gain.setTargetAtTime(0, now, t);
                     }
                 }
 
                 var subScale = (typeof c.subGain === 'number') ? c.subGain : 1.0;
-                var bassDb = (c.bassBoost || 0) * 10.5 * Math.min(1.35, Math.max(0.15, subScale));
+                var bassDb = (c.bassBoost || 0) * 8.5 * Math.min(1.25, Math.max(0.18, subScale));
                 dsp.bassShelf.gain.setTargetAtTime(bassDb, now, t);
 
-                var width = (typeof c.stereoWidth === 'number') ? c.stereoWidth : (1.0 + (c.virtualizer3D || 0) * 1.4);
-                var center = (typeof c.centerGain === 'number') ? c.centerGain : 1.0;
-                dsp.midBus.gain.setTargetAtTime(0.45 + 0.55 * center, now, t);
-                dsp.sideToL.gain.setTargetAtTime(width, now, t);
-                dsp.sideToR.gain.setTargetAtTime(-width, now, t);
+                // Automatic input headroom trim prevents 0 dBFS clipping & crackle on high EQ boosts
+                var totalPeak = Math.max(maxPosDb, bassDb * 0.65);
+                var trimDb = totalPeak > 2.0 ? -Math.min(6.0, (totalPeak - 2.0) * 0.42) : 0.0;
+                dsp.preGain.gain.setTargetAtTime(Math.pow(10, trimDb / 20.0), now, t);
 
-                var haas = (c.virtualizer3D || 0) * 0.22 * ((typeof c.rearDepth === 'number') ? c.rearDepth : 1.0);
-                dsp.haasGainL.gain.setTargetAtTime(haas, now, t);
-                dsp.haasGainR.gain.setTargetAtTime(-haas, now, t);
+                var width = (typeof c.stereoWidth === 'number') ? Math.min(1.65, Math.max(0.85, c.stereoWidth)) : (1.0 + (c.virtualizer3D || 0) * 0.60);
+                var center = (typeof c.centerGain === 'number') ? c.centerGain : 1.0;
+                dsp.midBus.gain.setTargetAtTime(0.72 + 0.28 * center, now, t);
+                dsp.sideWideToL.gain.setTargetAtTime(width, now, t);
+                dsp.sideWideToR.gain.setTargetAtTime(-width, now, t);
 
                 dsp.leftStage.gain.setTargetAtTime((typeof c.leftGain === 'number') ? c.leftGain : 1.0, now, t);
                 dsp.rightStage.gain.setTargetAtTime((typeof c.rightGain === 'number') ? c.rightGain : 1.0, now, t);
@@ -2993,18 +3061,18 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
                         if (imp) dsp.convolver.buffer = imp;
                         dsp.lastRoom = room;
                     }
-                    var wet = 0.22;
-                    if (room === 'SMALL_ROOM') wet = 0.14;
-                    else if (room === 'MEDIUM_ROOM') wet = 0.20;
-                    else if (room === 'LARGE_ROOM') wet = 0.26;
-                    else if (room === 'MEDIUM_HALL') wet = 0.30;
-                    else if (room === 'LARGE_HALL') wet = 0.36;
-                    else if (room === 'PLATE') wet = 0.24;
+                    var wet = 0.09;
+                    if (room === 'SMALL_ROOM') wet = 0.06;
+                    else if (room === 'MEDIUM_ROOM') wet = 0.09;
+                    else if (room === 'LARGE_ROOM') wet = 0.12;
+                    else if (room === 'MEDIUM_HALL') wet = 0.14;
+                    else if (room === 'LARGE_HALL') wet = 0.16;
+                    else if (room === 'PLATE') wet = 0.11;
                     dsp.wetGain.gain.setTargetAtTime(wet, now, t);
-                    dsp.dryGain.gain.setTargetAtTime(0.92, now, t);
+                    dsp.dryGain.gain.setTargetAtTime(0.96, now, t);
                 }
 
-                var loud = 1.0 + (c.loudnessGain || 0) * 0.65;
+                var loud = 1.0 + (c.loudnessGain || 0) * 0.42;
                 dsp.postGain.gain.setTargetAtTime(loud, now, t);
             }
 
@@ -3033,7 +3101,10 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
 
             function hookElement(el) {
                 if (!el || !window.__aaDspConfig || !window.__aaDspConfig.enabled) return;
-                if (el.__aaDspHooked || (hookedSet && hookedSet.has(el))) return;
+                if (el.__aaDspHooked || (hookedSet && hookedSet.has(el))) {
+                    syncBridgeState();
+                    return;
+                }
                 if (el.__aaDspBlockedCrossOrigin) return;
                 if (!isUntaintedMediaElement(el)) {
                     if (el.currentSrc) el.__aaDspBlockedCrossOrigin = true;
@@ -3047,13 +3118,18 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
                     var srcNode = d.ctx.createMediaElementSource(el);
                     srcNode.connect(d.input);
                     el.__aaDspHooked = true;
+                    hookedElements.push(el);
                     if (hookedSet) hookedSet.add(el);
                     applyParams(window.__aaDspConfig);
+                    syncBridgeState();
                 } catch (_) {}
             }
 
             function scanAllMedia() {
-                if (!window.__aaDspConfig || !window.__aaDspConfig.enabled) return;
+                if (!window.__aaDspConfig || !window.__aaDspConfig.enabled) {
+                    syncBridgeState();
+                    return;
+                }
                 var list = document.querySelectorAll('video, audio');
                 for (var i = 0; i < list.length; i++) {
                     var el = list[i];
@@ -3061,6 +3137,7 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
                         hookElement(el);
                     }
                 }
+                syncBridgeState();
             }
 
             window.__aaUpdateDspConfig = function(nextCfg) {
@@ -3074,6 +3151,7 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
                     }
                     applyParams(nextCfg);
                 }
+                syncBridgeState();
             };
 
             ['play', 'playing', 'loadeddata'].forEach(function(ev) {
@@ -3084,9 +3162,28 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
                         if (dsp && dsp.ctx.state === 'suspended') {
                             dsp.ctx.resume().catch(function() {});
                         }
+                        syncBridgeState();
                     }
                 }, true);
             });
+
+            ['pause', 'ended', 'emptied'].forEach(function(ev) {
+                document.addEventListener(ev, function(e) {
+                    var t = e && e.target;
+                    if (t && (t.tagName === 'VIDEO' || t.tagName === 'AUDIO')) {
+                        setTimeout(syncBridgeState, 40);
+                    }
+                }, true);
+            });
+
+            window.addEventListener('pagehide', function() {
+                lastActiveReport = false;
+                try {
+                    if (window.AABrowseBridge && window.AABrowseBridge.onWebAudioDspActive) {
+                        window.AABrowseBridge.onWebAudioDspActive(false);
+                    }
+                } catch (_) {}
+            }, true);
 
             ['pointerdown', 'touchstart', 'click'].forEach(function(ev) {
                 document.addEventListener(ev, function() {
@@ -3112,5 +3209,6 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
         })();
     """.trimIndent()
 }
+
 
 

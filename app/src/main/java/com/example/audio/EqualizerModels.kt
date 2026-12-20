@@ -242,11 +242,11 @@ val BUILT_IN_EQ_PRESETS: List<EqPreset> = listOf(
         id = "3d_cinema",
         name = "3D Cinema",
         category = "3D Sound",
-        bands20Db = listOf(3.8f, 4.4f, 4.0f, 3.0f, 1.8f, 0.8f, -0.5f, -1.6f, -1.2f, 0.4f, 1.8f, 2.8f, 3.5f, 4.2f, 4.6f, 4.0f, 3.2f, 2.8f, 2.5f, 2.2f),
-        bassBoost = 0.45f,
-        virtualizer3D = 0.72f,
-        loudnessGain = 0.25f,
-        reverbRoom = ReverbRoom.LARGE_ROOM
+        bands20Db = listOf(2.8f, 3.4f, 3.0f, 2.2f, 1.2f, 0.4f, 0.0f, -0.4f, 0.0f, 0.6f, 1.4f, 2.0f, 2.5f, 2.8f, 3.0f, 2.8f, 2.4f, 2.0f, 1.6f, 1.2f),
+        bassBoost = 0.35f,
+        virtualizer3D = 0.48f,
+        loudnessGain = 0.15f,
+        reverbRoom = ReverbRoom.NONE
     ),
     EqPreset(
         id = "3d_concert",
@@ -676,75 +676,66 @@ object AudioDspMath {
             else -> (0.55f + 0.45f * rightRatio).coerceIn(0.4f, 1.1f)
         }
 
-        val leftLevelBiasDb = ((leftWeightSum - rightWeightSum) / maxSideWeight).coerceIn(-1f, 1f) * 3.5f
-        val rightLevelBiasDb = ((rightWeightSum - leftWeightSum) / maxSideWeight).coerceIn(-1f, 1f) * 3.5f
+        val leftLevelBiasDb = ((leftWeightSum - rightWeightSum) / maxSideWeight).coerceIn(-1f, 1f) * 3.0f
+        val rightLevelBiasDb = ((rightWeightSum - leftWeightSum) / maxSideWeight).coerceIn(-1f, 1f) * 3.0f
         val virtUnitRaw = clampEffectUnit(config.virtualizer3D)
 
         val freqs = config.bandCount.frequenciesHz
+        // Keep L and R frequency curves phase-coherent to prevent comb-filtering / hollow radio artifacts
         val leftChannel = activeGains.mapIndexed { idx, baseDb ->
             val hz = freqs[idx]
             val subAdj = when {
-                hz <= 125 && subOn -> 2.0f
-                hz <= 125 && !subOn -> -5.5f
+                hz <= 125 && subOn -> 1.2f
+                hz <= 125 && !subOn -> -4.5f
                 else -> 0f
             }
             val vocalAdj = when {
-                hz in 400..3600 && centerOn -> 1.1f
-                hz in 400..3600 && !centerOn -> -2.4f
+                hz in 400..3600 && centerOn -> 0.8f
+                hz in 400..3600 && !centerOn -> -1.8f
                 else -> 0f
             }
-            val spatialTilt = when {
-                hz in 1000..2600 -> virtUnitRaw * 1.1f
-                hz in 3500..7500 -> -virtUnitRaw * 0.6f
-                else -> 0f
-            }
-            val airAdj = if (hz >= 4000 && rearCount > 0) (rearCount / 3f) * (1.2f + virtUnitRaw * 1.2f) else 0f
-            clampEqDb(baseDb + leftLevelBiasDb + subAdj + vocalAdj + spatialTilt + airAdj)
+            val airAdj = if (hz >= 5000 && rearCount > 0) (rearCount / 3f) * (0.6f + virtUnitRaw * 0.8f) else 0f
+            clampEqDb(baseDb + leftLevelBiasDb + subAdj + vocalAdj + airAdj)
         }
 
         val rightChannel = activeGains.mapIndexed { idx, baseDb ->
             val hz = freqs[idx]
             val subAdj = when {
-                hz <= 125 && subOn -> 2.0f
-                hz <= 125 && !subOn -> -5.5f
+                hz <= 125 && subOn -> 1.2f
+                hz <= 125 && !subOn -> -4.5f
                 else -> 0f
             }
             val vocalAdj = when {
-                hz in 400..3600 && centerOn -> 1.1f
-                hz in 400..3600 && !centerOn -> -2.4f
+                hz in 400..3600 && centerOn -> 0.8f
+                hz in 400..3600 && !centerOn -> -1.8f
                 else -> 0f
             }
-            val spatialTilt = when {
-                hz in 1000..2600 -> -virtUnitRaw * 0.6f
-                hz in 3500..7500 -> virtUnitRaw * 1.1f
-                else -> 0f
-            }
-            val airAdj = if (hz >= 4000 && rearCount > 0) (rearCount / 3f) * (1.2f + virtUnitRaw * 1.2f) else 0f
-            clampEqDb(baseDb + rightLevelBiasDb + subAdj + vocalAdj + spatialTilt + airAdj)
+            val airAdj = if (hz >= 5000 && rearCount > 0) (rearCount / 3f) * (0.6f + virtUnitRaw * 0.8f) else 0f
+            clampEqDb(baseDb + rightLevelBiasDb + subAdj + vocalAdj + airAdj)
         }
 
         val bassUnit = clampEffectUnit(config.bassBoost) * (if (subOn) 1.0f else 0.25f)
-        val rearDepthFactor = (rearCount / 4f).coerceIn(0.15f, 1.0f)
+        val rearDepthFactor = (rearCount / 4f).coerceIn(0.20f, 1.0f)
         val surroundEngagement = (activeCount / 8f).coerceIn(0.25f, 1f) *
             ((rearCount + if (centerOn) 1 else 0).coerceAtLeast(1) / 5f).coerceIn(0.45f, 1f)
         val virtUnit = virtUnitRaw * surroundEngagement
-        val loudMb = (clampEffectUnit(config.loudnessGain) * 1200f * (if (centerOn) 1.0f else 0.72f)).roundToInt()
-        val stereoWidth = 1.0f + virtUnitRaw * 1.45f * (0.35f + 0.65f * rearDepthFactor)
+        val loudMb = (clampEffectUnit(config.loudnessGain) * 700f * (if (centerOn) 1.0f else 0.72f)).roundToInt()
+        val stereoWidth = 1.0f + virtUnitRaw * 0.65f * (0.40f + 0.60f * rearDepthFactor)
 
         return SpatialDspProfile(
             centerChannelGainsDb = activeGains,
             leftChannelGainsDb = leftChannel,
             rightChannelGainsDb = rightChannel,
             effectiveBassStrength = (bassUnit * 1000f).roundToInt().coerceIn(0, 1000),
-            effectiveVirtualizerStrength = (virtUnit * 1000f).roundToInt().coerceIn(0, 1000),
-            effectiveLoudnessMb = loudMb.coerceIn(0, 1200),
+            effectiveVirtualizerStrength = (virtUnit * 850f).roundToInt().coerceIn(0, 850),
+            effectiveLoudnessMb = loudMb.coerceIn(0, 700),
             effectiveReverbPreset = config.reverbRoom.presetId,
             leftInputGainDb = leftInputGainDb,
             rightInputGainDb = rightInputGainDb,
             leftStageGain = leftStageGain,
             rightStageGain = rightStageGain,
-            centerStageGain = if (centerOn) 1.0f else 0.40f,
-            subStageGain = if (subOn) (0.75f + 0.75f * clampEffectUnit(config.bassBoost)) else 0.15f,
+            centerStageGain = if (centerOn) 1.0f else 0.45f,
+            subStageGain = if (subOn) (0.75f + 0.65f * clampEffectUnit(config.bassBoost)) else 0.18f,
             rearDepthFactor = rearDepthFactor,
             stereoWidth = stereoWidth
         )

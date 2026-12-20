@@ -21,26 +21,42 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.Executors
 import kotlin.math.sqrt
 
 /**
  * Applies real-time 8/16/20-band Equalization, Bass Boost, 3D Surround Virtualizer,
  * and Loudness Enhancement onto Android's global output mix (session 0), explicitly
- * attached in-app audio tracks, and any third-party player sessions exposed via
- * ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION broadcasts or AudioPlaybackCallback.
+ * attached in-app audio tracks, and third-party player sessions.
+ *
+ * Uses a dedicated single-thread DSP executor, signature deduplication, phase-linear
+ * DynamicsProcessing with an anti-clipping Limiter, and WebAudio double-DSP avoidance
+ * so playback remains crisp, artifact-free, and stutter-free.
  */
 class SystemAudioEffectManager(context: Context) {
 
     private val appContext = context.applicationContext
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val dspExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "aa_audio_dsp").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY + 1
+        }
+    }
     private val lock = Any()
 
     private val sessionBundles = LinkedHashMap<Int, SessionEffectBundle>()
     private val externalBroadcastSessions = LinkedHashSet<Int>()
+    private val explicitAppSessions = LinkedHashSet<Int>()
+    private val discoveredPlaybackSessions = LinkedHashSet<Int>()
+    private val webAudioActiveTabs = LinkedHashSet<String>()
+
     private var currentConfig: AudioEffectConfig = AudioEffectConfig()
     private var playbackCallback: AudioManager.AudioPlaybackCallback? = null
     private var sessionBroadcastReceiver: BroadcastReceiver? = null
+    private var playbackSyncScheduled = false
+
     @Volatile
     private var released = false
 
@@ -56,12 +72,70 @@ class SystemAudioEffectManager(context: Context) {
         synchronized(lock) {
             if (released) return
             currentConfig = config
+        }
+        enqueueSync()
+    }
+
+    fun attachAudioSession(sessionId: Int, isExplicitAppTrack: Boolean = false) {
+        if (sessionId < 0) return
+        synchronized(lock) {
+            if (released) return
+            if (sessionId > 0) {
+                externalBroadcastSessions.add(sessionId)
+                if (isExplicitAppTrack) {
+                    explicitAppSessions.add(sessionId)
+                }
+            }
+        }
+        enqueueSync()
+    }
+
+    fun detachAudioSession(sessionId: Int) {
+        if (sessionId <= 0) return
+        synchronized(lock) {
+            externalBroadcastSessions.remove(sessionId)
+            explicitAppSessions.remove(sessionId)
+            discoveredPlaybackSessions.remove(sessionId)
+            sessionBundles.remove(sessionId)?.release()
+        }
+        enqueueSync()
+    }
+
+    fun setWebAudioDspActive(tabId: String, active: Boolean) {
+        if (tabId.isBlank()) return
+        val changed = synchronized(lock) {
+            if (released) return
+            if (active) webAudioActiveTabs.add(tabId) else webAudioActiveTabs.remove(tabId)
+        }
+        if (changed) {
+            enqueueSync()
+        }
+    }
+
+    fun refreshActivePlayback() {
+        enqueueSync()
+    }
+
+    private fun enqueueSync() {
+        if (released) return
+        runCatching {
+            dspExecutor.execute { syncAllSessionsNow() }
+        }
+    }
+
+    private fun syncAllSessionsNow() {
+        synchronized(lock) {
+            if (released) return
+            val config = currentConfig
+            val webAudioActive = webAudioActiveTabs.isNotEmpty()
+            val activeStreams = currentActiveStreamCount()
+
             if (!config.enabled) {
                 sessionBundles.values.forEach { it.setBypassed() }
                 _status.value = AudioDspStatus(
                     isAttached = false,
                     backendLabel = "Standby (Bypass)",
-                    activeSessionsCount = currentActiveStreamCount(),
+                    activeSessionsCount = activeStreams,
                     hardwareBandCount = config.bandCount.count,
                     lastError = null
                 )
@@ -71,6 +145,8 @@ class SystemAudioEffectManager(context: Context) {
             val targets = LinkedHashSet<Int>().apply {
                 add(0)
                 addAll(externalBroadcastSessions)
+                addAll(explicitAppSessions)
+                addAll(discoveredPlaybackSessions)
                 addAll(sessionBundles.keys)
             }
 
@@ -83,6 +159,14 @@ class SystemAudioEffectManager(context: Context) {
 
             targets.forEach { sessionId ->
                 val bundle = sessionBundles.getOrPut(sessionId) { SessionEffectBundle(sessionId) }
+                // Avoid double-processing WebView audio when WebView's 32-bit float Web Audio DSP is streaming;
+                // explicit app tracks (e.g. AudioPreviewPlayer) continue using Android DSP directly.
+                val suppressForWebAudio = webAudioActive && sessionId !in explicitAppSessions
+                if (suppressForWebAudio) {
+                    bundle.setBypassed()
+                    return@forEach
+                }
+
                 val res = bundle.apply(config, profile, headphonesConnected)
                 if (res.isAttached) {
                     anyAttached = true
@@ -95,7 +179,18 @@ class SystemAudioEffectManager(context: Context) {
                 }
             }
 
-            val activeCount = currentActiveStreamCount().coerceAtLeast(externalBroadcastSessions.size)
+            if (webAudioActive && explicitAppSessions.isEmpty()) {
+                _status.value = AudioDspStatus(
+                    isAttached = true,
+                    backendLabel = "WebView ${config.bandCount.count}-Band 3D DSP",
+                    activeSessionsCount = activeStreams.coerceAtLeast(1),
+                    hardwareBandCount = config.bandCount.count,
+                    lastError = null
+                )
+                return
+            }
+
+            val activeCount = activeStreams.coerceAtLeast(externalBroadcastSessions.size)
             _status.value = AudioDspStatus(
                 isAttached = anyAttached,
                 backendLabel = if (anyAttached) activeBackend else "WebView / Hardware Fallback",
@@ -103,49 +198,6 @@ class SystemAudioEffectManager(context: Context) {
                 hardwareBandCount = if (anyAttached && maxBands > 0) maxBands else config.bandCount.count,
                 lastError = if (anyAttached) null else lastErr
             )
-        }
-    }
-
-    fun attachAudioSession(sessionId: Int) {
-        if (sessionId < 0) return
-        synchronized(lock) {
-            if (released) return
-            if (sessionId > 0) {
-                externalBroadcastSessions.add(sessionId)
-            }
-            val bundle = sessionBundles.getOrPut(sessionId) { SessionEffectBundle(sessionId) }
-            if (currentConfig.enabled) {
-                val profile = AudioDspMath.computeSpatialDspProfile(currentConfig)
-                val res = bundle.apply(currentConfig, profile, isHeadphonesOrBluetoothConnected())
-                if (res.isAttached) {
-                    _status.value = _status.value.copy(
-                        isAttached = true,
-                        backendLabel = res.backendLabel,
-                        hardwareBandCount = res.bandsCount.coerceAtLeast(1),
-                        activeSessionsCount = (_status.value.activeSessionsCount).coerceAtLeast(1),
-                        lastError = null
-                    )
-                }
-            }
-        }
-    }
-
-    fun detachAudioSession(sessionId: Int) {
-        if (sessionId <= 0) return
-        synchronized(lock) {
-            externalBroadcastSessions.remove(sessionId)
-            sessionBundles.remove(sessionId)?.release()
-        }
-    }
-
-    fun refreshActivePlayback() {
-        synchronized(lock) {
-            if (released) return
-            if (currentConfig.enabled) {
-                applyConfig(currentConfig)
-            } else {
-                _status.value = _status.value.copy(activeSessionsCount = currentActiveStreamCount())
-            }
         }
     }
 
@@ -163,9 +215,13 @@ class SystemAudioEffectManager(context: Context) {
             }
             playbackCallback = null
             externalBroadcastSessions.clear()
+            explicitAppSessions.clear()
+            discoveredPlaybackSessions.clear()
+            webAudioActiveTabs.clear()
             sessionBundles.values.forEach { it.release() }
             sessionBundles.clear()
         }
+        runCatching { dspExecutor.shutdownNow() }
     }
 
     private fun currentActiveStreamCount(): Int {
@@ -200,7 +256,7 @@ class SystemAudioEffectManager(context: Context) {
                 val sessionId = intent.getIntExtra(AudioEffect.EXTRA_AUDIO_SESSION, AudioEffect.ERROR)
                 if (sessionId <= 0) return
                 when (action) {
-                    AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION -> attachAudioSession(sessionId)
+                    AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION -> attachAudioSession(sessionId, isExplicitAppTrack = false)
                     AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION -> detachAudioSession(sessionId)
                 }
             }
@@ -225,46 +281,32 @@ class SystemAudioEffectManager(context: Context) {
         val am = audioManager ?: return
         val cb = object : AudioManager.AudioPlaybackCallback() {
             override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
-                val count = configs?.size ?: 0
                 synchronized(lock) {
                     if (released) return
-                    val discoveredIds = LinkedHashSet<Int>().apply {
-                        add(0)
-                        addAll(externalBroadcastSessions)
-                        configs?.forEach { cfg ->
-                            extractSessionIdCompat(cfg)?.let { sid ->
-                                if (sid > 0) add(sid)
-                            }
+                    discoveredPlaybackSessions.clear()
+                    configs?.forEach { cfg ->
+                        extractSessionIdCompat(cfg)?.let { sid ->
+                            if (sid > 0) discoveredPlaybackSessions.add(sid)
                         }
                     }
 
-                    val staleIds = sessionBundles.keys.filter {
-                        it != 0 && it !in discoveredIds && it !in externalBroadcastSessions
+                    val keepIds = LinkedHashSet<Int>().apply {
+                        add(0)
+                        addAll(externalBroadcastSessions)
+                        addAll(explicitAppSessions)
+                        addAll(discoveredPlaybackSessions)
                     }
+                    val staleIds = sessionBundles.keys.filter { it !in keepIds }
                     staleIds.forEach { id ->
                         sessionBundles.remove(id)?.release()
                     }
 
-                    if (currentConfig.enabled) {
-                        val profile = AudioDspMath.computeSpatialDspProfile(currentConfig)
-                        val headphones = isHeadphonesOrBluetoothConnected()
-                        var anyAttached = false
-                        var latestBackend = _status.value.backendLabel
-                        discoveredIds.forEach { sid ->
-                            val bundle = sessionBundles.getOrPut(sid) { SessionEffectBundle(sid) }
-                            val res = bundle.apply(currentConfig, profile, headphones)
-                            if (res.isAttached) {
-                                anyAttached = true
-                                latestBackend = res.backendLabel
-                            }
-                        }
-                        _status.value = _status.value.copy(
-                            isAttached = anyAttached,
-                            backendLabel = if (anyAttached) latestBackend else _status.value.backendLabel,
-                            activeSessionsCount = count.coerceAtLeast(if (anyAttached) 1 else 0)
-                        )
-                    } else {
-                        _status.value = _status.value.copy(activeSessionsCount = count)
+                    if (!playbackSyncScheduled) {
+                        playbackSyncScheduled = true
+                        mainHandler.postDelayed({
+                            synchronized(lock) { playbackSyncScheduled = false }
+                            enqueueSync()
+                        }, 140L)
                     }
                 }
             }
@@ -287,16 +329,34 @@ class SystemAudioEffectManager(context: Context) {
         val error: String? = null
     )
 
+    private data class BundleStateKey(
+        val bandCount: EqBandCount,
+        val bands20Db: List<Float>,
+        val bassBoost: Float,
+        val virtualizer3D: Float,
+        val loudnessGain: Float,
+        val speakerMask: Int,
+        val dspEngine: EqDspEngine,
+        val headphonesConnected: Boolean
+    )
+
     private class SessionEffectBundle(private val sessionId: Int) {
         private var dynamicsProcessing: DynamicsProcessing? = null
         private var dpBandCount: Int = -1
-        private var dpVariant: Int = -1
         private var fallbackEqualizer: Equalizer? = null
         private var bassBoost: BassBoost? = null
         private var virtualizer: Virtualizer? = null
+        private var lastVirtMode: Int = Int.MIN_VALUE
         private var loudnessEnhancer: LoudnessEnhancer? = null
 
+        private var isCurrentlyBypassed: Boolean = false
+        private var lastAppliedKey: BundleStateKey? = null
+        private var lastResult: ApplyResult? = null
+
         fun setBypassed() {
+            if (isCurrentlyBypassed) return
+            isCurrentlyBypassed = true
+            lastAppliedKey = null
             runCatching { dynamicsProcessing?.enabled = false }
             runCatching { fallbackEqualizer?.enabled = false }
             runCatching { bassBoost?.enabled = false }
@@ -309,6 +369,22 @@ class SystemAudioEffectManager(context: Context) {
             profile: SpatialDspProfile,
             headphonesConnected: Boolean
         ): ApplyResult {
+            val stateKey = BundleStateKey(
+                bandCount = config.bandCount,
+                bands20Db = config.bands20Db,
+                bassBoost = config.bassBoost,
+                virtualizer3D = config.virtualizer3D,
+                loudnessGain = config.loudnessGain,
+                speakerMask = config.speakerMask,
+                dspEngine = config.dspEngine,
+                headphonesConnected = headphonesConnected
+            )
+            val prevResult = lastResult
+            if (!isCurrentlyBypassed && lastAppliedKey == stateKey && prevResult != null && prevResult.isAttached) {
+                return prevResult
+            }
+
+            isCurrentlyBypassed = false
             var eqAttached = false
             var backend = "Standby"
             var bandsCount = config.bandCount.count
@@ -359,29 +435,29 @@ class SystemAudioEffectManager(context: Context) {
                 }
             }
 
-            // 3. Hardware BassBoost
+            // 3. Hardware BassBoost (skip when strength <= 0 unless previously created)
             val bassOk = runCatching {
                 val strength = profile.effectiveBassStrength
                 val existing = bassBoost
-                if (strength <= 0 && existing == null) {
+                if (strength <= 0) {
+                    existing?.enabled = false
                     false
                 } else {
                     val bb = existing ?: BassBoost(EFFECT_PRIORITY, sessionId).also { bassBoost = it }
-                    if (bb.strengthSupported && strength > 0) {
+                    if (bb.strengthSupported) {
                         bb.setStrength(strength.toShort())
                     }
-                    if (strength > 0) bb.enableSafely() else {
-                        bb.enabled = false
-                        false
-                    }
+                    bb.enableSafely()
                 }
             }.getOrDefault(false)
 
-            // 4. Hardware 3D Virtualizer with explicit Binaural / Transaural routing hint
+            // 4. Hardware 3D Virtualizer (gentle cap on speakers to avoid comb/hollow artifacts)
             val virtOk = runCatching {
-                val strength = profile.effectiveVirtualizerStrength
+                val rawStrength = profile.effectiveVirtualizerStrength
+                val strength = if (headphonesConnected) rawStrength else (rawStrength * 0.50f).toInt()
                 val existing = virtualizer
-                if (strength <= 0 && existing == null) {
+                if (strength <= 0) {
+                    existing?.enabled = false
                     false
                 } else {
                     val v = existing ?: Virtualizer(EFFECT_PRIORITY, sessionId).also { virtualizer = it }
@@ -390,38 +466,34 @@ class SystemAudioEffectManager(context: Context) {
                     } else {
                         Virtualizer.VIRTUALIZATION_MODE_TRANSAURAL
                     }
-                    runCatching {
-                        if (v.canVirtualize(AudioFormat.CHANNEL_OUT_STEREO, targetMode)) {
-                            v.forceVirtualizationMode(targetMode)
-                        } else {
-                            v.forceVirtualizationMode(Virtualizer.VIRTUALIZATION_MODE_AUTO)
+                    if (lastVirtMode != targetMode) {
+                        runCatching {
+                            if (v.canVirtualize(AudioFormat.CHANNEL_OUT_STEREO, targetMode)) {
+                                v.forceVirtualizationMode(targetMode)
+                            } else {
+                                v.forceVirtualizationMode(Virtualizer.VIRTUALIZATION_MODE_AUTO)
+                            }
                         }
+                        lastVirtMode = targetMode
                     }
-                    if (v.strengthSupported && strength > 0) {
+                    if (v.strengthSupported) {
                         v.setStrength(strength.toShort())
                     }
-                    if (strength > 0) v.enableSafely() else {
-                        v.enabled = false
-                        false
-                    }
+                    v.enableSafely()
                 }
             }.getOrDefault(false)
 
-            // 5. System Loudness Enhancer
+            // 5. System Loudness Enhancer (safely capped to prevent digital clipping noise)
             val loudOk = runCatching {
-                val gainMb = profile.effectiveLoudnessMb
+                val gainMb = profile.effectiveLoudnessMb.coerceIn(0, 650)
                 val existing = loudnessEnhancer
-                if (gainMb <= 0 && existing == null) {
+                if (gainMb <= 0) {
+                    existing?.enabled = false
                     false
                 } else {
                     val le = existing ?: LoudnessEnhancer(sessionId).also { loudnessEnhancer = it }
-                    if (gainMb > 0) {
-                        le.setTargetGain(gainMb)
-                        le.enableSafely()
-                    } else {
-                        le.enabled = false
-                        false
-                    }
+                    le.setTargetGain(gainMb)
+                    le.enableSafely()
                 }
             }.getOrDefault(false)
 
@@ -439,19 +511,34 @@ class SystemAudioEffectManager(context: Context) {
                     }
                 }.ifBlank { "Hardware DSP" }
             }
-            return ApplyResult(
+            val result = ApplyResult(
                 isAttached = anyAttached,
                 backendLabel = backend,
                 bandsCount = bandsCount,
                 error = errMsg
             )
+            lastAppliedKey = stateKey
+            lastResult = result
+            return result
+        }
+
+        private fun computeHeadroomTrimDb(profile: SpatialDspProfile): Float {
+            val maxL = profile.leftChannelGainsDb.maxOrNull() ?: 0f
+            val maxR = profile.rightChannelGainsDb.maxOrNull() ?: 0f
+            val peakDb = maxOf(maxL, maxR)
+            return if (peakDb > 2.0f) {
+                -((peakDb - 2.0f) * 0.45f).coerceIn(0f, 5.5f)
+            } else {
+                0f
+            }
         }
 
         private fun applyDynamicsProcessing(mode: EqBandCount, profile: SpatialDspProfile): Boolean {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
+            // FAVOR_FREQUENCY_RESOLUTION uses phase-linear overlap-add FFT without IIR wavelet phase bubbling
             val variantsToTry = listOf(
-                DynamicsProcessing.VARIANT_FAVOR_TIME_RESOLUTION,
-                DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION
+                DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+                DynamicsProcessing.VARIANT_FAVOR_TIME_RESOLUTION
             )
             val existing = dynamicsProcessing
             if (existing != null && dpBandCount == mode.count) {
@@ -468,7 +555,6 @@ class SystemAudioEffectManager(context: Context) {
                 if (candidate.enableSafely()) {
                     dynamicsProcessing = candidate
                     dpBandCount = mode.count
-                    dpVariant = variant
                     return true
                 }
                 runCatching {
@@ -486,6 +572,7 @@ class SystemAudioEffectManager(context: Context) {
         ): DynamicsProcessing {
             val targetBands = mode.count
             val cutoffs = computeUpperCutoffsHz(mode.frequenciesHz)
+            val trimDb = computeHeadroomTrimDb(profile)
             val cfg = DynamicsProcessing.Config.Builder(
                 variant,
                 2,
@@ -495,7 +582,7 @@ class SystemAudioEffectManager(context: Context) {
                 0,
                 true,
                 targetBands,
-                false // Keep limiter disabled so EQ & Bass boosts hit at full audible headroom
+                true // Enable soft anti-clipping limiter so boosted EQ/Bass stays clean and noise-free
             ).apply {
                 val leftEq = DynamicsProcessing.Eq(true, true, targetBands)
                 val rightEq = DynamicsProcessing.Eq(true, true, targetBands)
@@ -510,10 +597,22 @@ class SystemAudioEffectManager(context: Context) {
                         DynamicsProcessing.EqBand(true, cf, profile.rightChannelGainsDb.getOrElse(i) { 0f })
                     )
                 }
-                setInputGainByChannelIndex(0, profile.leftInputGainDb)
-                setInputGainByChannelIndex(1, profile.rightInputGainDb)
+                setInputGainByChannelIndex(0, profile.leftInputGainDb + trimDb)
+                setInputGainByChannelIndex(1, profile.rightInputGainDb + trimDb)
                 setPostEqByChannelIndex(0, leftEq)
                 setPostEqByChannelIndex(1, rightEq)
+                setLimiterAllChannelsTo(
+                    DynamicsProcessing.Limiter(
+                        true,
+                        true,
+                        0,
+                        3.0f,
+                        90.0f,
+                        4.0f,
+                        -1.5f,
+                        0.0f
+                    )
+                )
             }.build()
             return DynamicsProcessing(EFFECT_PRIORITY, sessionId, cfg)
         }
@@ -525,8 +624,9 @@ class SystemAudioEffectManager(context: Context) {
         ): Boolean {
             val targetBands = mode.count
             val cutoffs = computeUpperCutoffsHz(mode.frequenciesHz)
-            dp.setInputGainbyChannel(0, profile.leftInputGainDb)
-            dp.setInputGainbyChannel(1, profile.rightInputGainDb)
+            val trimDb = computeHeadroomTrimDb(profile)
+            dp.setInputGainbyChannel(0, profile.leftInputGainDb + trimDb)
+            dp.setInputGainbyChannel(1, profile.rightInputGainDb + trimDb)
             for (i in 0 until targetBands) {
                 val cf = cutoffs[i]
                 dp.setPostEqBandByChannelIndex(
@@ -607,7 +707,6 @@ class SystemAudioEffectManager(context: Context) {
             }
             dynamicsProcessing = null
             dpBandCount = -1
-            dpVariant = -1
         }
 
         private fun releaseFallbackEqualizer() {
@@ -619,6 +718,9 @@ class SystemAudioEffectManager(context: Context) {
         }
 
         fun release() {
+            lastAppliedKey = null
+            lastResult = null
+            lastVirtMode = Int.MIN_VALUE
             releaseDynamicsProcessing()
             releaseFallbackEqualizer()
             runCatching {
