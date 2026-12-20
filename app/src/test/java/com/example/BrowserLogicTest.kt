@@ -1208,4 +1208,308 @@ class BrowserLogicTest {
         assertEquals("বাংলাদেশ", pptDoc.slides.single().title)
         assertEquals(listOf("কর্মকর্তা"), pptDoc.slides.single().bullets)
     }
+
+    @Test
+    fun backupEngine_roundTripsFullJsonAndSelectiveCategories() {
+        val engine = com.example.browser.BrowserBackupEngine
+        val snapshot = com.example.browser.BackupExportSnapshot(
+            exportedAtMs = 1_760_000_000_000L,
+            bookmarks = listOf(
+                BookmarkEntity(id = 1L, url = "https://kotlinlang.org", title = "Kotlin \"Docs\"", createdAt = 1000L),
+                BookmarkEntity(id = 2L, url = "https://bn.wikipedia.org", title = "বাংলা উইকিপিডিয়া", createdAt = 2000L)
+            ),
+            shortcuts = listOf(
+                com.example.data.local.ShortcutEntity(
+                    id = 10L,
+                    title = "Work Folder",
+                    url = "",
+                    isFolder = true,
+                    parentFolderId = null,
+                    colorArgb = 0xFF0F62FEL,
+                    sortOrder = 0
+                ),
+                com.example.data.local.ShortcutEntity(
+                    id = 11L,
+                    title = "GitHub",
+                    url = "https://github.com",
+                    isFolder = false,
+                    parentFolderId = 10L,
+                    colorArgb = 0xFF1F2937L,
+                    sortOrder = 0
+                ),
+                com.example.data.local.ShortcutEntity(
+                    id = 12L,
+                    title = "YouTube",
+                    url = "https://www.youtube.com",
+                    isFolder = false,
+                    parentFolderId = null,
+                    colorArgb = 0xFFDC2626L,
+                    sortOrder = 1
+                )
+            ),
+            credentials = listOf(
+                com.example.data.local.SavedCredentialEntity(
+                    id = 5L,
+                    host = "github.com",
+                    url = "https://github.com/login",
+                    username = "dev@example.com",
+                    password = "p@ss\"word\\123",
+                    updatedAt = 3000L
+                )
+            ),
+            history = listOf(
+                HistoryEntity(id = 1L, url = "https://developer.android.com", title = "Android Developers", visitedAt = 4000L)
+            ),
+            userscripts = listOf(
+                com.example.data.local.UserscriptEntity(
+                    id = 1L,
+                    name = "Clean UI",
+                    urlPattern = "*example.com*",
+                    scriptCode = "console.log(\"ok\");\nreturn true;",
+                    enabled = true,
+                    createdAt = 5000L
+                )
+            ),
+            customAdRules = listOf(
+                CustomAdRuleEntity(id = 1L, pattern = "ads.tracker.example", isWhitelist = false, createdAt = 6000L),
+                CustomAdRuleEntity(id = 2L, pattern = "trusted.example", isWhitelist = true, createdAt = 6001L)
+            ),
+            siteSettings = listOf(
+                com.example.data.local.SiteSettingEntity(
+                    host = "news.example",
+                    allowAds = true,
+                    jsEnabled = false,
+                    desktopMode = null,
+                    forceContextMenu = true,
+                    updatedAt = 7000L
+                )
+            ),
+            cosmeticRules = listOf(
+                com.example.data.local.CosmeticRuleEntity(
+                    id = 1L,
+                    host = "news.example",
+                    cssSelector = ".sticky-banner",
+                    createdAt = 8000L
+                )
+            ),
+            settings = BrowserSettings(
+                themeMode = com.example.data.prefs.ThemeMode.DARK,
+                oledBlackMode = true,
+                themeAccent = ThemeAccent.EMERALD,
+                bottomAddressBar = true,
+                desktopModeDefault = false,
+                backgroundPlayEnabled = true,
+                dnsProvider = com.example.data.prefs.DnsProvider.ADGUARD,
+                allowlistedHosts = setOf("example.org"),
+                audioEffectConfig = com.example.audio.AudioEffectConfig(
+                    enabled = true,
+                    bandCount = com.example.audio.EqBandCount.TWENTY,
+                    presetId = "custom",
+                    bands20Db = List(20) { idx -> if (idx < 3) 6.5f else 0f },
+                    bassBoost = 0.72f,
+                    virtualizer3D = 0.84f,
+                    loudnessGain = 0.33f,
+                    reverbRoom = com.example.audio.ReverbRoom.MEDIUM_HALL,
+                    speakerMask = 0b10101011,
+                    customPresets = listOf(
+                        com.example.audio.EqPreset(
+                            id = "user_eq_9",
+                            name = "Car 3D",
+                            category = "Saved",
+                            bands20Db = List(20) { 2.5f },
+                            bassBoost = 0.8f,
+                            virtualizer3D = 0.7f,
+                            loudnessGain = 0.25f,
+                            reverbRoom = com.example.audio.ReverbRoom.LARGE_ROOM,
+                            speakerMask = 0xFF,
+                            isUserSaved = true
+                        )
+                    )
+                )
+            )
+        )
+
+        val fullJson = engine.exportToJson(snapshot)
+        val parsed = engine.inspectAndParse(fullJson, "aabrowse_backup.json").getOrThrow()
+
+        assertEquals(com.example.browser.BackupFileFormat.AA_BROWSE_JSON, parsed.format)
+        assertEquals(2, parsed.bookmarks.size)
+        assertEquals("Kotlin \"Docs\"", parsed.bookmarks[0].title)
+        assertEquals("বাংলা উইকিপিডিয়া", parsed.bookmarks[1].title)
+
+        assertEquals(3, parsed.shortcuts.size)
+        val importedFolder = parsed.shortcuts.first { it.isFolder }
+        val importedChild = parsed.shortcuts.first { it.title == "GitHub" }
+        assertEquals(importedFolder.id, importedChild.parentFolderId)
+
+        assertEquals(1, parsed.credentials.size)
+        assertEquals("p@ss\"word\\123", parsed.credentials.single().password)
+        assertEquals(1, parsed.history.size)
+        assertEquals("console.log(\"ok\");\nreturn true;", parsed.userscripts.single().scriptCode)
+        assertEquals(2, parsed.customAdRules.size)
+        assertEquals(false, parsed.siteSettings.single().jsEnabled)
+        assertNull(parsed.siteSettings.single().desktopMode)
+        assertEquals(".sticky-banner", parsed.cosmeticRules.single().cssSelector)
+
+        val importedSettings = parsed.settings!!
+        assertEquals(com.example.data.prefs.ThemeMode.DARK, importedSettings.themeMode)
+        assertTrue(importedSettings.oledBlackMode)
+        assertEquals(ThemeAccent.EMERALD, importedSettings.themeAccent)
+        assertTrue(importedSettings.bottomAddressBar)
+        assertFalse(importedSettings.desktopModeDefault)
+        assertTrue(importedSettings.backgroundPlayEnabled)
+        assertEquals(com.example.data.prefs.DnsProvider.ADGUARD, importedSettings.dnsProvider)
+        assertEquals(setOf("example.org"), importedSettings.allowlistedHosts)
+        assertEquals(com.example.audio.EqBandCount.TWENTY, importedSettings.audioEffectConfig.bandCount)
+        assertEquals(6.5f, importedSettings.audioEffectConfig.bands20Db[0], 0.01f)
+        assertEquals(com.example.audio.ReverbRoom.MEDIUM_HALL, importedSettings.audioEffectConfig.reverbRoom)
+        assertEquals(0b10101011, importedSettings.audioEffectConfig.speakerMask)
+        assertEquals("Car 3D", importedSettings.audioEffectConfig.customPresets.single().name)
+
+        // Selective export excludes omitted categories
+        val partialJson = engine.exportToJson(
+            snapshot,
+            categories = setOf(com.example.browser.BackupCategory.BOOKMARKS)
+        )
+        val partialParsed = engine.inspectAndParse(partialJson).getOrThrow()
+        assertEquals(setOf(com.example.browser.BackupCategory.BOOKMARKS), partialParsed.availableCategories())
+        assertTrue(partialParsed.credentials.isEmpty())
+        assertNull(partialParsed.settings)
+    }
+
+    @Test
+    fun backupEngine_exportsAndParsesNetscapeBookmarksHtmlAndPasswordCsv() {
+        val engine = com.example.browser.BrowserBackupEngine
+
+        // 1. Netscape HTML Bookmarks
+        val bookmarks = listOf(
+            BookmarkEntity(url = "https://example.com/a&b=1", title = "A & B <Guide>", createdAt = 1_700_000_000_000L),
+            BookmarkEntity(url = "https://bangla.example", title = "বাংলা সাইট", createdAt = 1_700_000_100_000L)
+        )
+        val html = engine.exportBookmarksHtml(bookmarks)
+        val parsedHtml = engine.inspectAndParse(html, "bookmarks.html").getOrThrow()
+        assertEquals(com.example.browser.BackupFileFormat.NETSCAPE_HTML, parsedHtml.format)
+        assertEquals(2, parsedHtml.bookmarks.size)
+        assertEquals("https://example.com/a&b=1", parsedHtml.bookmarks[0].url)
+        assertEquals("A & B <Guide>", parsedHtml.bookmarks[0].title)
+        assertEquals("বাংলা সাইট", parsedHtml.bookmarks[1].title)
+
+        // 2. Chrome-compatible Password CSV export + import
+        val creds = listOf(
+            com.example.data.local.SavedCredentialEntity(
+                host = "portal.example.org",
+                url = "https://portal.example.org/signin",
+                username = "alice, admin",
+                password = "my\"secret,1",
+                updatedAt = 1000L
+            )
+        )
+        val csv = engine.exportPasswordsCsv(creds)
+        val parsedCsv = engine.inspectAndParse(csv, "Chrome Passwords.csv").getOrThrow()
+        assertEquals(com.example.browser.BackupFileFormat.PASSWORDS_CSV, parsedCsv.format)
+        assertEquals(1, parsedCsv.credentials.size)
+        assertEquals("portal.example.org", parsedCsv.credentials.single().host)
+        assertEquals("alice, admin", parsedCsv.credentials.single().username)
+        assertEquals("my\"secret,1", parsedCsv.credentials.single().password)
+
+        // 3. 3-column CSV without header
+        val plainCsv = "https://www.mail.test/login,bob@mail.test,pass123"
+        val parsed3Col = engine.inspectAndParse(plainCsv, "logins.csv").getOrThrow()
+        assertEquals("mail.test", parsed3Col.credentials.single().host)
+        assertEquals("bob@mail.test", parsed3Col.credentials.single().username)
+        assertEquals("pass123", parsed3Col.credentials.single().password)
+
+        // 4. Empty or invalid files return failure cleanly
+        assertTrue(engine.inspectAndParse("   ").isFailure)
+        assertTrue(engine.inspectAndParse("{\"format\":\"other-app\"}").isFailure)
+    }
+
+    @Test
+    fun equalizerAnd3dAudio_supports20PlusPresets_8_16_20Bands_and3DSpeakerSpatialMath() {
+        // 1. At least 20 built-in presets and exact 8 / 16 / 20 band grids
+        assertTrue(com.example.audio.BUILT_IN_EQ_PRESETS.size >= 20)
+        assertEquals(8, com.example.audio.EqBandCount.EIGHT.frequenciesHz.size)
+        assertEquals(16, com.example.audio.EqBandCount.SIXTEEN.frequenciesHz.size)
+        assertEquals(20, com.example.audio.EqBandCount.TWENTY.frequenciesHz.size)
+        assertEquals(8, com.example.audio.SurroundSpeaker.entries.size)
+
+        // 2. Editing a 16-band slider updates the 20-band canonical curve cleanly & clamps bounds
+        val initial20 = List(20) { 0f }
+        val edited = com.example.audio.AudioDspMath.applyBandEditTo20Curve(
+            current20Db = initial20,
+            mode = com.example.audio.EqBandCount.SIXTEEN,
+            bandIndex = 2, // 100 Hz
+            newDb = 22.0f // exceeds +15 dB limit -> should clamp to +15.0 dB
+        )
+        val displayed16 = com.example.audio.AudioDspMath.extractBandsForMode(
+            edited,
+            com.example.audio.EqBandCount.SIXTEEN
+        )
+        assertEquals(16, displayed16.size)
+        assertEquals(com.example.audio.MAX_EQ_DB, displayed16[2], 0.25f)
+
+        // 3. Hardware 5-band resampling produces smooth interpolated gains
+        val hwResampled = com.example.audio.AudioDspMath.resampleCurveForFrequencies(
+            sourceFreqsHz = com.example.audio.EqBandCount.TWENTY.frequenciesHz,
+            sourceGainsDb = com.example.audio.BUILT_IN_EQ_PRESETS.first { it.id == "super_bass" }.bands20Db,
+            targetFreqsHz = listOf(60, 230, 910, 3600, 14000)
+        )
+        assertEquals(5, hwResampled.size)
+        assertTrue(hwResampled[0] > hwResampled[2])
+
+        // 4. 3D Speaker array toggling dynamically shifts L/R balance & sub/virtualizer strength
+        val baseCfg = com.example.audio.AudioEffectConfig(
+            enabled = true,
+            bandCount = com.example.audio.EqBandCount.SIXTEEN,
+            bassBoost = 0.8f,
+            virtualizer3D = 0.8f,
+            loudnessGain = 0.5f,
+            speakerMask = com.example.audio.DEFAULT_SPEAKER_MASK
+        )
+        val allOnProfile = com.example.audio.AudioDspMath.computeSpatialDspProfile(baseCfg)
+        assertTrue(allOnProfile.effectiveBassStrength > 600)
+        assertTrue(allOnProfile.effectiveVirtualizerStrength > 500)
+
+        // Turn off subwoofer -> effective bass strength drops significantly
+        val subOffMask = com.example.audio.AudioDspMath.toggleSpeakerMask(
+            baseCfg.speakerMask,
+            com.example.audio.SurroundSpeaker.SUBWOOFER_LFE
+        )
+        val subOffProfile = com.example.audio.AudioDspMath.computeSpatialDspProfile(
+            baseCfg.copy(speakerMask = subOffMask)
+        )
+        assertTrue(subOffProfile.effectiveBassStrength < allOnProfile.effectiveBassStrength)
+
+        // Mute all speakers -> 0 bass/virtualizer/loudness
+        val mutedProfile = com.example.audio.AudioDspMath.computeSpatialDspProfile(
+            baseCfg.copy(speakerMask = 0)
+        )
+        assertEquals(0, mutedProfile.effectiveBassStrength)
+        assertEquals(0, mutedProfile.effectiveVirtualizerStrength)
+        assertEquals(0, mutedProfile.effectiveLoudnessMb)
+
+        // 5. Custom preset encode/decode round-trip
+        val saved = listOf(
+            com.example.audio.EqPreset(
+                id = "user_1",
+                name = "Night Bass",
+                category = "Saved",
+                bands20Db = List(20) { idx -> if (idx < 4) 8.5f else -1.5f },
+                bassBoost = 0.75f,
+                virtualizer3D = 0.65f,
+                loudnessGain = 0.30f,
+                reverbRoom = com.example.audio.ReverbRoom.MEDIUM_HALL,
+                speakerMask = 0b10101011,
+                isUserSaved = true
+            )
+        )
+        val decoded = com.example.audio.AudioDspMath.decodeUserPresets(
+            com.example.audio.AudioDspMath.encodeUserPresets(saved)
+        )
+        assertEquals(1, decoded.size)
+        assertEquals("Night Bass", decoded.single().name)
+        assertEquals(com.example.audio.ReverbRoom.MEDIUM_HALL, decoded.single().reverbRoom)
+        assertEquals(0b10101011, decoded.single().speakerMask)
+        assertEquals(8.5f, decoded.single().bands20Db[0], 0.05f)
+    }
 }

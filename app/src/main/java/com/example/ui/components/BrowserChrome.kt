@@ -71,6 +71,7 @@ import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.FileCopy
 import androidx.compose.material.icons.rounded.FindInPage
 import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.HideImage
 import androidx.compose.material.icons.rounded.History
@@ -1178,7 +1179,8 @@ data class BrowserMenuCallbacks(
     val onToggleSingleLineToolbar: (Boolean) -> Unit,
     val onOpenDocumentReader: () -> Unit,
     val onOpenHtmlPreview: () -> Unit = {},
-    val onOpenIconEffects: () -> Unit = {}
+    val onOpenIconEffects: () -> Unit = {},
+    val onOpenEqualizerStudio: () -> Unit = {}
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1233,6 +1235,9 @@ fun BrowserMenuSheet(
             }
             MenuCheckItem(Icons.Rounded.VideoLibrary, "Capture audio/video", settings.captureMediaEnabled) {
                 callbacks.onToggleCaptureMedia(it)
+            }
+            MenuItem(Icons.Rounded.GraphicEq, "Equalizer & 3D Sound (${settings.audioEffectConfig.bandCount.title})") {
+                onDismiss(); callbacks.onOpenEqualizerStudio()
             }
             MenuItem(Icons.Rounded.SaveAlt, "Grabber") { onDismiss(); callbacks.onOpenGrabber() }
             if (!activeTab.isHome) {

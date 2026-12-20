@@ -22,6 +22,8 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -62,6 +64,8 @@ fun LibraryScreen(
     onDeleteBookmark: (Long) -> Unit,
     onDeleteHistoryItem: (Long) -> Unit,
     onClearHistory: () -> Unit,
+    onExportBookmarks: () -> Unit = {},
+    onImportBookmarks: () -> Unit = {},
     onBack: () -> Unit
 ) {
     BackHandler(onBack = onBack)
@@ -111,7 +115,28 @@ fun LibraryScreen(
                     )
                 },
                 actions = {
-                    if (selectedTab == 1 && history.isNotEmpty()) {
+                    if (selectedTab == 0) {
+                        IconButton(
+                            onClick = onImportBookmarks,
+                            modifier = Modifier.testTag("import_bookmarks_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FileDownload,
+                                contentDescription = "Import bookmarks"
+                            )
+                        }
+                        if (bookmarks.isNotEmpty()) {
+                            IconButton(
+                                onClick = onExportBookmarks,
+                                modifier = Modifier.testTag("export_bookmarks_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.FileUpload,
+                                    contentDescription = "Export bookmarks"
+                                )
+                            }
+                        }
+                    } else if (selectedTab == 1 && history.isNotEmpty()) {
                         IconButton(
                             onClick = onClearHistory,
                             modifier = Modifier.testTag("clear_history_button")

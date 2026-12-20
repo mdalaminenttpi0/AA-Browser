@@ -29,6 +29,7 @@ enum class BrowserDestination {
     PAGE_SOURCE,
     EXTENSIONS,
     THEME_STUDIO,
+    EQUALIZER_STUDIO,
     DOCUMENT_READER,
     HTML_PREVIEW
 }

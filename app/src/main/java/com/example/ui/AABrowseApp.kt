@@ -117,6 +117,9 @@ import com.example.MainActivity
 import com.example.R
 import com.example.browser.BackgroundMediaService
 import com.example.browser.BackgroundWebViewParkHost
+import com.example.browser.BackupCategory
+import com.example.browser.BackupFileFormat
+import com.example.browser.BrowserBackupEngine
 import com.example.browser.BrowserDestination
 import com.example.browser.BrowserViewModel
 import com.example.browser.BrowserWebViewHost
@@ -139,10 +142,12 @@ import com.example.ui.components.BrowserMenuCallbacks
 import com.example.ui.components.BrowserMenuSheet
 import com.example.ui.components.BrowserTopBar
 import com.example.ui.components.CustomDnsDialog
+import com.example.ui.components.ExportBackupDialog
 import com.example.ui.components.ExtensionPopupSheet
 import com.example.ui.components.FindInPageBar
 import com.example.ui.components.GrabberAndResourcesSheet
 import com.example.ui.components.ImportCookiesDialog
+import com.example.ui.components.ImportPreviewDialog
 import com.example.ui.components.LAUNCH_INTRO_EXIT_FADE_MS
 import com.example.ui.components.LaunchIntroOverlay
 import com.example.ui.components.LocalIconEffectPhase
@@ -154,6 +159,7 @@ import com.example.ui.components.rememberSharedIconEffectPhase
 import com.example.ui.screens.AdblockFiltersScreen
 import com.example.ui.screens.DocumentReaderScreen
 import com.example.ui.screens.DownloadsScreen
+import com.example.ui.screens.EqualizerStudioScreen
 import com.example.ui.screens.ExtensionsScreen
 import com.example.ui.screens.HtmlPreviewScreen
 import com.example.ui.screens.LibraryScreen
@@ -203,7 +209,10 @@ fun AABrowseApp(
     val htmlPreviewState by viewModel.htmlPreviewState.collectAsStateWithLifecycle()
     val pendingCredentialPrompt by viewModel.pendingCredentialPrompt.collectAsStateWithLifecycle()
     val loginFormTabIds by viewModel.loginFormTabIds.collectAsStateWithLifecycle()
+    val pendingImportReview by viewModel.pendingImportReview.collectAsStateWithLifecycle()
     val ttsState by viewModel.ttsManager.state.collectAsStateWithLifecycle()
+    val audioEffectConfig by viewModel.audioEffectConfig.collectAsStateWithLifecycle()
+    val audioDspStatus by viewModel.audioDspStatus.collectAsStateWithLifecycle()
     val canReopenClosedTab by viewModel.canReopenClosedTab.collectAsStateWithLifecycle()
 
     val activeTab = remember(tabs, activeTabId) {
@@ -266,6 +275,59 @@ fun AABrowseApp(
     var showIconEffectSheet by remember { mutableStateOf(false) }
     var pendingExternalSource by remember { mutableStateOf(false) }
     var activeExtensionPopup by remember { mutableStateOf<Pair<ExtensionEntity, Boolean>?>(null) }
+    var exportDialogInitialCategories by remember { mutableStateOf<Set<BackupCategory>?>(null) }
+    var pendingExportSpec by remember { mutableStateOf<Pair<Set<BackupCategory>, BackupFileFormat>?>(null) }
+
+    val createJsonBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        val spec = pendingExportSpec
+        pendingExportSpec = null
+        if (uri != null && spec != null) {
+            viewModel.exportBackupToUri(uri, spec.first, spec.second)
+        }
+    }
+
+    val createHtmlBookmarksLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/html")
+    ) { uri ->
+        val spec = pendingExportSpec
+        pendingExportSpec = null
+        if (uri != null && spec != null) {
+            viewModel.exportBackupToUri(uri, spec.first, spec.second)
+        }
+    }
+
+    val createCsvPasswordsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/csv")
+    ) { uri ->
+        val spec = pendingExportSpec
+        pendingExportSpec = null
+        if (uri != null && spec != null) {
+            viewModel.exportBackupToUri(uri, spec.first, spec.second)
+        }
+    }
+
+    val openImportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.inspectImportUri(uri)
+        }
+    }
+
+    val launchImportFilePicker: () -> Unit = {
+        openImportBackupLauncher.launch(
+            arrayOf(
+                "application/json",
+                "text/html",
+                "text/csv",
+                "text/comma-separated-values",
+                "text/plain",
+                "*/*"
+            )
+        )
+    }
 
     var fullscreenVideoView by remember { mutableStateOf<View?>(null) }
     var customViewCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
@@ -333,6 +395,7 @@ fun AABrowseApp(
                         activeTabId = latestActiveTab.id,
                         backgroundPlay = latestSettings.backgroundPlayEnabled
                     )
+                    viewModel.refreshAudioEffects()
                 }
                 else -> Unit
             }
@@ -641,7 +704,8 @@ fun AABrowseApp(
                 onToggleSingleLineToolbar = viewModel::setSingleLineToolbar,
                 onOpenDocumentReader = { viewModel.openDocumentReaderEmpty() },
                 onOpenHtmlPreview = { viewModel.openHtmlPreview() },
-                onOpenIconEffects = { showIconEffectSheet = true }
+                onOpenIconEffects = { showIconEffectSheet = true },
+                onOpenEqualizerStudio = { viewModel.navigateTo(BrowserDestination.EQUALIZER_STUDIO) }
             )
         }
 
@@ -916,6 +980,10 @@ fun AABrowseApp(
                                                 onReorderTopLevelShortcuts = viewModel::reorderTopLevelShortcuts,
                                                 onDeleteShortcut = viewModel::deleteShortcut,
                                                 onResetSpeedDials = viewModel::resetDefaultSpeedDials,
+                                                onExportSpeedDial = {
+                                                    exportDialogInitialCategories = setOf(BackupCategory.SPEED_DIAL)
+                                                },
+                                                onImportSpeedDial = launchImportFilePicker,
                                                 onOpenIconEffects = { showIconEffectSheet = true },
                                                 hideBrowseIcons = introActive
                                             )
@@ -1373,6 +1441,10 @@ fun AABrowseApp(
                                 onDeleteBookmark = { viewModel.deleteBookmark(it) },
                                 onDeleteHistoryItem = { viewModel.deleteHistoryItem(it) },
                                 onClearHistory = { viewModel.clearHistory() },
+                                onExportBookmarks = {
+                                    exportDialogInitialCategories = setOf(BackupCategory.BOOKMARKS)
+                                },
+                                onImportBookmarks = launchImportFilePicker,
                                 onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
                             )
                         }
@@ -1397,6 +1469,11 @@ fun AABrowseApp(
                                 onSetShowNavHome = viewModel::setShowNavHome,
                                 onSetShowNavDownload = viewModel::setShowNavDownload,
                                 onSetIconEffect = viewModel::setIconEffect,
+                                onExportBackup = {
+                                    exportDialogInitialCategories = BackupCategory.entries.toSet()
+                                },
+                                onImportBackup = launchImportFilePicker,
+                                onOpenEqualizerStudio = { viewModel.navigateTo(BrowserDestination.EQUALIZER_STUDIO) },
                                 onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
                             )
                         }
@@ -1453,6 +1530,10 @@ fun AABrowseApp(
                                 onDeleteCredential = viewModel::deleteCredential,
                                 onAutofillCredential = viewModel::autofillCredentialInActiveTab,
                                 onMessage = viewModel::notifyMessage,
+                                onExportPasswords = {
+                                    exportDialogInitialCategories = setOf(BackupCategory.PASSWORDS)
+                                },
+                                onImportPasswords = launchImportFilePicker,
                                 onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
                             )
                         }
@@ -1557,6 +1638,27 @@ fun AABrowseApp(
                                 onSetShowNavDownload = viewModel::setShowNavDownload,
                                 onApplyPreset = viewModel::applyThemePreset,
                                 onResetDefaults = viewModel::resetThemeToDefaults,
+                                onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
+                            )
+                        }
+
+                        BrowserDestination.EQUALIZER_STUDIO -> {
+                            EqualizerStudioScreen(
+                                config = audioEffectConfig,
+                                status = audioDspStatus,
+                                onSetEnabled = viewModel::setEqEnabled,
+                                onSetBandCount = viewModel::setEqBandCount,
+                                onUpdateBandGain = viewModel::updateEqBandGain,
+                                onSelectPreset = viewModel::selectEqPreset,
+                                onSaveCustomPreset = viewModel::saveCustomEqPreset,
+                                onDeleteCustomPreset = viewModel::deleteCustomEqPreset,
+                                onToggleSpeaker = viewModel::toggleSurroundSpeaker,
+                                onSetSpeakerMask = viewModel::setSurroundSpeakerMask,
+                                onSetBassBoost = viewModel::setEqBassBoost,
+                                onSetVirtualizer3D = viewModel::setEqVirtualizer3D,
+                                onSetLoudnessGain = viewModel::setEqLoudnessGain,
+                                onSetReverbRoom = viewModel::setEqReverbRoom,
+                                onResetAll = viewModel::resetEqAnd3D,
                                 onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
                             )
                         }
@@ -1997,6 +2099,67 @@ fun AABrowseApp(
                     }
                 },
                 modifier = Modifier.testTag("hidden_link_permission_dialog")
+            )
+        }
+
+        exportDialogInitialCategories?.let { initialCats ->
+            val counts = remember(
+                bookmarks,
+                shortcuts,
+                credentials,
+                history,
+                userscripts,
+                customAdRules,
+                siteSettings,
+                cosmeticRules
+            ) {
+                mapOf(
+                    BackupCategory.BOOKMARKS to bookmarks.size,
+                    BackupCategory.SPEED_DIAL to shortcuts.size,
+                    BackupCategory.PASSWORDS to credentials.size,
+                    BackupCategory.HISTORY to history.size,
+                    BackupCategory.USERSCRIPTS to userscripts.size,
+                    BackupCategory.AD_RULES to customAdRules.size,
+                    BackupCategory.SITE_SETTINGS to siteSettings.size,
+                    BackupCategory.COSMETIC_RULES to cosmeticRules.size,
+                    BackupCategory.SETTINGS to 1
+                )
+            }
+            ExportBackupDialog(
+                initialCategories = initialCats,
+                itemCounts = counts,
+                onConfirmExport = { chosenCategories, chosenFormat ->
+                    exportDialogInitialCategories = null
+                    pendingExportSpec = chosenCategories to chosenFormat
+                    val prefix = when (chosenCategories) {
+                        setOf(BackupCategory.BOOKMARKS) -> "aabrowse_bookmarks"
+                        setOf(BackupCategory.SPEED_DIAL) -> "aabrowse_speed_dial"
+                        setOf(BackupCategory.PASSWORDS) -> "aabrowse_passwords"
+                        else -> "aabrowse_backup"
+                    }
+                    when (chosenFormat) {
+                        BackupFileFormat.AA_BROWSE_JSON -> createJsonBackupLauncher.launch(
+                            BrowserBackupEngine.suggestedFileName(prefix, "json")
+                        )
+                        BackupFileFormat.NETSCAPE_HTML -> createHtmlBookmarksLauncher.launch(
+                            BrowserBackupEngine.suggestedFileName("aabrowse_bookmarks", "html")
+                        )
+                        BackupFileFormat.PASSWORDS_CSV -> createCsvPasswordsLauncher.launch(
+                            BrowserBackupEngine.suggestedFileName("aabrowse_passwords", "csv")
+                        )
+                    }
+                },
+                onDismiss = { exportDialogInitialCategories = null }
+            )
+        }
+
+        pendingImportReview?.let { review ->
+            ImportPreviewDialog(
+                review = review,
+                onConfirmImport = { selectedCategories, mode ->
+                    viewModel.confirmImportBackup(selectedCategories, mode)
+                },
+                onDismiss = viewModel::dismissPendingImportReview
             )
         }
         }

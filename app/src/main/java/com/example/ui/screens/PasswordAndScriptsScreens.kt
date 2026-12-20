@@ -29,6 +29,8 @@ import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Visibility
@@ -79,6 +81,8 @@ fun PasswordManagerScreen(
     onDeleteCredential: (Long) -> Unit,
     onAutofillCredential: (SavedCredentialEntity) -> Unit,
     onMessage: (String) -> Unit,
+    onExportPasswords: () -> Unit = {},
+    onImportPasswords: () -> Unit = {},
     onBack: () -> Unit
 ) {
     BackHandler(onBack = onBack)
@@ -132,7 +136,29 @@ fun PasswordManagerScreen(
                         )
                     }
                 },
-                title = { Text("Password Manager", style = MaterialTheme.typography.titleLarge) }
+                title = { Text("Password Manager", style = MaterialTheme.typography.titleLarge) },
+                actions = {
+                    IconButton(
+                        onClick = onImportPasswords,
+                        modifier = Modifier.testTag("import_passwords_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FileDownload,
+                            contentDescription = "Import passwords"
+                        )
+                    }
+                    if (credentials.isNotEmpty()) {
+                        IconButton(
+                            onClick = onExportPasswords,
+                            modifier = Modifier.testTag("export_passwords_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FileUpload,
+                                contentDescription = "Export passwords"
+                            )
+                        }
+                    }
+                }
             )
         },
         floatingActionButton = {

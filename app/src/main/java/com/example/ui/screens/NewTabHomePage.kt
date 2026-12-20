@@ -32,6 +32,8 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CreateNewFolder
+import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -99,6 +101,8 @@ fun NewTabHomePage(
     onReorderTopLevelShortcuts: (List<Long>) -> Unit = {},
     onDeleteShortcut: (Long) -> Unit,
     onResetSpeedDials: () -> Unit,
+    onExportSpeedDial: () -> Unit = {},
+    onImportSpeedDial: () -> Unit = {},
     onOpenIconEffects: () -> Unit = {},
     hideBrowseIcons: Boolean = false,
     modifier: Modifier = Modifier
@@ -333,12 +337,36 @@ fun NewTabHomePage(
                                     Text("Done", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                                 }
                             }
-                            Text(
-                                text = "Drag any icon to move it • Tap an icon to edit or move",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color.White.copy(alpha = 0.78f),
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                TextButton(
+                                    onClick = onExportSpeedDial,
+                                    modifier = Modifier.testTag("home_export_speed_dial_button")
+                                ) {
+                                    Icon(Icons.Rounded.FileUpload, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                    Text(" Export", color = Color.White, fontSize = 12.sp)
+                                }
+                                TextButton(
+                                    onClick = onImportSpeedDial,
+                                    modifier = Modifier.testTag("home_import_speed_dial_button")
+                                ) {
+                                    Icon(Icons.Rounded.FileDownload, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                    Text(" Import", color = Color.White, fontSize = 12.sp)
+                                }
+                                Text(
+                                    text = "Drag icons to reorder",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White.copy(alpha = 0.72f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(start = 4.dp)
+                                )
+                            }
                         }
                     }
                 }

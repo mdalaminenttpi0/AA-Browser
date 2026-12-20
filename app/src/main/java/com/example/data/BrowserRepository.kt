@@ -258,4 +258,268 @@ class BrowserRepository(
     suspend fun upsertExtension(extension: ExtensionEntity) = extensionDao.upsert(extension)
     suspend fun setExtensionEnabled(id: String, enabled: Boolean) = extensionDao.setEnabled(id, enabled)
     suspend fun deleteExtension(id: String) = extensionDao.deleteById(id)
+
+    suspend fun getBookmarksOnce(): List<BookmarkEntity> = bookmarkDao.getAllOnce()
+    suspend fun getShortcutsOnce(): List<ShortcutEntity> = shortcutDao.getAllOnce()
+    suspend fun getCredentialsOnce(): List<SavedCredentialEntity> = savedCredentialDao.getAllOnce()
+    suspend fun getHistoryOnce(): List<HistoryEntity> = historyDao.getAllOnce()
+    suspend fun getUserscriptsOnce(): List<UserscriptEntity> = userscriptDao.getAllOnce()
+    suspend fun getCustomAdRulesOnce(): List<CustomAdRuleEntity> = customAdRuleDao.getAllOnce()
+    suspend fun getSiteSettingsOnce(): List<SiteSettingEntity> = siteSettingDao.getAllOnce()
+    suspend fun getCosmeticRulesOnce(): List<CosmeticRuleEntity> = cosmeticRuleDao.getAllOnce()
+
+    suspend fun importBookmarks(items: List<BookmarkEntity>, replace: Boolean): Int {
+        if (replace) bookmarkDao.clearAll()
+        val existingUrls = if (replace) emptySet() else bookmarkDao.getAllOnce().map { it.url.trim() }.toHashSet()
+        val seenImportUrls = HashSet<String>()
+        val toInsert = items.mapNotNull { item ->
+            val url = item.url.trim()
+            if (url.isBlank()) return@mapNotNull null
+            if (!replace && existingUrls.contains(url)) return@mapNotNull null
+            if (!seenImportUrls.add(url)) return@mapNotNull null
+            BookmarkEntity(
+                id = 0L,
+                url = url,
+                title = item.title.ifBlank { url },
+                createdAt = item.createdAt
+            )
+        }
+        if (toInsert.isNotEmpty()) {
+            bookmarkDao.insertAll(toInsert)
+        }
+        return toInsert.size
+    }
+
+    suspend fun importSpeedDialShortcuts(items: List<ShortcutEntity>, replace: Boolean): Int {
+        if (replace) shortcutDao.clearAll()
+        val existing = if (replace) emptyList() else shortcutDao.getAllOnce()
+        val nextSortOrderBase = (existing.maxOfOrNull { it.sortOrder } ?: -1) + 1
+
+        val folderMap = mutableMapOf<Long, Long>()
+        val existingFoldersByTitle = existing
+            .filter { it.isFolder }
+            .associateBy { it.title.trim().lowercase() }
+
+        val existingChildrenKeys = existing
+            .filterNot { it.isFolder }
+            .map { Triple(it.parentFolderId, it.title.trim().lowercase(), it.url.trim()) }
+            .toHashSet()
+
+        var insertedCount = 0
+        val folders = items.filter { it.isFolder }.sortedBy { it.sortOrder }
+        folders.forEachIndexed { idx, folder ->
+            val normalizedTitle = folder.title.trim().ifBlank { "Folder" }
+            val existingMatch = if (replace) null else existingFoldersByTitle[normalizedTitle.lowercase()]
+            val targetId = if (existingMatch != null) {
+                existingMatch.id
+            } else {
+                insertedCount++
+                shortcutDao.insert(
+                    ShortcutEntity(
+                        id = 0L,
+                        title = normalizedTitle,
+                        url = "",
+                        isFolder = true,
+                        parentFolderId = null,
+                        colorArgb = folder.colorArgb,
+                        sortOrder = if (replace) folder.sortOrder else nextSortOrderBase + idx,
+                        createdAt = folder.createdAt
+                    )
+                )
+            }
+            if (folder.id > 0L) {
+                folderMap[folder.id] = targetId
+            }
+        }
+
+        val tiles = items.filterNot { it.isFolder }.sortedBy { it.sortOrder }
+        tiles.forEachIndexed { idx, tile ->
+            val cleanUrl = tile.url.trim()
+            if (cleanUrl.isBlank()) return@forEachIndexed
+            val cleanTitle = tile.title.trim().ifBlank { cleanUrl }
+            val resolvedParentId = tile.parentFolderId?.let { oldPid -> folderMap[oldPid] }
+            val key = Triple(resolvedParentId, cleanTitle.lowercase(), cleanUrl)
+            if (!replace && !existingChildrenKeys.add(key)) return@forEachIndexed
+
+            shortcutDao.insert(
+                ShortcutEntity(
+                    id = 0L,
+                    title = cleanTitle,
+                    url = cleanUrl,
+                    isFolder = false,
+                    parentFolderId = resolvedParentId,
+                    colorArgb = tile.colorArgb,
+                    sortOrder = if (replace) tile.sortOrder else nextSortOrderBase + folders.size + idx,
+                    createdAt = tile.createdAt
+                )
+            )
+            insertedCount++
+        }
+        return insertedCount
+    }
+
+    suspend fun importCredentials(items: List<SavedCredentialEntity>, replace: Boolean): Int {
+        if (replace) savedCredentialDao.clearAll()
+        val existingByKey = if (replace) {
+            emptyMap()
+        } else {
+            savedCredentialDao.getAllOnce().associateBy {
+                it.host.trim().lowercase().removePrefix("www.") to it.username.trim()
+            }
+        }
+        var count = 0
+        val toInsert = mutableListOf<SavedCredentialEntity>()
+        val seenKeys = HashSet<Pair<String, String>>()
+
+        items.forEach { item ->
+            val cleanHost = item.host.trim().lowercase().removePrefix("www.")
+            val cleanUser = item.username.trim()
+            if (item.password.isBlank() || (cleanHost.isBlank() && item.url.isBlank())) return@forEach
+            val key = cleanHost to cleanUser
+            if (!seenKeys.add(key)) return@forEach
+
+            val existing = existingByKey[key]
+            if (existing != null) {
+                if (existing.password != item.password && item.updatedAt >= existing.updatedAt) {
+                    savedCredentialDao.update(
+                        existing.copy(
+                            url = item.url.ifBlank { existing.url },
+                            password = item.password,
+                            updatedAt = item.updatedAt
+                        )
+                    )
+                    count++
+                }
+            } else {
+                toInsert.add(
+                    SavedCredentialEntity(
+                        id = 0L,
+                        host = cleanHost.ifBlank { item.host },
+                        url = item.url,
+                        username = cleanUser,
+                        password = item.password,
+                        updatedAt = item.updatedAt
+                    )
+                )
+                count++
+            }
+        }
+        if (toInsert.isNotEmpty()) {
+            savedCredentialDao.insertAll(toInsert)
+        }
+        return count
+    }
+
+    suspend fun importHistory(items: List<HistoryEntity>, replace: Boolean): Int {
+        if (replace) historyDao.clearAll()
+        val existingUrls = if (replace) emptySet() else historyDao.getAllOnce().map { it.url.trim() }.toHashSet()
+        val seen = HashSet<String>()
+        val toInsert = items.mapNotNull { item ->
+            val url = item.url.trim()
+            if (url.isBlank() || url.startsWith("aa://") || url.startsWith("file://")) return@mapNotNull null
+            if (!replace && existingUrls.contains(url)) return@mapNotNull null
+            if (!seen.add(url)) return@mapNotNull null
+            HistoryEntity(
+                id = 0L,
+                url = url,
+                title = item.title.ifBlank { url },
+                visitedAt = item.visitedAt
+            )
+        }
+        if (toInsert.isNotEmpty()) {
+            historyDao.insertAll(toInsert)
+        }
+        return toInsert.size
+    }
+
+    suspend fun importUserscripts(items: List<UserscriptEntity>, replace: Boolean): Int {
+        if (replace) userscriptDao.clearAll()
+        val existingKeys = if (replace) {
+            HashSet()
+        } else {
+            userscriptDao.getAllOnce().mapTo(HashSet()) { it.name.trim() to it.urlPattern.trim() }
+        }
+        val toInsert = items.mapNotNull { item ->
+            val name = item.name.trim()
+            val pattern = item.urlPattern.trim().ifBlank { "*" }
+            if (name.isBlank() || item.scriptCode.isBlank()) return@mapNotNull null
+            if (!existingKeys.add(name to pattern)) return@mapNotNull null
+            UserscriptEntity(
+                id = 0L,
+                name = name,
+                urlPattern = pattern,
+                scriptCode = item.scriptCode,
+                enabled = item.enabled,
+                createdAt = item.createdAt
+            )
+        }
+        if (toInsert.isNotEmpty()) {
+            userscriptDao.insertAll(toInsert)
+        }
+        return toInsert.size
+    }
+
+    suspend fun importCustomAdRules(items: List<CustomAdRuleEntity>, replace: Boolean): Int {
+        if (replace) customAdRuleDao.clearAll()
+        val existingKeys = if (replace) {
+            HashSet()
+        } else {
+            customAdRuleDao.getAllOnce().mapTo(HashSet()) { it.pattern.trim().lowercase() to it.isWhitelist }
+        }
+        val toInsert = items.mapNotNull { item ->
+            val pattern = item.pattern.trim().lowercase()
+            if (pattern.isBlank()) return@mapNotNull null
+            if (!existingKeys.add(pattern to item.isWhitelist)) return@mapNotNull null
+            CustomAdRuleEntity(
+                id = 0L,
+                pattern = pattern,
+                isWhitelist = item.isWhitelist,
+                createdAt = item.createdAt
+            )
+        }
+        if (toInsert.isNotEmpty()) {
+            customAdRuleDao.insertAll(toInsert)
+        }
+        return toInsert.size
+    }
+
+    suspend fun importSiteSettings(items: List<SiteSettingEntity>, replace: Boolean): Int {
+        if (replace) siteSettingDao.clearAll()
+        val sanitized = items.mapNotNull { item ->
+            val host = item.host.trim().lowercase().removePrefix("www.")
+            if (host.isBlank()) return@mapNotNull null
+            item.copy(host = host)
+        }.distinctBy { it.host }
+        if (sanitized.isNotEmpty()) {
+            siteSettingDao.upsertAll(sanitized)
+        }
+        return sanitized.size
+    }
+
+    suspend fun importCosmeticRules(items: List<CosmeticRuleEntity>, replace: Boolean): Int {
+        if (replace) cosmeticRuleDao.clearAll()
+        val existingKeys = if (replace) {
+            HashSet()
+        } else {
+            cosmeticRuleDao.getAllOnce().mapTo(HashSet()) {
+                it.host.trim().lowercase().removePrefix("www.") to it.cssSelector.trim()
+            }
+        }
+        val toInsert = items.mapNotNull { item ->
+            val host = item.host.trim().lowercase().removePrefix("www.")
+            val selector = item.cssSelector.trim()
+            if (host.isBlank() || selector.isBlank()) return@mapNotNull null
+            if (!existingKeys.add(host to selector)) return@mapNotNull null
+            CosmeticRuleEntity(
+                id = 0L,
+                host = host,
+                cssSelector = selector,
+                createdAt = item.createdAt
+            )
+        }
+        if (toInsert.isNotEmpty()) {
+            cosmeticRuleDao.insertAll(toInsert)
+        }
+        return toInsert.size
+    }
 }

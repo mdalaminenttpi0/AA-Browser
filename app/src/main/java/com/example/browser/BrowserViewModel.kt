@@ -13,6 +13,15 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.AABrowseApplication
 import com.example.adblock.BlockedRequestLog
+import com.example.audio.AudioDspMath
+import com.example.audio.AudioDspStatus
+import com.example.audio.AudioEffectConfig
+import com.example.audio.BUILT_IN_EQ_PRESETS
+import com.example.audio.EqBandCount
+import com.example.audio.EqPreset
+import com.example.audio.ReverbRoom
+import com.example.audio.SurroundSpeaker
+import com.example.audio.clampEffectUnit
 import com.example.data.local.BookmarkEntity
 import com.example.data.local.CosmeticRuleEntity
 import com.example.data.local.CustomAdRuleEntity
@@ -47,6 +56,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -102,6 +112,11 @@ data class PendingCredentialPrompt(
     val existingCredentialId: Long? = null
 )
 
+data class PendingImportReview(
+    val fileName: String,
+    val parsed: ParsedBackupData
+)
+
 class BrowserViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as AABrowseApplication
@@ -109,11 +124,26 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val prefsRepo = app.preferencesRepository
     val adBlockEngine = app.adBlockEngine
     val ttsManager = BrowserTtsManager(application)
+    val audioDspStatus: StateFlow<AudioDspStatus> = app.audioEffectManager.status
 
     val settings: StateFlow<BrowserSettings> = prefsRepo.settingsFlow.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
         initialValue = BrowserSettings()
+    )
+
+    private val _liveEqOverlay = MutableStateFlow<AudioEffectConfig?>(null)
+    private var eqPersistJob: Job? = null
+
+    val audioEffectConfig: StateFlow<AudioEffectConfig> = combine(
+        settings,
+        _liveEqOverlay
+    ) { currentSettings, overlay ->
+        overlay ?: currentSettings.audioEffectConfig
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = AudioEffectConfig(enabled = true)
     )
 
     val bookmarks: StateFlow<List<BookmarkEntity>> = repository.bookmarksFlow.stateIn(
@@ -228,6 +258,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _loginFormTabIds = MutableStateFlow<Set<String>>(emptySet())
     val loginFormTabIds: StateFlow<Set<String>> = _loginFormTabIds.asStateFlow()
 
+    private val _pendingImportReview = MutableStateFlow<PendingImportReview?>(null)
+    val pendingImportReview: StateFlow<PendingImportReview?> = _pendingImportReview.asStateFlow()
+
+    private val _isBackupBusy = MutableStateFlow(false)
+    val isBackupBusy: StateFlow<Boolean> = _isBackupBusy.asStateFlow()
+
     private val initialBlankTabId = _tabs.value.first().id
     @Volatile
     private var preferHomeOnColdLaunch = false
@@ -271,6 +307,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     override fun onCleared() {
+        eqPersistJob?.cancel()
+        eqPersistJob = null
+        _liveEqOverlay.value?.let { pending ->
+            app.persistAudioEffectConfigAsync(pending)
+            _liveEqOverlay.value = null
+        }
         ttsManager.shutdown()
         super.onCleared()
     }
@@ -1767,6 +1809,164 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _snackbarMessages.tryEmit("Theme reset to defaults")
     }
 
+    // Equalizer (8/16/20-band, 30+ presets) & 3D Surround Speakers
+    fun refreshAudioEffects() {
+        app.audioEffectManager.applyConfig(_liveEqOverlay.value ?: settings.value.audioEffectConfig)
+        app.audioEffectManager.refreshActivePlayback()
+    }
+
+    private fun currentAudioConfig(): AudioEffectConfig =
+        _liveEqOverlay.value ?: settings.value.audioEffectConfig
+
+    private fun updateAudioConfigLiveDebounced(transform: (AudioEffectConfig) -> AudioEffectConfig) {
+        val next = transform(currentAudioConfig())
+        _liveEqOverlay.value = next
+        app.audioEffectManager.applyConfig(next)
+        eqPersistJob?.cancel()
+        eqPersistJob = viewModelScope.launch {
+            delay(160L)
+            prefsRepo.updateAudioEffectConfig { next }
+            _liveEqOverlay.update { cur -> if (cur == next) null else cur }
+        }
+    }
+
+    private fun updateAudioConfigImmediate(transform: (AudioEffectConfig) -> AudioEffectConfig) {
+        eqPersistJob?.cancel()
+        eqPersistJob = null
+        val next = transform(currentAudioConfig())
+        _liveEqOverlay.value = next
+        app.audioEffectManager.applyConfig(next)
+        viewModelScope.launch {
+            prefsRepo.updateAudioEffectConfig { next }
+            _liveEqOverlay.update { cur -> if (cur == next) null else cur }
+        }
+    }
+
+    fun setEqEnabled(enabled: Boolean) {
+        updateAudioConfigImmediate { it.copy(enabled = enabled) }
+    }
+
+    fun setEqBandCount(bandCount: EqBandCount) {
+        updateAudioConfigImmediate { it.copy(bandCount = bandCount) }
+    }
+
+    fun updateEqBandGain(bandIndex: Int, gainDb: Float) {
+        updateAudioConfigLiveDebounced { cfg ->
+            val updated20 = AudioDspMath.applyBandEditTo20Curve(
+                current20Db = cfg.bands20Db,
+                mode = cfg.bandCount,
+                bandIndex = bandIndex,
+                newDb = gainDb
+            )
+            cfg.copy(presetId = "custom", bands20Db = updated20)
+        }
+    }
+
+    fun selectEqPreset(preset: EqPreset) {
+        updateAudioConfigImmediate { cfg ->
+            cfg.copy(
+                enabled = true,
+                presetId = preset.id,
+                bands20Db = AudioDspMath.normalizeBands20(preset.bands20Db),
+                bassBoost = clampEffectUnit(preset.bassBoost),
+                virtualizer3D = clampEffectUnit(preset.virtualizer3D),
+                loudnessGain = clampEffectUnit(preset.loudnessGain),
+                reverbRoom = preset.reverbRoom,
+                speakerMask = preset.speakerMask and 0xFF
+            )
+        }
+    }
+
+    fun saveCustomEqPreset(name: String) {
+        val cleanName = name.trim().ifBlank { "Custom Studio" }.take(36)
+        val newId = "user_${System.currentTimeMillis()}"
+        updateAudioConfigImmediate { cfg ->
+            val newPreset = EqPreset(
+                id = newId,
+                name = cleanName,
+                category = "Saved",
+                bands20Db = AudioDspMath.normalizeBands20(cfg.bands20Db),
+                bassBoost = cfg.bassBoost,
+                virtualizer3D = cfg.virtualizer3D,
+                loudnessGain = cfg.loudnessGain,
+                reverbRoom = cfg.reverbRoom,
+                speakerMask = cfg.speakerMask,
+                isUserSaved = true
+            )
+            val withoutSameName = cfg.customPresets.filterNot {
+                it.name.equals(cleanName, ignoreCase = true)
+            }
+            cfg.copy(
+                presetId = newId,
+                customPresets = (listOf(newPreset) + withoutSameName).take(20)
+            )
+        }
+        _snackbarMessages.tryEmit("Saved preset \"$cleanName\"")
+    }
+
+    fun deleteCustomEqPreset(presetId: String) {
+        updateAudioConfigImmediate { cfg ->
+            val nextCustom = cfg.customPresets.filterNot { it.id == presetId }
+            val nextPresetId = if (cfg.presetId == presetId) "custom" else cfg.presetId
+            cfg.copy(customPresets = nextCustom, presetId = nextPresetId)
+        }
+    }
+
+    fun toggleSurroundSpeaker(speaker: SurroundSpeaker) {
+        updateAudioConfigImmediate { cfg ->
+            cfg.copy(speakerMask = AudioDspMath.toggleSpeakerMask(cfg.speakerMask, speaker))
+        }
+    }
+
+    fun setSurroundSpeakerMask(mask: Int) {
+        updateAudioConfigImmediate { cfg ->
+            cfg.copy(speakerMask = mask and 0xFF)
+        }
+    }
+
+    fun setEqBassBoost(value: Float) {
+        updateAudioConfigLiveDebounced { cfg ->
+            cfg.copy(bassBoost = clampEffectUnit(value))
+        }
+    }
+
+    fun setEqVirtualizer3D(value: Float) {
+        updateAudioConfigLiveDebounced { cfg ->
+            cfg.copy(virtualizer3D = clampEffectUnit(value))
+        }
+    }
+
+    fun setEqLoudnessGain(value: Float) {
+        updateAudioConfigLiveDebounced { cfg ->
+            cfg.copy(loudnessGain = clampEffectUnit(value))
+        }
+    }
+
+    fun setEqReverbRoom(room: ReverbRoom) {
+        updateAudioConfigImmediate { cfg ->
+            cfg.copy(reverbRoom = room)
+        }
+    }
+
+    fun resetEqAnd3D() {
+        val flat = BUILT_IN_EQ_PRESETS.first { it.id == "flat" }
+        updateAudioConfigImmediate { cfg ->
+            AudioEffectConfig(
+                enabled = true,
+                bandCount = cfg.bandCount,
+                presetId = flat.id,
+                bands20Db = flat.bands20Db,
+                bassBoost = 0f,
+                virtualizer3D = 0.35f,
+                loudnessGain = 0f,
+                reverbRoom = ReverbRoom.NONE,
+                speakerMask = 0xFF,
+                customPresets = cfg.customPresets
+            )
+        }
+        _snackbarMessages.tryEmit("Equalizer & 3D Surround reset")
+    }
+
     fun setSearchEngine(engine: SearchEngine) = viewModelScope.launch { prefsRepo.setSearchEngine(engine) }
     fun setAdBlockEnabled(enabled: Boolean) = viewModelScope.launch {
         prefsRepo.setAdBlockEnabled(enabled)
@@ -1920,6 +2120,178 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun notifyMessage(message: String) {
         _snackbarMessages.tryEmit(message)
+    }
+
+    // Export & Import (Bookmarks, Speed Dial, Saved Passwords, History, Scripts, Rules & Settings)
+    fun exportBackupToUri(
+        uri: Uri,
+        categories: Set<BackupCategory>,
+        format: BackupFileFormat = BackupFileFormat.AA_BROWSE_JSON
+    ) {
+        if (categories.isEmpty()) {
+            _snackbarMessages.tryEmit("Select at least one category to export")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _isBackupBusy.value = true
+            try {
+                val bookmarksSnap = if (BackupCategory.BOOKMARKS in categories) repository.getBookmarksOnce() else emptyList()
+                val shortcutsSnap = if (BackupCategory.SPEED_DIAL in categories) repository.getShortcutsOnce() else emptyList()
+                val credsSnap = if (BackupCategory.PASSWORDS in categories) repository.getCredentialsOnce() else emptyList()
+                val historySnap = if (BackupCategory.HISTORY in categories) repository.getHistoryOnce() else emptyList()
+                val scriptsSnap = if (BackupCategory.USERSCRIPTS in categories) repository.getUserscriptsOnce() else emptyList()
+                val adRulesSnap = if (BackupCategory.AD_RULES in categories) repository.getCustomAdRulesOnce() else emptyList()
+                val siteSettingsSnap = if (BackupCategory.SITE_SETTINGS in categories) repository.getSiteSettingsOnce() else emptyList()
+                val cosmeticSnap = if (BackupCategory.COSMETIC_RULES in categories) repository.getCosmeticRulesOnce() else emptyList()
+                val settingsSnap = if (BackupCategory.SETTINGS in categories) {
+                    val base = prefsRepo.settingsFlow.first()
+                    _liveEqOverlay.value?.let { base.copy(audioEffectConfig = it) } ?: base
+                } else null
+
+                val snapshot = BackupExportSnapshot(
+                    exportedAtMs = System.currentTimeMillis(),
+                    bookmarks = bookmarksSnap,
+                    shortcuts = shortcutsSnap,
+                    credentials = credsSnap,
+                    history = historySnap,
+                    userscripts = scriptsSnap,
+                    customAdRules = adRulesSnap,
+                    siteSettings = siteSettingsSnap,
+                    cosmeticRules = cosmeticSnap,
+                    settings = settingsSnap
+                )
+
+                val content = when (format) {
+                    BackupFileFormat.AA_BROWSE_JSON -> BrowserBackupEngine.exportToJson(snapshot, categories)
+                    BackupFileFormat.NETSCAPE_HTML -> BrowserBackupEngine.exportBookmarksHtml(bookmarksSnap)
+                    BackupFileFormat.PASSWORDS_CSV -> BrowserBackupEngine.exportPasswordsCsv(credsSnap)
+                }
+
+                app.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(content.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                } ?: error("Cannot write to selected location")
+
+                val summaryParts = buildList {
+                    if (BackupCategory.BOOKMARKS in categories) add("${bookmarksSnap.size} bookmarks")
+                    if (BackupCategory.SPEED_DIAL in categories) add("${shortcutsSnap.size} speed dials")
+                    if (BackupCategory.PASSWORDS in categories) add("${credsSnap.size} passwords")
+                    if (BackupCategory.HISTORY in categories) add("${historySnap.size} history")
+                    if (BackupCategory.USERSCRIPTS in categories) add("${scriptsSnap.size} scripts")
+                    if (BackupCategory.AD_RULES in categories) add("${adRulesSnap.size} ad rules")
+                    if (BackupCategory.SITE_SETTINGS in categories) add("${siteSettingsSnap.size} site rules")
+                    if (BackupCategory.COSMETIC_RULES in categories) add("${cosmeticSnap.size} element rules")
+                    if (BackupCategory.SETTINGS in categories) add("settings")
+                }
+                _snackbarMessages.tryEmit("Exported ${summaryParts.joinToString(", ")}")
+            } catch (err: Throwable) {
+                _snackbarMessages.tryEmit("Export failed: ${err.localizedMessage ?: "Write error"}")
+            } finally {
+                _isBackupBusy.value = false
+            }
+        }
+    }
+
+    fun inspectImportUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _isBackupBusy.value = true
+            try {
+                val maxBytes = 16 * 1024 * 1024
+                val rawBytes = app.contentResolver.openInputStream(uri)?.use { input ->
+                    val buffer = ByteArray(8192)
+                    val out = java.io.ByteArrayOutputStream()
+                    var total = 0
+                    while (total < maxBytes) {
+                        val read = input.read(buffer, 0, minOf(buffer.size, maxBytes - total))
+                        if (read <= 0) break
+                        out.write(buffer, 0, read)
+                        total += read
+                    }
+                    out.toByteArray()
+                } ?: error("Unable to open selected file")
+
+                val fileName = DocumentParser.resolveDisplayName(app, uri, fallback = "backup.json")
+                val rawText = String(rawBytes, Charsets.UTF_8)
+                val parsedResult = BrowserBackupEngine.inspectAndParse(rawText, fileName)
+                parsedResult.onSuccess { parsed ->
+                    _pendingImportReview.value = PendingImportReview(
+                        fileName = fileName,
+                        parsed = parsed
+                    )
+                }.onFailure { err ->
+                    _snackbarMessages.tryEmit("Import failed: ${err.localizedMessage ?: "Unsupported file"}")
+                }
+            } catch (err: Throwable) {
+                _snackbarMessages.tryEmit("Import failed: ${err.localizedMessage ?: "Read error"}")
+            } finally {
+                _isBackupBusy.value = false
+            }
+        }
+    }
+
+    fun dismissPendingImportReview() {
+        _pendingImportReview.value = null
+    }
+
+    fun confirmImportBackup(categories: Set<BackupCategory>, mode: BackupImportMode) {
+        val review = _pendingImportReview.value ?: return
+        _pendingImportReview.value = null
+        if (categories.isEmpty()) {
+            _snackbarMessages.tryEmit("No categories selected to import")
+            return
+        }
+        val parsed = review.parsed
+        val replace = mode == BackupImportMode.REPLACE
+
+        viewModelScope.launch(Dispatchers.IO) {
+            _isBackupBusy.value = true
+            try {
+                val counts = linkedMapOf<BackupCategory, Int>()
+
+                if (BackupCategory.BOOKMARKS in categories && parsed.bookmarks.isNotEmpty()) {
+                    counts[BackupCategory.BOOKMARKS] = repository.importBookmarks(parsed.bookmarks, replace)
+                }
+                if (BackupCategory.SPEED_DIAL in categories && parsed.shortcuts.isNotEmpty()) {
+                    counts[BackupCategory.SPEED_DIAL] = repository.importSpeedDialShortcuts(parsed.shortcuts, replace)
+                    prefsRepo.setSpeedDialSeeded(true)
+                }
+                if (BackupCategory.PASSWORDS in categories && parsed.credentials.isNotEmpty()) {
+                    counts[BackupCategory.PASSWORDS] = repository.importCredentials(parsed.credentials, replace)
+                }
+                if (BackupCategory.HISTORY in categories && parsed.history.isNotEmpty()) {
+                    counts[BackupCategory.HISTORY] = repository.importHistory(parsed.history, replace)
+                }
+                if (BackupCategory.USERSCRIPTS in categories && parsed.userscripts.isNotEmpty()) {
+                    counts[BackupCategory.USERSCRIPTS] = repository.importUserscripts(parsed.userscripts, replace)
+                }
+                if (BackupCategory.AD_RULES in categories && parsed.customAdRules.isNotEmpty()) {
+                    counts[BackupCategory.AD_RULES] = repository.importCustomAdRules(parsed.customAdRules, replace)
+                }
+                if (BackupCategory.SITE_SETTINGS in categories && parsed.siteSettings.isNotEmpty()) {
+                    counts[BackupCategory.SITE_SETTINGS] = repository.importSiteSettings(parsed.siteSettings, replace)
+                }
+                if (BackupCategory.COSMETIC_RULES in categories && parsed.cosmeticRules.isNotEmpty()) {
+                    counts[BackupCategory.COSMETIC_RULES] = repository.importCosmeticRules(parsed.cosmeticRules, replace)
+                }
+                if (BackupCategory.SETTINGS in categories && parsed.settings != null) {
+                    eqPersistJob?.cancel()
+                    eqPersistJob = null
+                    _liveEqOverlay.value = null
+                    prefsRepo.applyImportedSettings(parsed.settings)
+                    app.audioEffectManager.applyConfig(parsed.settings.audioEffectConfig)
+                    DohHttpTransport.clearHostCache()
+                    DohTunnelProxy.syncWithWebView(parsed.settings.dnsProvider, parsed.settings.customDnsUrl)
+                    AppIconManager.applyLauncherAppIcon(app, parsed.settings.iconEffect)
+                    counts[BackupCategory.SETTINGS] = 1
+                }
+
+                _snackbarMessages.tryEmit(BackupImportSummary(counts).formatMessage())
+            } catch (err: Throwable) {
+                _snackbarMessages.tryEmit("Import failed: ${err.localizedMessage ?: "Database error"}")
+            } finally {
+                _isBackupBusy.value = false
+            }
+        }
     }
 
     fun recoverFromRendererCrash(tabId: String) {

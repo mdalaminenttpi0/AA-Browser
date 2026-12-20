@@ -11,6 +11,13 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.audio.AudioDspMath
+import com.example.audio.AudioEffectConfig
+import com.example.audio.BUILT_IN_EQ_PRESETS
+import com.example.audio.DEFAULT_SPEAKER_MASK
+import com.example.audio.EqBandCount
+import com.example.audio.ReverbRoom
+import com.example.audio.clampEffectUnit
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -127,7 +134,8 @@ data class BrowserSettings(
     val customDnsUrl: String = "",
     val totalAdsBlocked: Long = 0L,
     val allowlistedHosts: Set<String> = emptySet(),
-    val speedDialSeeded: Boolean = false
+    val speedDialSeeded: Boolean = false,
+    val audioEffectConfig: AudioEffectConfig = AudioEffectConfig(enabled = true)
 )
 
 class BrowserPreferencesRepository(private val context: Context) {
@@ -169,6 +177,16 @@ class BrowserPreferencesRepository(private val context: Context) {
         val TOTAL_ADS_BLOCKED = longPreferencesKey("total_ads_blocked")
         val ALLOWLISTED_HOSTS = stringSetPreferencesKey("allowlisted_hosts")
         val SPEED_DIAL_SEEDED = booleanPreferencesKey("speed_dial_seeded")
+        val EQ_ENABLED = booleanPreferencesKey("eq_enabled")
+        val EQ_BAND_COUNT = intPreferencesKey("eq_band_count")
+        val EQ_PRESET_ID = stringPreferencesKey("eq_preset_id")
+        val EQ_BANDS_20_CSV = stringPreferencesKey("eq_bands_20_csv")
+        val EQ_BASS_BOOST = floatPreferencesKey("eq_bass_boost")
+        val EQ_VIRTUALIZER_3D = floatPreferencesKey("eq_virtualizer_3d")
+        val EQ_LOUDNESS_GAIN = floatPreferencesKey("eq_loudness_gain")
+        val EQ_REVERB_ROOM = stringPreferencesKey("eq_reverb_room")
+        val EQ_SPEAKER_MASK = intPreferencesKey("eq_speaker_mask")
+        val EQ_CUSTOM_PRESETS = stringPreferencesKey("eq_custom_presets")
     }
 
     val settingsFlow: Flow<BrowserSettings> = context.browserDataStore.data.map { prefs ->
@@ -227,7 +245,32 @@ class BrowserPreferencesRepository(private val context: Context) {
             customDnsUrl = prefs[Keys.CUSTOM_DNS_URL] ?: "",
             totalAdsBlocked = prefs[Keys.TOTAL_ADS_BLOCKED] ?: 0L,
             allowlistedHosts = prefs[Keys.ALLOWLISTED_HOSTS] ?: emptySet(),
-            speedDialSeeded = prefs[Keys.SPEED_DIAL_SEEDED] ?: false
+            speedDialSeeded = prefs[Keys.SPEED_DIAL_SEEDED] ?: false,
+            audioEffectConfig = readAudioEffectConfig(prefs)
+        )
+    }
+
+    private fun readAudioEffectConfig(prefs: Preferences): AudioEffectConfig {
+        val defaultPreset = BUILT_IN_EQ_PRESETS.first { it.id == "3d_cinema" }
+        val customPresets = AudioDspMath.decodeUserPresets(prefs[Keys.EQ_CUSTOM_PRESETS])
+        val bandCount = EqBandCount.fromCount(prefs[Keys.EQ_BAND_COUNT] ?: EqBandCount.SIXTEEN.count)
+        val presetId = prefs[Keys.EQ_PRESET_ID] ?: defaultPreset.id
+        val bands20 = prefs[Keys.EQ_BANDS_20_CSV]?.let { AudioDspMath.decodeBandsCsv(it) }
+            ?: defaultPreset.bands20Db
+        val reverb = prefs[Keys.EQ_REVERB_ROOM]?.let {
+            runCatching { ReverbRoom.valueOf(it) }.getOrNull()
+        } ?: defaultPreset.reverbRoom
+        return AudioEffectConfig(
+            enabled = prefs[Keys.EQ_ENABLED] ?: true,
+            bandCount = bandCount,
+            presetId = presetId,
+            bands20Db = bands20,
+            bassBoost = clampEffectUnit(prefs[Keys.EQ_BASS_BOOST] ?: defaultPreset.bassBoost),
+            virtualizer3D = clampEffectUnit(prefs[Keys.EQ_VIRTUALIZER_3D] ?: defaultPreset.virtualizer3D),
+            loudnessGain = clampEffectUnit(prefs[Keys.EQ_LOUDNESS_GAIN] ?: defaultPreset.loudnessGain),
+            reverbRoom = reverb,
+            speakerMask = (prefs[Keys.EQ_SPEAKER_MASK] ?: DEFAULT_SPEAKER_MASK) and 0xFF,
+            customPresets = customPresets
         )
     }
 
@@ -446,5 +489,71 @@ class BrowserPreferencesRepository(private val context: Context) {
 
     suspend fun setSpeedDialSeeded(seeded: Boolean) {
         context.browserDataStore.edit { it[Keys.SPEED_DIAL_SEEDED] = seeded }
+    }
+
+    suspend fun updateAudioEffectConfig(transform: (AudioEffectConfig) -> AudioEffectConfig) {
+        context.browserDataStore.edit { prefs ->
+            val current = readAudioEffectConfig(prefs)
+            val next = transform(current)
+            prefs[Keys.EQ_ENABLED] = next.enabled
+            prefs[Keys.EQ_BAND_COUNT] = next.bandCount.count
+            prefs[Keys.EQ_PRESET_ID] = next.presetId
+            prefs[Keys.EQ_BANDS_20_CSV] = AudioDspMath.encodeBandsCsv(next.bands20Db)
+            prefs[Keys.EQ_BASS_BOOST] = clampEffectUnit(next.bassBoost)
+            prefs[Keys.EQ_VIRTUALIZER_3D] = clampEffectUnit(next.virtualizer3D)
+            prefs[Keys.EQ_LOUDNESS_GAIN] = clampEffectUnit(next.loudnessGain)
+            prefs[Keys.EQ_REVERB_ROOM] = next.reverbRoom.name
+            prefs[Keys.EQ_SPEAKER_MASK] = next.speakerMask and 0xFF
+            prefs[Keys.EQ_CUSTOM_PRESETS] = AudioDspMath.encodeUserPresets(next.customPresets)
+        }
+    }
+
+    suspend fun applyImportedSettings(imported: BrowserSettings) {
+        context.browserDataStore.edit {
+            it[Keys.THEME_MODE] = imported.themeMode.name
+            it[Keys.OLED_BLACK_MODE] = imported.oledBlackMode
+            it[Keys.THEME_ACCENT] = imported.themeAccent.name
+            it[Keys.CUSTOM_ACCENT_ARGB] = imported.customAccentArgb
+            it[Keys.WALLPAPER_STYLE] = imported.wallpaperStyle.name
+            it[Keys.WALLPAPER_DIM] = clampWallpaperDim(imported.wallpaperDim)
+            it[Keys.WALLPAPER_BLUR] = clampWallpaperBlur(imported.wallpaperBlur)
+            it[Keys.ANIMATED_WALLPAPER] = imported.animatedWallpaper
+            it[Keys.ANIMATION_STYLE] = imported.animationStyle.name
+            it[Keys.ICON_EFFECT] = imported.iconEffect.name
+            it[Keys.UI_TEXT_SCALE] = clampUiTextScale(imported.uiTextScale)
+            it[Keys.WEB_TEXT_ZOOM] = clampWebTextZoom(imported.webTextZoom)
+            it[Keys.TEXT_STYLE_OPTION] = imported.textStyleOption.name
+            it[Keys.CORNER_STYLE] = imported.cornerStyle.name
+            it[Keys.SURFACE_OPACITY] = clampSurfaceOpacity(imported.surfaceOpacity)
+            it[Keys.BOTTOM_ADDRESS_BAR] = imported.bottomAddressBar
+            it[Keys.SINGLE_LINE_TOOLBAR] = imported.singleLineToolbar
+            it[Keys.SHOW_NAV_BACK] = imported.showNavBack
+            it[Keys.SHOW_NAV_FORWARD] = imported.showNavForward
+            it[Keys.SHOW_NAV_HOME] = imported.showNavHome
+            it[Keys.SHOW_NAV_DOWNLOAD] = imported.showNavDownload
+            it[Keys.SEARCH_ENGINE] = imported.searchEngine.name
+            it[Keys.AD_BLOCK_ENABLED] = imported.adBlockEnabled
+            it[Keys.COSMETIC_FILTER_ENABLED] = imported.cosmeticFilterEnabled
+            it[Keys.JAVASCRIPT_ENABLED] = imported.javaScriptEnabled
+            it[Keys.FORCE_DARK_WEB] = imported.forceDarkWebContent
+            it[Keys.DESKTOP_MODE_DEFAULT] = imported.desktopModeDefault
+            it[Keys.BACKGROUND_PLAY] = imported.backgroundPlayEnabled
+            it[Keys.FORCE_CONTEXT_MENU] = imported.forceContextMenuEnabled
+            it[Keys.CAPTURE_MEDIA] = imported.captureMediaEnabled
+            it[Keys.DNS_PROVIDER] = imported.dnsProvider.name
+            it[Keys.CUSTOM_DNS_URL] = imported.customDnsUrl.trim()
+            it[Keys.ALLOWLISTED_HOSTS] = imported.allowlistedHosts
+            val eq = imported.audioEffectConfig
+            it[Keys.EQ_ENABLED] = eq.enabled
+            it[Keys.EQ_BAND_COUNT] = eq.bandCount.count
+            it[Keys.EQ_PRESET_ID] = eq.presetId
+            it[Keys.EQ_BANDS_20_CSV] = AudioDspMath.encodeBandsCsv(eq.bands20Db)
+            it[Keys.EQ_BASS_BOOST] = clampEffectUnit(eq.bassBoost)
+            it[Keys.EQ_VIRTUALIZER_3D] = clampEffectUnit(eq.virtualizer3D)
+            it[Keys.EQ_LOUDNESS_GAIN] = clampEffectUnit(eq.loudnessGain)
+            it[Keys.EQ_REVERB_ROOM] = eq.reverbRoom.name
+            it[Keys.EQ_SPEAKER_MASK] = eq.speakerMask and 0xFF
+            it[Keys.EQ_CUSTOM_PRESETS] = AudioDspMath.encodeUserPresets(eq.customPresets)
+        }
     }
 }

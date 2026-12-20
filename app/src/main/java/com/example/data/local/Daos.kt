@@ -30,6 +30,9 @@ interface BookmarkDao {
     @Query("SELECT * FROM bookmarks ORDER BY createdAt DESC")
     fun observeAll(): Flow<List<BookmarkEntity>>
 
+    @Query("SELECT * FROM bookmarks ORDER BY createdAt DESC")
+    suspend fun getAllOnce(): List<BookmarkEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(bookmark: BookmarkEntity)
 
@@ -41,6 +44,9 @@ interface BookmarkDao {
 
     @Query("DELETE FROM bookmarks WHERE id = :id")
     suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM bookmarks")
+    suspend fun clearAll()
 }
 
 @Dao
@@ -48,8 +54,14 @@ interface HistoryDao {
     @Query("SELECT * FROM history ORDER BY visitedAt DESC LIMIT 300")
     fun observeRecent(): Flow<List<HistoryEntity>>
 
+    @Query("SELECT * FROM history ORDER BY visitedAt DESC")
+    suspend fun getAllOnce(): List<HistoryEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(entry: HistoryEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(entries: List<HistoryEntity>)
 
     @Query("DELETE FROM history WHERE id = :id")
     suspend fun deleteById(id: Long)
@@ -140,14 +152,23 @@ interface UserscriptDao {
     @Query("SELECT * FROM userscripts ORDER BY createdAt DESC")
     fun observeAll(): Flow<List<UserscriptEntity>>
 
+    @Query("SELECT * FROM userscripts ORDER BY createdAt DESC")
+    suspend fun getAllOnce(): List<UserscriptEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(script: UserscriptEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(scripts: List<UserscriptEntity>)
 
     @Update
     suspend fun update(script: UserscriptEntity)
 
     @Query("DELETE FROM userscripts WHERE id = :id")
     suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM userscripts")
+    suspend fun clearAll()
 }
 
 @Dao
@@ -155,14 +176,23 @@ interface SavedCredentialDao {
     @Query("SELECT * FROM saved_credentials ORDER BY updatedAt DESC")
     fun observeAll(): Flow<List<SavedCredentialEntity>>
 
+    @Query("SELECT * FROM saved_credentials ORDER BY updatedAt DESC")
+    suspend fun getAllOnce(): List<SavedCredentialEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(credential: SavedCredentialEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(credentials: List<SavedCredentialEntity>)
 
     @Update
     suspend fun update(credential: SavedCredentialEntity)
 
     @Query("DELETE FROM saved_credentials WHERE id = :id")
     suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM saved_credentials")
+    suspend fun clearAll()
 }
 
 @Dao
@@ -170,11 +200,20 @@ interface CustomAdRuleDao {
     @Query("SELECT * FROM custom_ad_rules ORDER BY createdAt DESC")
     fun observeAll(): Flow<List<CustomAdRuleEntity>>
 
+    @Query("SELECT * FROM custom_ad_rules ORDER BY createdAt DESC")
+    suspend fun getAllOnce(): List<CustomAdRuleEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(rule: CustomAdRuleEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(rules: List<CustomAdRuleEntity>)
+
     @Query("DELETE FROM custom_ad_rules WHERE id = :id")
     suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM custom_ad_rules")
+    suspend fun clearAll()
 }
 
 @Dao
@@ -182,11 +221,20 @@ interface SiteSettingDao {
     @Query("SELECT * FROM site_settings ORDER BY updatedAt DESC")
     fun observeAll(): Flow<List<SiteSettingEntity>>
 
+    @Query("SELECT * FROM site_settings ORDER BY updatedAt DESC")
+    suspend fun getAllOnce(): List<SiteSettingEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(setting: SiteSettingEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(settings: List<SiteSettingEntity>)
+
     @Query("DELETE FROM site_settings WHERE host = :host")
     suspend fun deleteByHost(host: String)
+
+    @Query("DELETE FROM site_settings")
+    suspend fun clearAll()
 }
 
 @Dao
@@ -194,14 +242,23 @@ interface CosmeticRuleDao {
     @Query("SELECT * FROM cosmetic_rules ORDER BY createdAt DESC")
     fun observeAll(): Flow<List<CosmeticRuleEntity>>
 
+    @Query("SELECT * FROM cosmetic_rules ORDER BY createdAt DESC")
+    suspend fun getAllOnce(): List<CosmeticRuleEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(rule: CosmeticRuleEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(rules: List<CosmeticRuleEntity>)
 
     @Query("DELETE FROM cosmetic_rules WHERE id = :id")
     suspend fun deleteById(id: Long)
 
     @Query("DELETE FROM cosmetic_rules WHERE host = :host")
     suspend fun deleteByHost(host: String)
+
+    @Query("DELETE FROM cosmetic_rules")
+    suspend fun clearAll()
 }
 
 @Dao
