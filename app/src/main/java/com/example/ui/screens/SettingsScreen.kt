@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -67,6 +68,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.browser.WebSecurityPolicy
 import com.example.data.prefs.BrowserIconEffect
 import com.example.data.prefs.BrowserSettings
 import com.example.data.prefs.SearchEngine
@@ -97,6 +99,10 @@ fun SettingsScreen(
     onSetShowNavHome: (Boolean) -> Unit,
     onSetShowNavDownload: (Boolean) -> Unit,
     onSetIconEffect: (BrowserIconEffect) -> Unit,
+    onSetSafeBrowsingEnabled: (Boolean) -> Unit = {},
+    onSetHttpsFirstEnabled: (Boolean) -> Unit = {},
+    onSetStrictMixedContent: (Boolean) -> Unit = {},
+    onSetBlockThirdPartyCookies: (Boolean) -> Unit = {},
     onExportBackup: () -> Unit = {},
     onImportBackup: () -> Unit = {},
     onOpenEqualizerStudio: () -> Unit = {},
@@ -478,6 +484,69 @@ fun SettingsScreen(
                                 }
                             }
                         }
+                    }
+                }
+
+                // Chromium 158 & Security Card
+                item {
+                    SettingsSectionCard(title = "Chromium ${WebSecurityPolicy.TARGET_CHROMIUM_MAJOR} & Security") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.VerifiedUser,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "Chromium ${WebSecurityPolicy.TARGET_CHROMIUM_MAJOR} Profile • TLS 1.2/1.3 & Isolation Active",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+
+                        SettingsSwitchRow(
+                            title = "Safe Browsing Protection",
+                            subtitle = "Block phishing, malware, and harmful downloads automatically",
+                            checked = settings.safeBrowsingEnabled,
+                            onCheckedChange = onSetSafeBrowsingEnabled,
+                            testTag = "switch_safe_browsing"
+                        )
+
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+
+                        SettingsSwitchRow(
+                            title = "HTTPS-First Mode",
+                            subtitle = "Automatically upgrade public websites to encrypted HTTPS connections",
+                            checked = settings.httpsFirstEnabled,
+                            onCheckedChange = onSetHttpsFirstEnabled,
+                            testTag = "switch_https_first"
+                        )
+
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+
+                        SettingsSwitchRow(
+                            title = "Block Mixed Content",
+                            subtitle = "Disallow insecure HTTP scripts, frames, and assets on HTTPS pages",
+                            checked = settings.strictMixedContent,
+                            onCheckedChange = onSetStrictMixedContent,
+                            testTag = "switch_mixed_content"
+                        )
+
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
+
+                        SettingsSwitchRow(
+                            title = "Block Third-Party Cookies",
+                            subtitle = "Prevent cross-site tracking cookies from third-party embeds",
+                            checked = settings.blockThirdPartyCookies,
+                            onCheckedChange = onSetBlockThirdPartyCookies,
+                            testTag = "switch_block_third_party_cookies"
+                        )
                     }
                 }
 

@@ -642,15 +642,21 @@ class BrowserLogicTest {
         val defaultWebViewUa =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/AP1A.240305.019; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/133.0.6943.50 Mobile Safari/537.36"
         val uas = com.example.browser.buildBrowserUserAgents(defaultWebViewUa)
-        assertEquals("133.0.6943.50", uas.chromeVersion)
-        assertEquals("133", uas.chromeMajorVersion)
+        assertEquals("158.0.0.0", uas.chromeVersion)
+        assertEquals("158", uas.chromeMajorVersion)
         assertEquals(
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.6943.50 Safari/537.36",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
             uas.desktopUserAgent
         )
         assertFalse(uas.mobileUserAgent.contains("; wv"))
         assertFalse(uas.mobileUserAgent.contains("Version/4.0"))
-        assertTrue(uas.mobileUserAgent.contains("Chrome/133.0.6943.50"))
+        assertTrue(uas.mobileUserAgent.contains("Chrome/158.0.0.0"))
+
+        val futureWebViewUa =
+            "Mozilla/5.0 (Linux; Android 16; Pixel 10; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/160.0.7500.12 Mobile Safari/537.36"
+        val futureUas = com.example.browser.buildBrowserUserAgents(futureWebViewUa)
+        assertEquals("160.0.7500.12", futureUas.chromeVersion)
+        assertEquals("160", futureUas.chromeMajorVersion)
 
         assertTrue(com.example.browser.isCloudflareVerificationUrl("https://challenges.cloudflare.com/turnstile/v0/api.js"))
         assertTrue(com.example.browser.isCloudflareVerificationUrl("https://example.org/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"))
@@ -1538,5 +1544,201 @@ class BrowserLogicTest {
         assertTrue(payloadJson.contains("\"freqs\":[31,45,62"))
         assertTrue(payloadJson.contains("\"stereoWidth\":"))
         assertTrue(payloadJson.contains("\"leftGain\":"))
+    }
+
+    @Test
+    fun webSecurityPolicy_upgradesPublicHttp_exemptsLanAndFallback_andBlocksSchemePivot() {
+        val policy = com.example.browser.WebSecurityPolicy
+        assertEquals(158, policy.TARGET_CHROMIUM_MAJOR)
+        assertEquals("158.0.0.0", policy.TARGET_CHROMIUM_VERSION)
+
+        // Public http:// upgrades to https:// when HTTPS-First is active
+        assertEquals(
+            "https://example.org/login?next=1",
+            policy.computeHttpsUpgradeUrl(
+                rawUrl = "http://example.org/login?next=1",
+                httpsFirstEnabled = true,
+                httpFallbackHosts = emptySet()
+            )
+        )
+        // Disabled toggle does not upgrade
+        assertNull(
+            policy.computeHttpsUpgradeUrl(
+                rawUrl = "http://example.org/",
+                httpsFirstEnabled = false,
+                httpFallbackHosts = emptySet()
+            )
+        )
+        // Localhost, .local, and RFC1918 LAN addresses stay http://
+        assertNull(policy.computeHttpsUpgradeUrl("http://localhost:8080/", true, emptySet()))
+        assertNull(policy.computeHttpsUpgradeUrl("http://192.168.1.1/admin", true, emptySet()))
+        assertNull(policy.computeHttpsUpgradeUrl("http://10.0.0.5/", true, emptySet()))
+        assertNull(policy.computeHttpsUpgradeUrl("http://router.local/", true, emptySet()))
+        // Session fallback host is exempted
+        assertNull(
+            policy.computeHttpsUpgradeUrl(
+                rawUrl = "http://legacy.example.net/page",
+                httpsFirstEnabled = true,
+                httpFallbackHosts = setOf("legacy.example.net")
+            )
+        )
+        assertEquals("http://example.org/path", policy.downgradeHttpsToHttp("https://example.org/path"))
+
+        // Remote web page cannot pivot to file:// or content:// unless browser-initiated
+        assertTrue(
+            policy.shouldBlockSchemeNavigation(
+                targetUrl = "file:///data/user/0/com.example/databases/browser.db",
+                currentPageUrl = "https://untrusted.example/page",
+                isAppInitiatedLoad = false
+            )
+        )
+        assertTrue(
+            policy.shouldBlockSchemeNavigation(
+                targetUrl = "content://com.android.contacts/contacts",
+                currentPageUrl = "https://untrusted.example/",
+                isAppInitiatedLoad = false
+            )
+        )
+        // App-initiated local document load is allowed
+        assertFalse(
+            policy.shouldBlockSchemeNavigation(
+                targetUrl = "file:///data/user/0/com.example/files/saved_pages/test.mht",
+                currentPageUrl = "aa://home",
+                isAppInitiatedLoad = true
+            )
+        )
+        assertFalse(
+            policy.shouldBlockSchemeNavigation(
+                targetUrl = "https://kotlinlang.org/docs",
+                currentPageUrl = "https://example.org/",
+                isAppInitiatedLoad = false
+            )
+        )
+
+        assertTrue(policy.describeSslError(android.net.http.SslError.SSL_EXPIRED).contains("Expired"))
+        assertTrue(
+            policy.describeSafeBrowsingThreat(android.webkit.WebViewClient.SAFE_BROWSING_THREAT_PHISHING)
+                .contains("Phishing")
+        )
+    }
+
+    @Test
+    fun extensionSecurity_enforcesPerTabTokenAndConfinesInstallDirectories() {
+        val polyfill = com.example.extensions.ChromeExtensionEngine.buildChromePolyfillScript(
+            ext = com.example.data.local.ExtensionEntity(
+                id = "ext_safe_1",
+                name = "Safe Ext",
+                version = "1.0",
+                installDir = "/tmp/nonexistent"
+            ),
+            bridgeToken = "tok-secret-123",
+            exposeOnWindow = false
+        )
+        // Webpage content scripts keep bridge token & chromeApi confined inside closure
+        assertTrue(polyfill.contains("tok-secret-123"))
+        assertFalse(polyfill.contains("window.__aaExtChrome = chromeApi"))
+
+        val headerOnlyCors = com.example.extensions.ChromeExtensionEngine.interceptExtensionAssetRequest(
+            ext = com.example.data.local.ExtensionEntity(
+                id = "invalid/../../../etc",
+                name = "Bad",
+                version = "1.0",
+                installDir = "/etc/passwd"
+            ),
+            requestUrl = "https://aa-ext.ext_safe_1.invalid/popup.html",
+            bridgeToken = "tok"
+        )
+        // Path traversal extension ID is rejected safely
+        assertNull(headerOnlyCors)
+    }
+
+    @Test
+    fun googleSignInCompatibility_exemptsAuthHostsPreservesRealUaAndAllowsOAuthButtons() {
+        val policy = com.example.browser.WebSecurityPolicy
+        assertTrue(policy.isGoogleAuthUrl("https://accounts.google.com/v3/signin/identifier"))
+        assertTrue(policy.isGoogleAuthUrl("https://accounts.youtube.com/accounts/SetSID"))
+        assertTrue(policy.isGoogleAuthUrl("https://myaccount.google.com/"))
+        assertFalse(policy.isGoogleAuthUrl("https://www.google.com/search?q=android"))
+        assertTrue(policy.isTrustedAuthUrl("https://github.com/login/oauth/authorize?client_id=1"))
+        assertTrue(policy.isTrustedAuthUrl("https://login.microsoftonline.com/common/oauth2/v2.0/authorize"))
+
+        // Auth UA keeps the real WebView Chromium version & mobile Android profile (strips ; wv and Version/4.0)
+        val realWebViewUa =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/AP1A.240305.019; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.6778.200 Mobile Safari/537.36"
+        val authUas = com.example.browser.buildGoogleAuthUserAgents(realWebViewUa)
+        assertEquals("131.0.6778.200", authUas.chromeVersion)
+        assertEquals("131", authUas.chromeMajorVersion)
+        assertFalse(authUas.mobileUserAgent.contains("; wv"))
+        assertFalse(authUas.mobileUserAgent.contains("Version/4.0"))
+        assertTrue(authUas.mobileUserAgent.contains("Chrome/131.0.6778.200"))
+
+        // DoH HTTP interception skips Google Auth & static asset hosts unless explicitly retried
+        assertFalse(
+            com.example.browser.DohHttpTransport.shouldUseDohForRequest(
+                dnsProvider = com.example.data.prefs.DnsProvider.CLOUDFLARE,
+                host = "accounts.google.com",
+                method = "GET",
+                hasRangeHeader = false,
+                fallbackHosts = emptySet()
+            )
+        )
+        assertFalse(
+            com.example.browser.DohHttpTransport.shouldUseDohForRequest(
+                dnsProvider = com.example.data.prefs.DnsProvider.CLOUDFLARE,
+                host = "ssl.gstatic.com",
+                method = "GET",
+                hasRangeHeader = false,
+                fallbackHosts = emptySet()
+            )
+        )
+
+        // AdBlock never blocks Google Auth assets or requests on accounts.google.com
+        val engine = AdBlockEngine()
+        assertNull(
+            engine.shouldBlock(
+                requestUrl = "https://accounts.google.com/gsi/client",
+                pageHost = "example.com",
+                adBlockEnabled = true,
+                allowlistedHosts = emptySet(),
+                customRules = listOf(CustomAdRuleEntity(pattern = "google", isWhitelist = false))
+            )
+        )
+
+        // Non-trap <button> tap triggering Google Sign-In redirect is allowed without hidden-link interception
+        val now = 2_000_000L
+        val buttonTap = com.example.browser.TapTargetSnapshot(
+            mainUrl = null,
+            isTrap = false,
+            capturedAtMs = now - 100L
+        )
+        val oauthResult = com.example.browser.HiddenLinkGuard.evaluateHiddenNavigation(
+            targetUrl = "https://accounts.google.com/o/oauth2/v2/auth?client_id=test",
+            currentPageUrl = "https://thirdparty-site.org/login",
+            isForMainFrame = true,
+            isRedirect = false,
+            hasGesture = true,
+            isBypassedDirectLoad = false,
+            tapSnapshot = buttonTap,
+            nowMs = now
+        )
+        assertFalse(oauthResult.intercept)
+
+        // Trap overlay triggering Google Auth is still blocked
+        val trapTap = com.example.browser.TapTargetSnapshot(
+            mainUrl = null,
+            isTrap = true,
+            capturedAtMs = now - 50L
+        )
+        val trapOauthResult = com.example.browser.HiddenLinkGuard.evaluateHiddenNavigation(
+            targetUrl = "https://accounts.google.com/o/oauth2/v2/auth?client_id=test",
+            currentPageUrl = "https://thirdparty-site.org/login",
+            isForMainFrame = true,
+            isRedirect = false,
+            hasGesture = true,
+            isBypassedDirectLoad = false,
+            tapSnapshot = trapTap,
+            nowMs = now
+        )
+        assertTrue(trapOauthResult.intercept)
     }
 }

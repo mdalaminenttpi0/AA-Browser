@@ -154,6 +154,10 @@ object HiddenLinkGuard {
             )
         }
 
+        if (WebSecurityPolicy.isTrustedAuthUrl(targetUrl)) {
+            return HiddenLinkEvaluation(intercept = false, hiddenUrl = targetUrl)
+        }
+
         if (validMainUrl != null) {
             return if (urlsLooselyMatch(targetUrl, validMainUrl)) {
                 HiddenLinkEvaluation(intercept = false, hiddenUrl = targetUrl)

@@ -59,7 +59,9 @@ data class ReaderArticle(
 data class WebLoadError(
     val errorCode: Int,
     val description: String,
-    val failingUrl: String
+    val failingUrl: String,
+    val isSecurityError: Boolean = false,
+    val httpFallbackUrl: String? = null
 )
 
 data class BrowserTab(

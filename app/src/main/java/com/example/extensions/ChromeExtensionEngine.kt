@@ -4,13 +4,16 @@ import android.content.Context
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceResponse
 import com.example.adblock.parseUrlParts
+import com.example.browser.HiddenLinkGuard
 import com.example.data.local.ExtensionEntity
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
+import java.security.MessageDigest
 import java.util.Locale
+import java.util.UUID
 
 data class ExtContentScript(
     val matches: List<String>,
@@ -23,19 +26,51 @@ data class ExtContentScript(
 
 /**
  * Shared storage & bridge helper for Chrome WebExtensions running in both page WebViews and popup WebViews.
+ * Privileged calls require a per-WebView secret token injected only inside closure-isolated polyfills.
  */
 class ExtensionJsBridge(
     private val context: Context,
+    private val requiredToken: String = UUID.randomUUID().toString(),
     private val onOpenTab: (String) -> Unit,
     private val onSendMessageToTab: (extId: String, messageJson: String) -> Unit,
     private val activeTabProvider: () -> Pair<String, String> // (url, title)
 ) {
+    private val validExtIdRegex = Regex("^[a-zA-Z0-9_-]{1,64}$")
+    private val extensionsRootCanon: String by lazy {
+        runCatching { File(context.filesDir, "extensions").canonicalPath + File.separator }
+            .getOrDefault("")
+    }
+
+    internal fun isAuthorized(token: String?): Boolean {
+        if (requiredToken.isBlank() || token.isNullOrBlank()) return false
+        return MessageDigest.isEqual(
+            requiredToken.toByteArray(Charsets.UTF_8),
+            token.toByteArray(Charsets.UTF_8)
+        )
+    }
+
+    private fun safeExtId(extId: String?): String? {
+        val clean = extId?.trim() ?: return null
+        return if (validExtIdRegex.matches(clean)) clean else null
+    }
+
+    internal fun resolveConfinedExtensionDir(installDir: String?): File? {
+        if (installDir.isNullOrBlank() || extensionsRootCanon.isBlank()) return null
+        return runCatching {
+            val dir = File(installDir)
+            val canon = dir.canonicalPath
+            if (canon.startsWith(extensionsRootCanon) && dir.exists() && dir.isDirectory) dir else null
+        }.getOrNull()
+    }
+
     private fun prefs(extId: String) =
         context.getSharedPreferences("aa_ext_storage_$extId", Context.MODE_PRIVATE)
 
     @JavascriptInterface
-    fun getStorage(extId: String, keysJson: String): String {
-        val sp = prefs(extId)
+    fun getStorage(token: String, extId: String, keysJson: String): String {
+        if (!isAuthorized(token)) return "{}"
+        val cleanId = safeExtId(extId) ?: return "{}"
+        val sp = prefs(cleanId)
         val result = JSONObject()
         val trimmed = keysJson.trim()
         if (trimmed.isEmpty() || trimmed == "null" || trimmed == "undefined") {
@@ -79,10 +114,12 @@ class ExtensionJsBridge(
     }
 
     @JavascriptInterface
-    fun setStorage(extId: String, dataJson: String) {
+    fun setStorage(token: String, extId: String, dataJson: String) {
+        if (!isAuthorized(token)) return
+        val cleanId = safeExtId(extId) ?: return
         runCatching {
             val obj = JSONObject(dataJson)
-            val editor = prefs(extId).edit()
+            val editor = prefs(cleanId).edit()
             val keys = obj.keys()
             while (keys.hasNext()) {
                 val key = keys.next()
@@ -94,9 +131,11 @@ class ExtensionJsBridge(
     }
 
     @JavascriptInterface
-    fun removeStorage(extId: String, keysJson: String) {
+    fun removeStorage(token: String, extId: String, keysJson: String) {
+        if (!isAuthorized(token)) return
+        val cleanId = safeExtId(extId) ?: return
         runCatching {
-            val editor = prefs(extId).edit()
+            val editor = prefs(cleanId).edit()
             val trimmed = keysJson.trim()
             if (trimmed.startsWith("[")) {
                 val arr = JSONArray(trimmed)
@@ -109,18 +148,23 @@ class ExtensionJsBridge(
     }
 
     @JavascriptInterface
-    fun clearStorage(extId: String) {
-        prefs(extId).edit().clear().apply()
+    fun clearStorage(token: String, extId: String) {
+        if (!isAuthorized(token)) return
+        val cleanId = safeExtId(extId) ?: return
+        prefs(cleanId).edit().clear().apply()
     }
 
     @JavascriptInterface
-    fun getI18nMessage(installDir: String, messageName: String): String {
-        val localesMap = ChromeExtensionEngine.loadLocalesMap(File(installDir))
+    fun getI18nMessage(token: String, installDir: String, messageName: String): String {
+        if (!isAuthorized(token)) return ""
+        val confined = resolveConfinedExtensionDir(installDir) ?: return ""
+        val localesMap = ChromeExtensionEngine.loadLocalesMap(confined)
         return localesMap[messageName] ?: ""
     }
 
     @JavascriptInterface
-    fun getActiveTabJson(): String {
+    fun getActiveTabJson(token: String): String {
+        if (!isAuthorized(token)) return "{}"
         val (url, title) = activeTabProvider()
         return JSONObject()
             .put("id", 1)
@@ -133,15 +177,18 @@ class ExtensionJsBridge(
     }
 
     @JavascriptInterface
-    fun openTab(url: String) {
-        if (url.isNotBlank()) {
-            onOpenTab(url)
+    fun openTab(token: String, url: String) {
+        if (!isAuthorized(token)) return
+        if (HiddenLinkGuard.isHttpOrHttps(url)) {
+            onOpenTab(url.trim())
         }
     }
 
     @JavascriptInterface
-    fun sendMessageToTab(extId: String, messageJson: String) {
-        onSendMessageToTab(extId, messageJson)
+    fun sendMessageToTab(token: String, extId: String, messageJson: String) {
+        if (!isAuthorized(token)) return
+        val cleanId = safeExtId(extId) ?: return
+        onSendMessageToTab(cleanId, messageJson)
     }
 
     private fun parseStoredValue(wrapper: String?): Any? {
@@ -225,21 +272,66 @@ object ChromeExtensionEngine {
         return runCatching { Regex("^$pathRegex$").matches(urlPath) }.getOrDefault(false)
     }
 
-    fun buildChromePolyfillScript(ext: ExtensionEntity): String {
-        val extIdQuoted = JSONObject.quote(ext.id)
-        val baseUrlQuoted = JSONObject.quote(extensionVirtualBaseUrl(ext.id))
-        val installDirQuoted = JSONObject.quote(ext.installDir)
+    private fun jsonQuote(value: String): String {
+        val sb = StringBuilder(value.length + 4)
+        sb.append('"')
+        for (ch in value) {
+            when (ch) {
+                '"' -> sb.append("\\\"")
+                '\\' -> sb.append("\\\\")
+                '/' -> sb.append("\\/")
+                '\b' -> sb.append("\\b")
+                '\u000C' -> sb.append("\\f")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> if (ch.code < 0x20 || ch == '\u2028' || ch == '\u2029') {
+                    sb.append(String.format(Locale.ROOT, "\\u%04x", ch.code))
+                } else {
+                    sb.append(ch)
+                }
+            }
+        }
+        sb.append('"')
+        return sb.toString()
+    }
+
+    private fun jsonStringMap(map: Map<String, String>): String {
+        if (map.isEmpty()) return "{}"
+        return map.entries.joinToString(prefix = "{", postfix = "}", separator = ",") { (k, v) ->
+            "${jsonQuote(k)}:${jsonQuote(v)}"
+        }
+    }
+
+    fun buildChromePolyfillScript(
+        ext: ExtensionEntity,
+        bridgeToken: String = "",
+        exposeOnWindow: Boolean = true
+    ): String {
+        val extIdQuoted = jsonQuote(ext.id)
+        val bridgeTokenQuoted = jsonQuote(bridgeToken)
+        val baseUrlQuoted = jsonQuote(extensionVirtualBaseUrl(ext.id))
+        val installDirQuoted = jsonQuote(ext.installDir)
         val manifestJson = runCatching {
             val f = File(ext.installDir, "manifest.json")
             if (f.exists()) JSONObject(f.readText()).toString() else "{}"
         }.getOrDefault("{}")
-        val localesJson = JSONObject(loadLocalesMap(File(ext.installDir))).toString()
+        val localesJson = jsonStringMap(loadLocalesMap(File(ext.installDir)))
+
+        val exposeWindowBlock = if (exposeOnWindow) {
+            """
+                window.__aaExtChrome = window.__aaExtChrome || {};
+                window.__aaExtChrome[extId] = chromeApi;
+            """.trimIndent()
+        } else {
+            ""
+        }
 
         return """
             (function() {
-                window.__aaExtChrome = window.__aaExtChrome || {};
                 var extId = $extIdQuoted;
-                if (window.__aaExtChrome[extId]) return;
+                var bridgeToken = $bridgeTokenQuoted;
+                ${if (exposeOnWindow) "window.__aaExtChrome = window.__aaExtChrome || {}; if (window.__aaExtChrome[extId]) return window.__aaExtChrome[extId];" else ""}
 
                 var baseUrl = $baseUrlQuoted;
                 var installDir = $installDirQuoted;
@@ -261,17 +353,17 @@ object ChromeExtensionEngine {
                         get: function(keys, cb) {
                             var out = {};
                             try {
-                                if (window.AABrowseExtBridge) {
+                                if (window.AABrowseExtBridge && bridgeToken) {
                                     var keyStr = (keys === undefined || keys === null) ? 'null' : JSON.stringify(keys);
-                                    out = JSON.parse(window.AABrowseExtBridge.getStorage(extId, keyStr) || '{}');
+                                    out = JSON.parse(window.AABrowseExtBridge.getStorage(bridgeToken, extId, keyStr) || '{}');
                                 }
                             } catch (e) {}
                             return resolvePromiseOrCallback(out, cb);
                         },
                         set: function(items, cb) {
                             try {
-                                if (window.AABrowseExtBridge && items) {
-                                    window.AABrowseExtBridge.setStorage(extId, JSON.stringify(items));
+                                if (window.AABrowseExtBridge && bridgeToken && items) {
+                                    window.AABrowseExtBridge.setStorage(bridgeToken, extId, JSON.stringify(items));
                                     var changes = {};
                                     Object.keys(items).forEach(function(k) {
                                         changes[k] = { newValue: items[k] };
@@ -285,16 +377,16 @@ object ChromeExtensionEngine {
                         },
                         remove: function(keys, cb) {
                             try {
-                                if (window.AABrowseExtBridge && keys) {
-                                    window.AABrowseExtBridge.removeStorage(extId, JSON.stringify(keys));
+                                if (window.AABrowseExtBridge && bridgeToken && keys) {
+                                    window.AABrowseExtBridge.removeStorage(bridgeToken, extId, JSON.stringify(keys));
                                 }
                             } catch (e) {}
                             return resolvePromiseOrCallback(undefined, cb);
                         },
                         clear: function(cb) {
                             try {
-                                if (window.AABrowseExtBridge) {
-                                    window.AABrowseExtBridge.clearStorage(extId);
+                                if (window.AABrowseExtBridge && bridgeToken) {
+                                    window.AABrowseExtBridge.clearStorage(bridgeToken, extId);
                                 }
                             } catch (e) {}
                             return resolvePromiseOrCallback(undefined, cb);
@@ -352,8 +444,8 @@ object ChromeExtensionEngine {
                         getUILanguage: function() { return navigator.language || 'en'; },
                         getMessage: function(name, subs) {
                             var msg = localesObj[name] || '';
-                            if (!msg && window.AABrowseExtBridge) {
-                                msg = window.AABrowseExtBridge.getI18nMessage(installDir, name) || '';
+                            if (!msg && window.AABrowseExtBridge && bridgeToken) {
+                                msg = window.AABrowseExtBridge.getI18nMessage(bridgeToken, installDir, name) || '';
                             }
                             if (Array.isArray(subs)) {
                                 subs.forEach(function(s, idx) {
@@ -367,23 +459,23 @@ object ChromeExtensionEngine {
                         query: function(queryInfo, cb) {
                             var tab = { id: 1, index: 0, active: true, url: location.href, title: document.title };
                             try {
-                                if (window.AABrowseExtBridge) {
-                                    tab = JSON.parse(window.AABrowseExtBridge.getActiveTabJson());
+                                if (window.AABrowseExtBridge && bridgeToken) {
+                                    tab = JSON.parse(window.AABrowseExtBridge.getActiveTabJson(bridgeToken));
                                 }
                             } catch (e) {}
                             return resolvePromiseOrCallback([tab], cb);
                         },
                         create: function(props, cb) {
-                            if (props && props.url && window.AABrowseExtBridge) {
-                                window.AABrowseExtBridge.openTab(props.url);
+                            if (props && props.url && window.AABrowseExtBridge && bridgeToken) {
+                                window.AABrowseExtBridge.openTab(bridgeToken, props.url);
                             }
                             return resolvePromiseOrCallback({ id: 2, url: props ? props.url : '' }, cb);
                         },
                         sendMessage: function(tabId, message, optionsOrCb, maybeCb) {
                             var cb = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb;
                             try {
-                                if (window.AABrowseExtBridge) {
-                                    window.AABrowseExtBridge.sendMessageToTab(extId, JSON.stringify(message));
+                                if (window.AABrowseExtBridge && bridgeToken) {
+                                    window.AABrowseExtBridge.sendMessageToTab(bridgeToken, extId, JSON.stringify(message));
                                 }
                             } catch (e) {}
                             msgListeners.forEach(function(fn) {
@@ -397,8 +489,8 @@ object ChromeExtensionEngine {
                         update: function(tabId, updateProps, cb) {
                             var props = (typeof tabId === 'object') ? tabId : updateProps;
                             var callback = (typeof tabId === 'function') ? tabId : ((typeof updateProps === 'function') ? updateProps : cb);
-                            if (props && props.url && window.AABrowseExtBridge) {
-                                window.AABrowseExtBridge.openTab(props.url);
+                            if (props && props.url && window.AABrowseExtBridge && bridgeToken) {
+                                window.AABrowseExtBridge.openTab(bridgeToken, props.url);
                             }
                             return resolvePromiseOrCallback({ id: 1, url: props ? props.url : '' }, callback);
                         },
@@ -421,7 +513,7 @@ object ChromeExtensionEngine {
                     }
                 };
 
-                window.__aaExtChrome[extId] = chromeApi;
+                $exposeWindowBlock
                 window.__aaExtMsgDispatchers = window.__aaExtMsgDispatchers || {};
                 window.__aaExtMsgDispatchers[extId] = function(msgJson) {
                     try {
@@ -435,14 +527,16 @@ object ChromeExtensionEngine {
                     var fn = window.__aaExtMsgDispatchers && window.__aaExtMsgDispatchers[targetId];
                     if (fn) fn(msgJson);
                 };
-            })();
+                return chromeApi;
+            })()
         """.trimIndent()
     }
 
     fun buildInjectionPayloadForPage(
         ext: ExtensionEntity,
         pageUrl: String,
-        targetRunAt: String
+        targetRunAt: String,
+        bridgeToken: String = ""
     ): String? {
         val scripts = parseContentScripts(ext.contentScriptsJson)
         val matching = scripts.filter { cs ->
@@ -453,8 +547,15 @@ object ChromeExtensionEngine {
         val installDir = File(ext.installDir)
         if (!installDir.exists()) return null
 
+        val polyfillExpr = buildChromePolyfillScript(
+            ext = ext,
+            bridgeToken = bridgeToken,
+            exposeOnWindow = false
+        )
+
         val sb = StringBuilder()
-        sb.append(buildChromePolyfillScript(ext)).append("\n")
+        sb.append("(function() {\n")
+        sb.append("var __aaLocalChrome = ").append(polyfillExpr).append(";\n")
 
         matching.forEachIndexed { idx, cs ->
             cs.css.forEach { cssPath ->
@@ -496,17 +597,22 @@ object ChromeExtensionEngine {
                                 } catch (__aaExtErr) {
                                     console.warn('AA Extension [' + $extIdQuoted + '] error:', __aaExtErr);
                                 }
-                            })(window.__aaExtChrome[$extIdQuoted], window.__aaExtChrome[$extIdQuoted]);
+                            })(__aaLocalChrome, __aaLocalChrome);
                             """.trimIndent()
                         ).append("\n")
                     }
                 }
             }
         }
+        sb.append("})();\n")
         return sb.toString()
     }
 
-    fun interceptExtensionAssetRequest(ext: ExtensionEntity, requestUrl: String): WebResourceResponse? {
+    fun interceptExtensionAssetRequest(
+        ext: ExtensionEntity,
+        requestUrl: String,
+        bridgeToken: String = ""
+    ): WebResourceResponse? {
         val parts = parseUrlParts(requestUrl) ?: return null
         if (parts.host != extensionVirtualHost(ext.id)) return null
 
@@ -519,15 +625,20 @@ object ChromeExtensionEngine {
 
         val mime = guessMimeType(file.name)
         val headers = mapOf(
-            "Access-Control-Allow-Origin" to "*",
+            "Access-Control-Allow-Origin" to extensionVirtualBaseUrl(ext.id).trimEnd('/'),
+            "X-Content-Type-Options" to "nosniff",
             "Cache-Control" to "no-cache"
         )
         if (mime == "text/html") {
             val rawHtml = runCatching { file.readText() }.getOrNull()
             if (rawHtml != null) {
-                val polyfill = buildChromePolyfillScript(ext)
-                val extIdQ = JSONObject.quote(ext.id)
-                val bootstrapTag = "<script>\n$polyfill\nwindow.chrome = window.__aaExtChrome[$extIdQ];\nwindow.browser = window.chrome;\n</script>"
+                val polyfill = buildChromePolyfillScript(
+                    ext = ext,
+                    bridgeToken = bridgeToken,
+                    exposeOnWindow = true
+                )
+                val extIdQ = jsonQuote(ext.id)
+                val bootstrapTag = "<script>\n$polyfill;\nwindow.chrome = window.__aaExtChrome[$extIdQ];\nwindow.browser = window.chrome;\n</script>"
                 val headMatch = Regex("(?i)<head[^>]*>").find(rawHtml)
                 val injectedHtml = if (headMatch != null) {
                     val idx = headMatch.range.last + 1

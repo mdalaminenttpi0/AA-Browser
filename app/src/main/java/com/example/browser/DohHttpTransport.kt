@@ -3,6 +3,7 @@ package com.example.browser
 import android.webkit.CookieManager
 import android.webkit.WebResourceResponse
 import com.example.data.prefs.DnsProvider
+import okhttp3.ConnectionSpec
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -34,6 +35,7 @@ object DohHttpTransport {
 
     private val bootstrapClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
             .connectTimeout(3500, TimeUnit.MILLISECONDS)
             .readTimeout(3500, TimeUnit.MILLISECONDS)
             .retryOnConnectionFailure(true)
@@ -48,6 +50,7 @@ object DohHttpTransport {
 
     private val webClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS, ConnectionSpec.CLEARTEXT))
             .dns(customDns)
             .connectTimeout(18, TimeUnit.SECONDS)
             .readTimeout(28, TimeUnit.SECONDS)
@@ -124,6 +127,8 @@ object DohHttpTransport {
         if (dnsProvider == DnsProvider.SYSTEM) return false
         // Preserve Chromium native TLS fingerprint for Cloudflare Turnstile widget unless explicitly retried
         if (cleanHost == "challenges.cloudflare.com") return false
+        // Preserve native Chromium cookies, redirects, and TLS fingerprint for Google Sign-In / OAuth
+        if (WebSecurityPolicy.isGoogleAuthAssetHost(cleanHost)) return false
         return true
     }
 

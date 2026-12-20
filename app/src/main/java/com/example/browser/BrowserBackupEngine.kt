@@ -622,6 +622,10 @@ object BrowserBackupEngine {
         "dnsProvider" to s.dnsProvider.name,
         "customDnsUrl" to s.customDnsUrl,
         "allowlistedHosts" to s.allowlistedHosts.sorted(),
+        "safeBrowsingEnabled" to s.safeBrowsingEnabled,
+        "httpsFirstEnabled" to s.httpsFirstEnabled,
+        "strictMixedContent" to s.strictMixedContent,
+        "blockThirdPartyCookies" to s.blockThirdPartyCookies,
         "audioEffectConfig" to linkedMapOf<String, Any?>(
             "enabled" to s.audioEffectConfig.enabled,
             "bandCount" to s.audioEffectConfig.bandCount.count,
@@ -695,6 +699,10 @@ object BrowserBackupEngine {
             totalAdsBlocked = defaults.totalAdsBlocked,
             allowlistedHosts = allowlist,
             speedDialSeeded = defaults.speedDialSeeded,
+            safeBrowsingEnabled = bool("safeBrowsingEnabled", defaults.safeBrowsingEnabled),
+            httpsFirstEnabled = bool("httpsFirstEnabled", defaults.httpsFirstEnabled),
+            strictMixedContent = bool("strictMixedContent", defaults.strictMixedContent),
+            blockThirdPartyCookies = bool("blockThirdPartyCookies", defaults.blockThirdPartyCookies),
             audioEffectConfig = parseAudioEffectConfig(map["audioEffectConfig"] as? Map<*, *>)
         )
     }

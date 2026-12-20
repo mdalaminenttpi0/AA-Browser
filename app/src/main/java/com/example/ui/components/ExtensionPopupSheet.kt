@@ -62,8 +62,13 @@ fun ExtensionPopupSheet(
     val entryUrl = remember(extension.id, relativePath) {
         ChromeExtensionEngine.extensionVirtualBaseUrl(extension.id) + relativePath.trimStart('/')
     }
-    val polyfillJs = remember(extension) {
-        ChromeExtensionEngine.buildChromePolyfillScript(extension)
+    val bridgeToken = remember(extension.id) { java.util.UUID.randomUUID().toString() }
+    val polyfillJs = remember(extension, bridgeToken) {
+        ChromeExtensionEngine.buildChromePolyfillScript(
+            ext = extension,
+            bridgeToken = bridgeToken,
+            exposeOnWindow = true
+        )
     }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
@@ -125,11 +130,18 @@ fun ExtensionPopupSheet(
                             )
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
-                            settings.allowFileAccess = true
-                            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                            settings.allowFileAccess = false
+                            settings.allowContentAccess = false
+                            @Suppress("DEPRECATION")
+                            settings.allowFileAccessFromFileURLs = false
+                            @Suppress("DEPRECATION")
+                            settings.allowUniversalAccessFromFileURLs = false
+                            settings.setGeolocationEnabled(false)
+                            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
 
                             val bridge = ExtensionJsBridge(
                                 context = context.applicationContext,
+                                requiredToken = bridgeToken,
                                 onOpenTab = { url -> post { onOpenTab(url); onDismiss() } },
                                 onSendMessageToTab = { extId, msgJson ->
                                     post { onSendMessageToActiveTab(extId, msgJson) }
@@ -144,14 +156,33 @@ fun ExtensionPopupSheet(
                                     request: WebResourceRequest?
                                 ): WebResourceResponse? {
                                     val reqUrl = request?.url?.toString() ?: return null
-                                    return ChromeExtensionEngine.interceptExtensionAssetRequest(extension, reqUrl)
-                                        ?: super.shouldInterceptRequest(view, request)
+                                    return ChromeExtensionEngine.interceptExtensionAssetRequest(
+                                        ext = extension,
+                                        requestUrl = reqUrl,
+                                        bridgeToken = bridgeToken
+                                    ) ?: super.shouldInterceptRequest(view, request)
+                                }
+
+                                override fun shouldOverrideUrlLoading(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): Boolean {
+                                    val uri = request?.url ?: return true
+                                    val host = uri.host.orEmpty()
+                                    if (host.equals(ChromeExtensionEngine.extensionVirtualHost(extension.id), ignoreCase = true)) {
+                                        return false
+                                    }
+                                    val target = uri.toString()
+                                    if (com.example.browser.HiddenLinkGuard.isHttpOrHttps(target)) {
+                                        post { onOpenTab(target); onDismiss() }
+                                    }
+                                    return true
                                 }
 
                                 override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                                     view?.evaluateJavascript(
                                         """
-                                        $polyfillJs
+                                        $polyfillJs;
                                         window.chrome = window.__aaExtChrome[${org.json.JSONObject.quote(extension.id)}];
                                         window.browser = window.chrome;
                                         """.trimIndent(),
@@ -162,7 +193,7 @@ fun ExtensionPopupSheet(
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     view?.evaluateJavascript(
                                         """
-                                        $polyfillJs
+                                        $polyfillJs;
                                         window.chrome = window.__aaExtChrome[${org.json.JSONObject.quote(extension.id)}];
                                         window.browser = window.chrome;
                                         """.trimIndent(),

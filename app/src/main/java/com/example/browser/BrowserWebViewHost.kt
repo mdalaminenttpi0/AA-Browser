@@ -5,6 +5,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
 import android.os.Message
@@ -15,8 +16,12 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.SafeBrowsingResponse
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -76,6 +81,7 @@ import com.example.extensions.ChromeExtensionManager
 import com.example.extensions.ExtensionJsBridge
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 data class LinkContextAction(
@@ -88,7 +94,12 @@ internal data class AppliedWebConfig(
     val isIncognito: Boolean,
     val isDesktopMode: Boolean,
     val forceDarkWeb: Boolean,
-    val textZoom: Int
+    val textZoom: Int,
+    val safeBrowsingEnabled: Boolean,
+    val strictMixedContent: Boolean,
+    val blockThirdPartyCookies: Boolean,
+    val isLocalDoc: Boolean,
+    val isGoogleAuthMode: Boolean = false
 )
 
 private class BackgroundPlayWebView(context: Context) : WebView(context) {
@@ -149,11 +160,35 @@ class WebViewPool {
     private val activeStateTrack = mutableMapOf<String, Boolean>()
     private val tapSnapshots = ConcurrentHashMap<String, TapTargetSnapshot>()
     private val bypassedDirectLoads = ConcurrentHashMap<String, Pair<String, Long>>()
+    private val extBridgeTokens = ConcurrentHashMap<String, String>()
+    private val autoHttpsUpgrades = ConcurrentHashMap<String, String>()
     private var lastBackgroundPlayApplied: Boolean? = null
     internal var isAppInBackground: Boolean = false
         private set
     @Volatile
     private var lastMediaTabId: String? = null
+
+    internal fun setExtensionBridgeToken(tabId: String, token: String) {
+        extBridgeTokens[tabId] = token
+    }
+
+    internal fun getExtensionBridgeToken(tabId: String): String = extBridgeTokens[tabId].orEmpty()
+
+    internal fun markAutoHttpsUpgrade(tabId: String, upgradedUrl: String) {
+        if (upgradedUrl.isNotBlank()) {
+            autoHttpsUpgrades[tabId] = upgradedUrl
+        }
+    }
+
+    internal fun consumeIfAutoHttpsUpgrade(tabId: String, failingUrl: String): String? {
+        val upgraded = autoHttpsUpgrades[tabId] ?: return null
+        return if (HiddenLinkGuard.urlsLooselyMatch(upgraded, failingUrl)) {
+            autoHttpsUpgrades.remove(tabId)
+            WebSecurityPolicy.downgradeHttpsToHttp(failingUrl)
+        } else {
+            null
+        }
+    }
 
     internal fun markMediaTabActive(tabId: String) {
         lastMediaTabId = tabId
@@ -258,6 +293,8 @@ class WebViewPool {
         activeStateTrack.remove(tabId)
         tapSnapshots.remove(tabId)
         bypassedDirectLoads.remove(tabId)
+        extBridgeTokens.remove(tabId)
+        autoHttpsUpgrades.remove(tabId)
         views.remove(tabId)?.let { wv ->
             (wv.context.applicationContext as? com.example.AABrowseApplication)
                 ?.audioEffectManager
@@ -277,6 +314,8 @@ class WebViewPool {
         activeStateTrack.clear()
         tapSnapshots.clear()
         bypassedDirectLoads.clear()
+        extBridgeTokens.clear()
+        autoHttpsUpgrades.clear()
         lastBackgroundPlayApplied = null
         isAppInBackground = false
         val snapshot = views.values.toList()
@@ -706,7 +745,9 @@ private class AABrowseJsBridge(
 
     @JavascriptInterface
     fun onLoginSubmitted(pageUrl: String, username: String, password: String) {
-        onLoginSubmittedCallback(tabId, pageUrl, username, password)
+        if (HiddenLinkGuard.isHttpOrHttps(pageUrl)) {
+            onLoginSubmittedCallback(tabId, pageUrl.trim(), username, password)
+        }
     }
 
     @JavascriptInterface
@@ -731,13 +772,15 @@ private class AABrowseJsBridge(
 
     @JavascriptInterface
     fun onTapTargetCaptured(mainUrl: String, isTrap: Boolean) {
-        onTapTargetCapturedCallback(tabId, mainUrl.ifBlank { null }, isTrap)
+        val cleanMain = mainUrl.trim().takeIf { HiddenLinkGuard.isHttpOrHttps(it) }
+        onTapTargetCapturedCallback(tabId, cleanMain, isTrap)
     }
 
     @JavascriptInterface
     fun onHiddenLinkDetected(hiddenUrl: String, mainUrl: String) {
         if (HiddenLinkGuard.isHttpOrHttps(hiddenUrl)) {
-            onHiddenLinkDetectedCallback(tabId, hiddenUrl.trim(), mainUrl.trim().ifBlank { null })
+            val cleanMain = mainUrl.trim().takeIf { HiddenLinkGuard.isHttpOrHttps(it) }
+            onHiddenLinkDetectedCallback(tabId, hiddenUrl.trim(), cleanMain)
         }
     }
 }
@@ -805,6 +848,7 @@ fun BrowserWebViewHost(
 
     var pullFraction by remember(activeTab.id) { mutableFloatStateOf(0f) }
     var pullRefreshing by remember(activeTab.id) { mutableStateOf(false) }
+    var activeAuthPopup by remember(activeTab.id) { mutableStateOf<AuthPopupSession?>(null) }
 
     LaunchedEffect(settings.dnsProvider, settings.customDnsUrl) {
         DohTunnelProxy.syncWithWebView(settings.dnsProvider, settings.customDnsUrl)
@@ -860,15 +904,18 @@ fun BrowserWebViewHost(
                             siteOverride = siteOverride,
                             isIncognito = tab.isIncognito,
                             isDesktopMode = tab.isDesktopMode,
-                            isDarkTheme = latestDark
+                            isDarkTheme = latestDark,
+                            currentUrl = tab.url
                         )
                     }
                 ) { wv ->
                     val seenCapturedUrls = java.util.Collections.synchronizedSet(HashSet<String>())
+                    val extBridgeToken = UUID.randomUUID().toString()
+                    pool.setExtensionBridgeToken(tab.id, extBridgeToken)
                     runCatching {
                         val cm = CookieManager.getInstance()
                         cm.setAcceptCookie(true)
-                        cm.setAcceptThirdPartyCookies(wv, true)
+                        cm.setAcceptThirdPartyCookies(wv, !latestSettings.blockThirdPartyCookies)
                     }
                     val appAudioManager = (container.context.applicationContext as? com.example.AABrowseApplication)?.audioEffectManager
                     wv.addJavascriptInterface(
@@ -917,6 +964,7 @@ fun BrowserWebViewHost(
                     wv.addJavascriptInterface(
                         ExtensionJsBridge(
                             context = container.context.applicationContext,
+                            requiredToken = extBridgeToken,
                             onOpenTab = { url -> wv.post { latestOnOpenUrlInNewTab(url) } },
                             onSendMessageToTab = { extId, msgJson ->
                                 wv.post {
@@ -987,7 +1035,11 @@ fun BrowserWebViewHost(
                                     ignoreCase = true
                                 )
                             }?.let { ext ->
-                                return ChromeExtensionEngine.interceptExtensionAssetRequest(ext, reqUrl)
+                                return ChromeExtensionEngine.interceptExtensionAssetRequest(
+                                    ext = ext,
+                                    requestUrl = reqUrl,
+                                    bridgeToken = pool.getExtensionBridgeToken(tab.id)
+                                )
                             }
 
                             val currentSettings = latestSettings
@@ -1088,21 +1140,41 @@ fun BrowserWebViewHost(
                         ): Boolean {
                             val target = request?.url ?: return false
                             val scheme = target.scheme?.lowercase() ?: return false
-                            if (scheme != "http" &&
-                                scheme != "https" &&
-                                scheme != "file" &&
-                                scheme != "about" &&
-                                scheme != "data" &&
-                                scheme != "blob"
+                            val targetStr = target.toString()
+                            val currentPageUrl = view?.url ?: latestTab.url
+                            val isBypassed = if (request.isForMainFrame) {
+                                pool.consumeDirectLoadUrl(tab.id, targetStr)
+                            } else {
+                                false
+                            }
+
+                            if (WebSecurityPolicy.shouldBlockSchemeNavigation(
+                                    targetUrl = targetStr,
+                                    currentPageUrl = currentPageUrl,
+                                    isAppInitiatedLoad = isBypassed
+                                )
                             ) {
                                 return true
                             }
+
                             if (request.isForMainFrame) {
-                                val targetStr = target.toString()
-                                val isBypassed = pool.consumeDirectLoadUrl(tab.id, targetStr)
+                                if (scheme == "http" && latestSettings.httpsFirstEnabled && !isBypassed) {
+                                    val upgraded = WebSecurityPolicy.computeHttpsUpgradeUrl(
+                                        rawUrl = targetStr,
+                                        httpsFirstEnabled = true,
+                                        httpFallbackHosts = WebSecurityPolicy.getHttpFallbackHostsSnapshot()
+                                    )
+                                    if (upgraded != null) {
+                                        pool.markDirectLoadUrl(tab.id, upgraded)
+                                        pool.markAutoHttpsUpgrade(tab.id, upgraded)
+                                        view?.loadUrl(upgraded)
+                                        return true
+                                    }
+                                }
+
                                 val evaluation = HiddenLinkGuard.evaluateHiddenNavigation(
                                     targetUrl = targetStr,
-                                    currentPageUrl = view?.url ?: latestTab.url,
+                                    currentPageUrl = currentPageUrl,
                                     isForMainFrame = request.isForMainFrame,
                                     isRedirect = request.isRedirect,
                                     hasGesture = request.hasGesture(),
@@ -1120,7 +1192,7 @@ fun BrowserWebViewHost(
                                     return true
                                 }
 
-                                if (!request.isRedirect) {
+                                if (!request.isRedirect && !WebSecurityPolicy.isGoogleAuthUrl(targetStr)) {
                                     val targetHost = target.host?.lowercase()?.removePrefix("www.")
                                     val override = targetHost?.let { h ->
                                         latestSiteSettings.firstOrNull { it.host.equals(h, ignoreCase = true) }
@@ -1135,6 +1207,22 @@ fun BrowserWebViewHost(
                                         }
                                     }
                                 }
+
+                                val targetHost = target.host?.lowercase()?.removePrefix("www.")
+                                val targetSiteOverride = targetHost?.let { h ->
+                                    latestSiteSettings.firstOrNull { it.host.equals(h, ignoreCase = true) }
+                                }
+                                applyWebSettingsIfChanged(
+                                    pool = pool,
+                                    tabId = tab.id,
+                                    webView = wv,
+                                    settings = latestSettings,
+                                    siteOverride = targetSiteOverride,
+                                    isIncognito = latestTab.isIncognito,
+                                    isDesktopMode = latestTab.isDesktopMode,
+                                    isDarkTheme = latestDark,
+                                    currentUrl = targetStr
+                                )
                             }
                             return false
                         }
@@ -1147,13 +1235,35 @@ fun BrowserWebViewHost(
                             appAudioManager?.setWebAudioDspActive(tab.id, false)
                             view?.keepScreenOn = false
                             onMediaPlayingChanged(tab.id, false)
+                            val pageHost = runCatching {
+                                Uri.parse(safeUrl).host?.lowercase()?.removePrefix("www.")
+                            }.getOrNull()
+                            val startSiteOverride = pageHost?.let { host ->
+                                latestSiteSettings.firstOrNull { it.host.equals(host, ignoreCase = true) }
+                            }
+                            if (view != null) {
+                                applyWebSettingsIfChanged(
+                                    pool = pool,
+                                    tabId = tab.id,
+                                    webView = view,
+                                    settings = latestSettings,
+                                    siteOverride = startSiteOverride,
+                                    isIncognito = latestTab.isIncognito,
+                                    isDesktopMode = latestTab.isDesktopMode,
+                                    isDarkTheme = latestDark,
+                                    currentUrl = safeUrl
+                                )
+                            }
                             val isCloudflarePage = isCloudflareVerificationUrl(safeUrl)
-                            if (!isCloudflarePage) {
+                            val isGoogleAuthPage = WebSecurityPolicy.isGoogleAuthUrl(safeUrl)
+                            if (!isCloudflarePage && !isGoogleAuthPage) {
+                                val token = pool.getExtensionBridgeToken(tab.id)
                                 latestExtensions.filter { it.enabled }.forEach { ext ->
                                     val js = ChromeExtensionEngine.buildInjectionPayloadForPage(
                                         ext = ext,
                                         pageUrl = safeUrl,
-                                        targetRunAt = "document_start"
+                                        targetRunAt = "document_start",
+                                        bridgeToken = token
                                     )
                                     if (!js.isNullOrBlank()) {
                                         view?.evaluateJavascript(js, null)
@@ -1175,6 +1285,7 @@ fun BrowserWebViewHost(
                             val isCloudflarePage = isCloudflareVerificationUrl(safeUrl) ||
                                 pageTitle.contains("Just a moment", ignoreCase = true) ||
                                 pageTitle.contains("Attention Required", ignoreCase = true)
+                            val isGoogleAuthPage = WebSecurityPolicy.isGoogleAuthUrl(safeUrl)
                             val currentSettings = latestSettings
                             val pageHost = runCatching {
                                 Uri.parse(safeUrl).host?.lowercase()?.removePrefix("www.")
@@ -1187,7 +1298,12 @@ fun BrowserWebViewHost(
                                     pageHost == it || pageHost.endsWith(".$it")
                                 })
 
+                            if (isGoogleAuthPage || (pageHost != null && (pageHost == "google.com" || pageHost.endsWith(".google.com") || pageHost == "youtube.com" || pageHost.endsWith(".youtube.com")))) {
+                                runCatching { CookieManager.getInstance().flush() }
+                            }
+
                             if (!isCloudflarePage &&
+                                !isGoogleAuthPage &&
                                 currentSettings.adBlockEnabled &&
                                 currentSettings.cosmeticFilterEnabled &&
                                 !isAllowlisted
@@ -1201,11 +1317,13 @@ fun BrowserWebViewHost(
                                 )
                             }
 
-                            if (!isCloudflarePage && (siteOverride?.forceContextMenu == true || currentSettings.forceContextMenuEnabled)) {
+                            if (!isCloudflarePage && !isGoogleAuthPage && (siteOverride?.forceContextMenu == true || currentSettings.forceContextMenuEnabled)) {
                                 view?.evaluateJavascript(FORCE_CONTEXT_MENU_JS, null)
                             }
 
-                            if (!isCloudflarePage) {
+                            if (isGoogleAuthPage) {
+                                view?.evaluateJavascript(LOGIN_WATCHER_JS, null)
+                            } else if (!isCloudflarePage) {
                                 // Run matching enabled userscripts
                                 latestUserscripts
                                     .filter { it.enabled && matchesUrlPattern(safeUrl, it.urlPattern) }
@@ -1214,12 +1332,14 @@ fun BrowserWebViewHost(
                                     }
 
                                 // Run matching enabled Chrome extensions (document_end & document_idle)
+                                val extToken = pool.getExtensionBridgeToken(tab.id)
                                 latestExtensions.filter { it.enabled }.forEach { ext ->
                                     listOf("document_end", "document_idle").forEach { phase ->
                                         val js = ChromeExtensionEngine.buildInjectionPayloadForPage(
                                             ext = ext,
                                             pageUrl = safeUrl,
-                                            targetRunAt = phase
+                                            targetRunAt = phase,
+                                            bridgeToken = extToken
                                         )
                                         if (!js.isNullOrBlank()) {
                                             view?.evaluateJavascript(js, null)
@@ -1281,6 +1401,7 @@ fun BrowserWebViewHost(
                             val code = error?.errorCode ?: ERROR_UNKNOWN
                             if (rawDesc.equals("net::ERR_ABORTED", ignoreCase = true)) return
                             val failingUrl = request.url?.toString() ?: latestTab.url
+                            val httpFallback = pool.consumeIfAutoHttpsUpgrade(tab.id, failingUrl)
                             val friendlyDesc = when {
                                 rawDesc.isNotBlank() -> rawDesc
                                 code == ERROR_TIMEOUT -> "net::ERR_TIMED_OUT"
@@ -1296,7 +1417,55 @@ fun BrowserWebViewHost(
                                     WebLoadError(
                                         errorCode = code,
                                         description = friendlyDesc,
-                                        failingUrl = failingUrl
+                                        failingUrl = failingUrl,
+                                        httpFallbackUrl = httpFallback
+                                    )
+                                )
+                            }
+                        }
+
+                        override fun onReceivedSslError(
+                            view: WebView?,
+                            handler: SslErrorHandler?,
+                            error: SslError?
+                        ) {
+                            handler?.cancel()
+                            val failingUrl = error?.url?.takeIf { it.isNotBlank() } ?: latestTab.url
+                            val httpFallback = pool.consumeIfAutoHttpsUpgrade(tab.id, failingUrl)
+                            val desc = WebSecurityPolicy.describeSslError(error?.primaryError)
+                            wv.post {
+                                latestOnPageLoadError(
+                                    tab.id,
+                                    WebLoadError(
+                                        errorCode = ERROR_FAILED_SSL_HANDSHAKE,
+                                        description = desc,
+                                        failingUrl = failingUrl,
+                                        isSecurityError = true,
+                                        httpFallbackUrl = httpFallback
+                                    )
+                                )
+                            }
+                        }
+
+                        @RequiresApi(Build.VERSION_CODES.O_MR1)
+                        override fun onSafeBrowsingHit(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            threatType: Int,
+                            callback: SafeBrowsingResponse?
+                        ) {
+                            callback?.backToSafety(true)
+                            if (request?.isForMainFrame == false) return
+                            val failingUrl = request?.url?.toString() ?: latestTab.url
+                            val desc = WebSecurityPolicy.describeSafeBrowsingThreat(threatType)
+                            wv.post {
+                                latestOnPageLoadError(
+                                    tab.id,
+                                    WebLoadError(
+                                        errorCode = ERROR_UNSAFE_RESOURCE,
+                                        description = desc,
+                                        failingUrl = failingUrl,
+                                        isSecurityError = true
                                     )
                                 )
                             }
@@ -1334,6 +1503,26 @@ fun BrowserWebViewHost(
 
                         override fun onReceivedIcon(view: WebView?, icon: Bitmap?) {
                             onReceivedIcon(tab.id, icon)
+                        }
+
+                        override fun onGeolocationPermissionsShowPrompt(
+                            origin: String?,
+                            callback: GeolocationPermissions.Callback?
+                        ) {
+                            callback?.invoke(origin, false, false)
+                        }
+
+                        override fun onPermissionRequest(request: PermissionRequest?) {
+                            if (request == null) return
+                            val originScheme = request.origin?.scheme?.lowercase()
+                            val safeResources = request.resources.filter { res ->
+                                res == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID && originScheme == "https"
+                            }.toTypedArray()
+                            if (safeResources.isNotEmpty()) {
+                                request.grant(safeResources)
+                            } else {
+                                request.deny()
+                            }
                         }
 
                         override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
@@ -1377,12 +1566,38 @@ fun BrowserWebViewHost(
                             parentView.postDelayed(cleanupRunnable, 3000L)
 
                             tempWebView.webViewClient = object : WebViewClient() {
-                                private fun interceptPopup(rawUrl: String?): Boolean {
+                                private fun interceptPopup(rawUrl: String?, fromOverrideLoading: Boolean): Boolean {
                                     if (handled) return true
                                     val popupUrl = rawUrl?.trim() ?: return false
                                     if (popupUrl == "about:blank" || popupUrl.isEmpty()) return false
                                     handled = true
                                     parentView.removeCallbacks(cleanupRunnable)
+
+                                    val isTrustedAuth = recentTap?.isTrap != true &&
+                                        WebSecurityPolicy.isTrustedAuthUrl(popupUrl)
+                                    if (isTrustedAuth) {
+                                        val session = AuthPopupSession(
+                                            webView = tempWebView,
+                                            initialUrl = popupUrl
+                                        )
+                                        configureOAuthPopupWebView(
+                                            popupWebView = tempWebView,
+                                            session = session,
+                                            settings = latestSettings,
+                                            onClose = {
+                                                if (activeAuthPopup === session) {
+                                                    activeAuthPopup = null
+                                                }
+                                            }
+                                        )
+                                        activeAuthPopup = session
+                                        if (!fromOverrideLoading) {
+                                            tempWebView.loadUrl(popupUrl)
+                                            return true
+                                        }
+                                        return false
+                                    }
+
                                     runCatching {
                                         tempWebView.stopLoading()
                                         tempWebView.destroy()
@@ -1411,10 +1626,10 @@ fun BrowserWebViewHost(
                                 override fun shouldOverrideUrlLoading(
                                     v: WebView?,
                                     request: WebResourceRequest?
-                                ): Boolean = interceptPopup(request?.url?.toString())
+                                ): Boolean = interceptPopup(request?.url?.toString(), fromOverrideLoading = true)
 
                                 override fun onPageStarted(v: WebView?, url: String?, favicon: Bitmap?) {
-                                    interceptPopup(url)
+                                    interceptPopup(url, fromOverrideLoading = false)
                                 }
                             }
                             transport.webView = tempWebView
@@ -1432,7 +1647,8 @@ fun BrowserWebViewHost(
                     siteOverride = siteOverride,
                     isIncognito = tab.isIncognito,
                     isDesktopMode = tab.isDesktopMode,
-                    isDarkTheme = latestDark
+                    isDarkTheme = latestDark,
+                    currentUrl = tab.url
                 )
 
                 if (container.childCount != 1 || container.getChildAt(0) !== webView) {
@@ -1520,6 +1736,13 @@ fun BrowserWebViewHost(
                 }
             }
         }
+
+        activeAuthPopup?.let { popupSession ->
+            OAuthPopupDialog(
+                session = popupSession,
+                onDismiss = { activeAuthPopup = null }
+            )
+        }
     }
 }
 
@@ -1556,17 +1779,27 @@ private fun applyWebSettingsIfChanged(
     siteOverride: SiteSettingEntity?,
     isIncognito: Boolean,
     isDesktopMode: Boolean,
-    isDarkTheme: Boolean
+    isDarkTheme: Boolean,
+    currentUrl: String = ""
 ) {
     val effectiveJs = siteOverride?.jsEnabled ?: settings.javaScriptEnabled
     val effectiveDesktop = siteOverride?.desktopMode ?: isDesktopMode
     val forceDark = isDarkTheme && settings.forceDarkWebContent
+    val isLocalDoc = WebSecurityPolicy.isLocalDocumentUrl(currentUrl) ||
+        WebSecurityPolicy.isLocalDocumentUrl(webView.url)
+    val isGoogleAuth = WebSecurityPolicy.isGoogleAuthUrl(currentUrl) ||
+        WebSecurityPolicy.isGoogleAuthUrl(webView.url)
     val desired = AppliedWebConfig(
         javaScriptEnabled = effectiveJs,
         isIncognito = isIncognito,
         isDesktopMode = effectiveDesktop,
         forceDarkWeb = forceDark,
-        textZoom = settings.webTextZoom
+        textZoom = settings.webTextZoom,
+        safeBrowsingEnabled = settings.safeBrowsingEnabled,
+        strictMixedContent = settings.strictMixedContent,
+        blockThirdPartyCookies = settings.blockThirdPartyCookies,
+        isLocalDoc = isLocalDoc,
+        isGoogleAuthMode = isGoogleAuth
     )
     if (pool.hasAppliedConfig(tabId, desired)) return
 
@@ -1580,33 +1813,58 @@ private fun applyWebSettingsIfChanged(
     ws.useWideViewPort = true
     ws.loadWithOverviewMode = true
     ws.setSupportZoom(true)
-    ws.allowFileAccess = true
+    ws.allowFileAccess = desired.isLocalDoc
+    ws.allowContentAccess = desired.isLocalDoc
+    @Suppress("DEPRECATION")
+    ws.allowFileAccessFromFileURLs = false
+    @Suppress("DEPRECATION")
+    ws.allowUniversalAccessFromFileURLs = false
+    ws.setGeolocationEnabled(false)
     ws.mediaPlaybackRequiresUserGesture = false
     ws.setSupportMultipleWindows(true)
-    ws.javaScriptCanOpenWindowsAutomatically = false
-    ws.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+    ws.javaScriptCanOpenWindowsAutomatically = true
+    ws.mixedContentMode = if (desired.strictMixedContent) {
+        WebSettings.MIXED_CONTENT_NEVER_ALLOW
+    } else {
+        WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+    }
     ws.cacheMode = if (desired.isIncognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
+
+    if (WebViewFeature.isFeatureSupported(WebViewFeature.SAFE_BROWSING_ENABLE)) {
+        runCatching {
+            WebSettingsCompat.setSafeBrowsingEnabled(ws, desired.safeBrowsingEnabled)
+        }
+    }
 
     runCatching {
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
-        cm.setAcceptThirdPartyCookies(webView, true)
+        cm.setAcceptThirdPartyCookies(
+            webView,
+            !desired.blockThirdPartyCookies || desired.isGoogleAuthMode
+        )
     }
 
     suppressRequestedWithHeaderIfSupported(ws)
 
     if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_AUTHENTICATION)) {
         runCatching {
+            // Avoid failing passkey/Credential Manager assertions on external sites without assetlinks.json
             WebSettingsCompat.setWebAuthenticationSupport(
                 ws,
-                WebSettingsCompat.WEB_AUTHENTICATION_SUPPORT_FOR_APP
+                WebSettingsCompat.WEB_AUTHENTICATION_SUPPORT_NONE
             )
         }
     }
 
     enableBackForwardCacheIfSupported(ws)
 
-    applyUserAgentAndHints(webView.context, ws, desired.isDesktopMode)
+    applyUserAgentAndHints(
+        context = webView.context,
+        ws = ws,
+        isDesktopMode = desired.isDesktopMode,
+        useGoogleAuthProfile = desired.isGoogleAuthMode
+    )
 
     if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
         runCatching {
@@ -1617,6 +1875,173 @@ private fun applyWebSettingsIfChanged(
     }
 
     pool.setAppliedConfig(tabId, desired)
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+private fun configureOAuthPopupWebView(
+    popupWebView: WebView,
+    session: AuthPopupSession,
+    settings: BrowserSettings,
+    onClose: () -> Unit
+) {
+    val ws = popupWebView.settings
+    ws.javaScriptEnabled = true
+    ws.domStorageEnabled = true
+    ws.databaseEnabled = true
+    ws.builtInZoomControls = true
+    ws.displayZoomControls = false
+    ws.useWideViewPort = true
+    ws.loadWithOverviewMode = true
+    ws.setSupportZoom(true)
+    ws.allowFileAccess = false
+    ws.allowContentAccess = false
+    @Suppress("DEPRECATION")
+    ws.allowFileAccessFromFileURLs = false
+    @Suppress("DEPRECATION")
+    ws.allowUniversalAccessFromFileURLs = false
+    ws.setGeolocationEnabled(false)
+    ws.setSupportMultipleWindows(false)
+    ws.javaScriptCanOpenWindowsAutomatically = true
+    ws.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+
+    if (WebViewFeature.isFeatureSupported(WebViewFeature.SAFE_BROWSING_ENABLE)) {
+        runCatching {
+            WebSettingsCompat.setSafeBrowsingEnabled(ws, settings.safeBrowsingEnabled)
+        }
+    }
+    runCatching {
+        val cm = CookieManager.getInstance()
+        cm.setAcceptCookie(true)
+        cm.setAcceptThirdPartyCookies(popupWebView, true)
+    }
+    suppressRequestedWithHeaderIfSupported(ws)
+    if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_AUTHENTICATION)) {
+        runCatching {
+            WebSettingsCompat.setWebAuthenticationSupport(
+                ws,
+                WebSettingsCompat.WEB_AUTHENTICATION_SUPPORT_NONE
+            )
+        }
+    }
+    applyUserAgentAndHints(
+        context = popupWebView.context,
+        ws = ws,
+        isDesktopMode = false,
+        useGoogleAuthProfile = WebSecurityPolicy.isGoogleAuthUrl(session.currentUrl)
+    )
+
+    popupWebView.webViewClient = object : WebViewClient() {
+        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+            val targetStr = request?.url?.toString() ?: return false
+            if (WebSecurityPolicy.shouldBlockSchemeNavigation(
+                    targetUrl = targetStr,
+                    currentPageUrl = view?.url ?: session.currentUrl,
+                    isAppInitiatedLoad = false
+                )
+            ) {
+                return true
+            }
+            if (request.isForMainFrame) {
+                session.currentUrl = targetStr
+                applyUserAgentAndHints(
+                    context = popupWebView.context,
+                    ws = popupWebView.settings,
+                    isDesktopMode = false,
+                    useGoogleAuthProfile = WebSecurityPolicy.isGoogleAuthUrl(targetStr)
+                )
+            }
+            return false
+        }
+
+        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+            val safeUrl = url ?: return
+            if (safeUrl == "about:blank") return
+            session.currentUrl = safeUrl
+            session.canGoBack = view?.canGoBack() == true
+            applyUserAgentAndHints(
+                context = popupWebView.context,
+                ws = popupWebView.settings,
+                isDesktopMode = false,
+                useGoogleAuthProfile = WebSecurityPolicy.isGoogleAuthUrl(safeUrl)
+            )
+        }
+
+        override fun onPageFinished(view: WebView?, url: String?) {
+            val safeUrl = url ?: return
+            if (safeUrl == "about:blank") return
+            session.currentUrl = safeUrl
+            session.currentTitle = view?.title.orEmpty()
+            session.canGoBack = view?.canGoBack() == true
+            runCatching { CookieManager.getInstance().flush() }
+        }
+
+        override fun onReceivedSslError(
+            view: WebView?,
+            handler: SslErrorHandler?,
+            error: SslError?
+        ) {
+            handler?.cancel()
+        }
+
+        @RequiresApi(Build.VERSION_CODES.O_MR1)
+        override fun onSafeBrowsingHit(
+            view: WebView?,
+            request: WebResourceRequest?,
+            threatType: Int,
+            callback: SafeBrowsingResponse?
+        ) {
+            callback?.backToSafety(true)
+        }
+    }
+
+    popupWebView.webChromeClient = object : WebChromeClient() {
+        override fun onProgressChanged(view: WebView?, newProgress: Int) {
+            session.progress = newProgress
+            session.canGoBack = view?.canGoBack() == true
+        }
+
+        override fun onReceivedTitle(view: WebView?, title: String?) {
+            if (!title.isNullOrBlank() && title != "about:blank") {
+                session.currentTitle = title
+            }
+        }
+
+        override fun onCloseWindow(window: WebView?) {
+            runCatching { CookieManager.getInstance().flush() }
+            popupWebView.post { onClose() }
+        }
+    }
+}
+
+private fun syncAuthProfileBeforeLoad(
+    pool: WebViewPool,
+    webView: WebView,
+    tabId: String,
+    targetUrl: String
+) {
+    val prev = pool.getAppliedConfig(tabId) ?: return
+    val isGoogleAuth = WebSecurityPolicy.isGoogleAuthUrl(targetUrl)
+    val isLocalDoc = WebSecurityPolicy.isLocalDocumentUrl(targetUrl)
+    if (prev.isGoogleAuthMode == isGoogleAuth && prev.isLocalDoc == isLocalDoc) return
+
+    webView.settings.allowFileAccess = isLocalDoc
+    webView.settings.allowContentAccess = isLocalDoc
+    runCatching {
+        CookieManager.getInstance().setAcceptThirdPartyCookies(
+            webView,
+            !prev.blockThirdPartyCookies || isGoogleAuth
+        )
+    }
+    applyUserAgentAndHints(
+        context = webView.context,
+        ws = webView.settings,
+        isDesktopMode = prev.isDesktopMode,
+        useGoogleAuthProfile = isGoogleAuth
+    )
+    pool.setAppliedConfig(
+        tabId,
+        prev.copy(isGoogleAuthMode = isGoogleAuth, isLocalDoc = isLocalDoc)
+    )
 }
 
 @SuppressLint("RestrictedApi")
@@ -1640,11 +2065,20 @@ private fun enableBackForwardCacheIfSupported(ws: WebSettings) {
 private fun applyUserAgentAndHints(
     context: Context,
     ws: WebSettings,
-    isDesktopMode: Boolean
+    isDesktopMode: Boolean,
+    useGoogleAuthProfile: Boolean = false
 ) {
     val defaultUa = runCatching { WebSettings.getDefaultUserAgent(context) }.getOrNull().orEmpty()
-    val uas = buildBrowserUserAgents(defaultUa)
-    val targetUa = if (isDesktopMode) uas.desktopUserAgent else uas.mobileUserAgent
+    val uas = if (useGoogleAuthProfile) {
+        buildGoogleAuthUserAgents(defaultUa)
+    } else {
+        buildBrowserUserAgents(defaultUa)
+    }
+    val targetUa = if (isDesktopMode && !useGoogleAuthProfile) {
+        uas.desktopUserAgent
+    } else {
+        uas.mobileUserAgent
+    }
     if (ws.userAgentString != targetUa) {
         ws.userAgentString = targetUa
     }
@@ -1670,7 +2104,7 @@ private fun applyUserAgentAndHints(
                     .setFullVersion("24.0.0.0")
                     .build()
             )
-            val meta = if (isDesktopMode) {
+            val meta = if (isDesktopMode && !useGoogleAuthProfile) {
                 UserAgentMetadata.Builder()
                     .setBrandVersionList(brands)
                     .setFullVersion(uas.chromeVersion)
@@ -1714,10 +2148,12 @@ fun executeWebViewCommand(
 ) {
     when (cmd) {
         is WebViewCommand.LoadUrl -> pool.get(cmd.tabId)?.let {
+            syncAuthProfileBeforeLoad(pool, it, cmd.tabId, cmd.url)
             pool.markDirectLoadUrl(cmd.tabId, cmd.url)
             it.loadUrl(cmd.url)
         }
         is WebViewCommand.LoadUrlBypassHiddenGuard -> pool.get(cmd.tabId)?.let {
+            syncAuthProfileBeforeLoad(pool, it, cmd.tabId, cmd.url)
             pool.markDirectLoadUrl(cmd.tabId, cmd.url)
             it.loadUrl(cmd.url)
         }
@@ -1813,9 +2249,22 @@ fun executeWebViewCommand(
         }
         is WebViewCommand.ApplyDesktopModeAndReload -> {
             pool.get(cmd.tabId)?.let { wv ->
-                applyUserAgentAndHints(wv.context, wv.settings, cmd.desktopMode)
+                val effectiveUrl = cmd.targetUrl.ifBlank { wv.url.orEmpty() }
+                val isGoogleAuth = WebSecurityPolicy.isGoogleAuthUrl(effectiveUrl)
+                applyUserAgentAndHints(
+                    context = wv.context,
+                    ws = wv.settings,
+                    isDesktopMode = cmd.desktopMode,
+                    useGoogleAuthProfile = isGoogleAuth
+                )
                 pool.getAppliedConfig(cmd.tabId)?.let { prev ->
-                    pool.setAppliedConfig(cmd.tabId, prev.copy(isDesktopMode = cmd.desktopMode))
+                    pool.setAppliedConfig(
+                        cmd.tabId,
+                        prev.copy(
+                            isDesktopMode = cmd.desktopMode,
+                            isGoogleAuthMode = isGoogleAuth
+                        )
+                    )
                 }
                 val currentUrl = wv.url.orEmpty()
                 if (cmd.targetUrl.isNotBlank() &&
@@ -1841,18 +2290,54 @@ internal data class BrowserUserAgents(
 
 internal fun buildBrowserUserAgents(defaultUa: String): BrowserUserAgents {
     val versionMatch = Regex("""Chrome/(\d+(?:\.\d+)*)""").find(defaultUa)
-    val chromeVersion = versionMatch?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() } ?: "131.0.0.0"
-    val major = chromeVersion.substringBefore('.').ifBlank { "131" }
+    val rawVersion = versionMatch?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+    val detectedMajor = rawVersion?.substringBefore('.')?.toIntOrNull() ?: 0
+    val targetMajorInt = maxOf(detectedMajor, WebSecurityPolicy.TARGET_CHROMIUM_MAJOR)
+    val chromeVersion = if (detectedMajor >= WebSecurityPolicy.TARGET_CHROMIUM_MAJOR && rawVersion != null) {
+        rawVersion
+    } else {
+        WebSecurityPolicy.TARGET_CHROMIUM_VERSION
+    }
+    val major = targetMajorInt.toString()
     val desktopUa =
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVersion Safari/537.36"
-    val cleanedMobile = defaultUa
+    val rawCleanedMobile = defaultUa
         .replace(Regex("""\s*;\s*wv\b"""), "")
         .replace(Regex("""Version/\S+\s+"""), "")
         .replace(Regex("""\s{2,}"""), " ")
         .trim()
-        .ifBlank {
+    val cleanedMobile = when {
+        rawCleanedMobile.isBlank() ->
             "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVersion Mobile Safari/537.36"
-        }
+        Regex("""Chrome/\d+(?:\.\d+)*""").containsMatchIn(rawCleanedMobile) ->
+            rawCleanedMobile.replace(Regex("""Chrome/\d+(?:\.\d+)*"""), "Chrome/$chromeVersion")
+        else -> "$rawCleanedMobile Chrome/$chromeVersion"
+    }
+    return BrowserUserAgents(
+        chromeVersion = chromeVersion,
+        chromeMajorVersion = major,
+        desktopUserAgent = desktopUa,
+        mobileUserAgent = cleanedMobile
+    )
+}
+
+internal fun buildGoogleAuthUserAgents(defaultUa: String): BrowserUserAgents {
+    val versionMatch = Regex("""Chrome/(\d+(?:\.\d+)*)""").find(defaultUa)
+    val chromeVersion = versionMatch?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() } ?: "133.0.0.0"
+    val major = chromeVersion.substringBefore('.').takeIf { it.isNotBlank() } ?: "133"
+    val rawCleanedMobile = defaultUa
+        .replace(Regex("""\s*;\s*wv\b"""), "")
+        .replace(Regex("""Version/\S+\s+"""), "")
+        .replace(Regex("""\s{2,}"""), " ")
+        .trim()
+    val cleanedMobile = when {
+        rawCleanedMobile.isBlank() ->
+            "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVersion Mobile Safari/537.36"
+        Regex("""Chrome/\d+(?:\.\d+)*""").containsMatchIn(rawCleanedMobile) -> rawCleanedMobile
+        else -> "$rawCleanedMobile Chrome/$chromeVersion"
+    }
+    val desktopUa =
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVersion Safari/537.36"
     return BrowserUserAgents(
         chromeVersion = chromeVersion,
         chromeMajorVersion = major,
@@ -2719,6 +3204,32 @@ private val YOUTUBE_COMPAT_JS = """
 private val HIDDEN_LINK_GUARD_JS = """
     (function() {
         try {
+            function isTrustedAuthHost(host) {
+                var h = (host || '').toLowerCase().replace(/^www\./, '');
+                return h === 'accounts.google.com' ||
+                    h.indexOf('accounts.google.') === 0 ||
+                    h === 'accounts.youtube.com' ||
+                    h === 'myaccount.google.com' ||
+                    h === 'consent.google.com' ||
+                    h === 'consent.youtube.com' ||
+                    h === 'gds.google.com' ||
+                    h === 'ogs.google.com' ||
+                    h === 'oauth2.googleapis.com' ||
+                    h === 'login.microsoftonline.com' ||
+                    h === 'login.live.com' ||
+                    h === 'appleid.apple.com' ||
+                    h === 'oauth.reddit.com';
+            }
+            function isTrustedAuthUrlStr(urlStr) {
+                try {
+                    var u = new URL(urlStr, location.href);
+                    var h = u.hostname.toLowerCase().replace(/^www\./, '');
+                    if (isTrustedAuthHost(h)) return true;
+                    if (h === 'github.com' && u.pathname.toLowerCase().indexOf('/login/oauth') === 0) return true;
+                    if (h === 'discord.com' && u.pathname.toLowerCase().indexOf('/oauth2') === 0) return true;
+                } catch (_) {}
+                return false;
+            }
             function isCfChallengeNow() {
                 return location.hostname === 'challenges.cloudflare.com' ||
                     location.pathname.indexOf('/cdn-cgi/') === 0 ||
@@ -2731,7 +3242,7 @@ private val HIDDEN_LINK_GUARD_JS = """
                     !!document.querySelector('script[src*="challenges.cloudflare.com"], iframe[src*="challenges.cloudflare.com"]') ||
                     (document.title && (document.title.indexOf('Just a moment') !== -1 || document.title.indexOf('Attention Required') !== -1));
             }
-            if (isCfChallengeNow()) {
+            if (isCfChallengeNow() || isTrustedAuthHost(location.hostname)) {
                 return;
             }
             if (window.__aaHiddenGuardHooked) return;
@@ -2789,7 +3300,7 @@ private val HIDDEN_LINK_GUARD_JS = """
 
             function isOverlayTrapNode(node) {
                 if (!node || node.nodeType !== 1) return false;
-                if (node === document.body || node === document.documentElement) return false;
+                if (node === document.body || node === documentElementOrBody(node)) return false;
                 try {
                     var st = window.getComputedStyle(node);
                     var op = parseFloat(st.opacity || '1');
@@ -2807,9 +3318,13 @@ private val HIDDEN_LINK_GUARD_JS = """
                 return false;
             }
 
+            function documentElementOrBody(node) {
+                return node === document.documentElement ? node : document.body;
+            }
+
             function hasTrapAncestor(el) {
                 var cur = el;
-                for (var i = 0; i < 4 && cur && cur !== document.body && cur !== documentElement; i++) {
+                for (var i = 0; i < 4 && cur && cur !== document.body && cur !== document.documentElement; i++) {
                     if (isOverlayTrapNode(cur)) return true;
                     cur = cur.parentElement;
                 }
@@ -2886,7 +3401,7 @@ private val HIDDEN_LINK_GUARD_JS = """
                         notifyHidden(curHref, '');
                         return;
                     }
-                    if (tap && tap.anchorEl === anchor && tap.mainUrl && curHref && !urlsMatch(curHref, tap.mainUrl)) {
+                    if (tap && tap.anchorEl === anchor && tap.mainUrl && curHref && !urlsMatch(curHref, tap.mainUrl) && !isTrustedAuthUrlStr(curHref)) {
                         e.preventDefault();
                         e.stopImmediatePropagation();
                         notifyHidden(curHref, tap.mainUrl);
@@ -2907,9 +3422,16 @@ private val HIDDEN_LINK_GUARD_JS = """
                     var reportPopunder = function(val) {
                         if (reported || !val) return;
                         var res = resolveHttpUrl(String(val));
-                        if (res && (!tap || tap.isTrap || !mainUrl || !urlsMatch(res, mainUrl))) {
-                            reported = true;
-                            notifyHidden(res, mainUrl);
+                        if (res) {
+                            if ((!tap || !tap.isTrap) && isTrustedAuthUrlStr(res)) {
+                                reported = true;
+                                origOpen.call(window, res, target, features);
+                                return;
+                            }
+                            if (!tap || tap.isTrap || !mainUrl || !urlsMatch(res, mainUrl)) {
+                                reported = true;
+                                notifyHidden(res, mainUrl);
+                            }
                         }
                     };
                     var fakeLoc = {
@@ -2932,6 +3454,9 @@ private val HIDDEN_LINK_GUARD_JS = """
 
                 var resolved = resolveHttpUrl(rawStr);
                 if (resolved) {
+                    if ((!tap || !tap.isTrap) && isTrustedAuthUrlStr(resolved)) {
+                        return origOpen.apply(window, arguments);
+                    }
                     if (tap && !tap.isTrap && mainUrl && urlsMatch(resolved, mainUrl)) {
                         return origOpen.apply(window, arguments);
                     }
@@ -2948,6 +3473,9 @@ private val HIDDEN_LINK_GUARD_JS = """
                 if (resolved) {
                     var tap = getRecentTap();
                     var mainUrl = (tap && !tap.isTrap) ? tap.mainUrl : '';
+                    if ((!tap || !tap.isTrap) && isTrustedAuthUrlStr(resolved)) {
+                        return origAnchorClick.apply(this, arguments);
+                    }
                     var isExplicitDownload = this.hasAttribute('download') && isSameSiteUrl(resolved);
                     var matchesUserTap = tap && !tap.isTrap &&
                         (this === tap.anchorEl || (mainUrl && urlsMatch(resolved, mainUrl)));

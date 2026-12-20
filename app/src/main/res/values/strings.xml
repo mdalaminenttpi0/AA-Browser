@@ -44,4 +44,8 @@
     <string name="web_error_switch_mobile">Switch to Mobile Mode</string>
     <string name="web_error_switch_desktop">Switch to Desktop Mode</string>
     <string name="web_error_open_external">Open in External Browser</string>
+    <string name="web_security_error_title">Security Warning</string>
+    <string name="web_security_error_subtitle">AA browse blocked this connection to protect your device from an untrusted certificate, deceptive site, or unsafe content.</string>
+    <string name="web_error_load_http_fallback">Load via HTTP (Unencrypted)</string>
+    <string name="auth_popup_title">Sign in</string>
 </resources>

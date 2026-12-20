@@ -273,6 +273,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private var preferHomeOnColdLaunch = false
     private var downloadPollerJob: Job? = null
     private val activeDownloadJobs = ConcurrentHashMap<Long, Job>()
+    private val autoUpgradedTabUrls = ConcurrentHashMap<String, String>()
     private var lastRecordedHistoryUrl: Pair<String, String>? = null
 
     init {
@@ -402,11 +403,25 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _destination.value = destination
     }
 
+    private fun upgradeUrlIfHttpsFirst(tabId: String, url: String): String {
+        val upgraded = WebSecurityPolicy.computeHttpsUpgradeUrl(
+            rawUrl = url,
+            httpsFirstEnabled = settings.value.httpsFirstEnabled,
+            httpFallbackHosts = WebSecurityPolicy.getHttpFallbackHostsSnapshot()
+        )
+        if (upgraded != null) {
+            autoUpgradedTabUrls[tabId] = upgraded
+            return upgraded
+        }
+        autoUpgradedTabUrls.remove(tabId)
+        return url
+    }
+
     fun submitOmniboxInput(rawInput: String) {
         val rawResolved = resolveInputToUrl(rawInput, settings.value.searchEngine)
         val tab = currentTab()
         val effectiveDesktop = effectiveDesktopModeFor(rawResolved, tab.isDesktopMode)
-        val resolved = rewriteUrlForDesktopMode(rawResolved, effectiveDesktop)
+        val resolved = upgradeUrlIfHttpsFirst(tab.id, rewriteUrlForDesktopMode(rawResolved, effectiveDesktop))
         updateTab(tab.id) {
             it.copy(
                 url = resolved,
@@ -432,8 +447,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun openUrlInNewTab(url: String, incognito: Boolean = false, switchToTab: Boolean = true) {
         val rawResolved = if (url == HOME_URL) HOME_URL else resolveInputToUrl(url, settings.value.searchEngine)
         val effectiveDesktop = effectiveDesktopModeFor(rawResolved, settings.value.desktopModeDefault)
-        val resolved = rewriteUrlForDesktopMode(rawResolved, effectiveDesktop)
+        val newTabId = java.util.UUID.randomUUID().toString()
+        val resolved = upgradeUrlIfHttpsFirst(newTabId, rewriteUrlForDesktopMode(rawResolved, effectiveDesktop))
         val newTab = BrowserTab(
+            id = newTabId,
             url = resolved,
             title = if (resolved == HOME_URL) if (incognito) "Private Tab" else "New Tab" else resolved,
             isIncognito = incognito,
@@ -456,7 +473,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val rawResolved = resolveInputToUrl(url, settings.value.searchEngine)
         val existingTab = _tabs.value.firstOrNull { it.id == tabId } ?: return
         val effectiveDesktop = effectiveDesktopModeFor(rawResolved, existingTab.isDesktopMode)
-        val resolved = rewriteUrlForDesktopMode(rawResolved, effectiveDesktop)
+        val resolved = upgradeUrlIfHttpsFirst(tabId, rewriteUrlForDesktopMode(rawResolved, effectiveDesktop))
         updateTab(tabId) {
             it.copy(
                 url = resolved,
@@ -474,6 +491,29 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             _webViewCommands.tryEmit(WebViewCommand.LoadUrlBypassHiddenGuard(tabId, resolved))
         }
         persistTabs()
+    }
+
+    fun openHttpFallbackInTab(tabId: String, httpUrl: String) {
+        val normalizedHttp = when {
+            httpUrl.startsWith("http://", ignoreCase = true) -> httpUrl
+            httpUrl.startsWith("https://", ignoreCase = true) -> WebSecurityPolicy.downgradeHttpsToHttp(httpUrl)
+            else -> null
+        } ?: return
+        WebSecurityPolicy.allowHttpFallbackForUrl(normalizedHttp)
+        autoUpgradedTabUrls.remove(tabId)
+        updateTab(tabId) {
+            it.copy(
+                url = normalizedHttp,
+                hasRenderCrash = false,
+                webError = null,
+                isLoading = true,
+                progress = 15,
+                lastAccessedAt = System.currentTimeMillis()
+            )
+        }
+        _webViewCommands.tryEmit(WebViewCommand.LoadUrlBypassHiddenGuard(tabId, normalizedHttp))
+        persistTabs()
+        _snackbarMessages.tryEmit("Loading unencrypted HTTP for this session")
     }
 
     fun cloneCurrentTab() {
@@ -502,9 +542,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
         val capped = urls.distinct().take(10)
         val newTabs = capped.map { rawUrl ->
+            val newTabId = java.util.UUID.randomUUID().toString()
             val effectiveDesktop = effectiveDesktopModeFor(rawUrl, settings.value.desktopModeDefault)
-            val resolved = rewriteUrlForDesktopMode(rawUrl, effectiveDesktop)
+            val resolved = upgradeUrlIfHttpsFirst(newTabId, rewriteUrlForDesktopMode(rawUrl, effectiveDesktop))
             BrowserTab(
+                id = newTabId,
                 url = resolved,
                 title = resolved,
                 isDesktopMode = effectiveDesktop,
@@ -752,11 +794,25 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun onPageLoadError(tabId: String, error: WebLoadError) {
+        val upgradedUrl = autoUpgradedTabUrls.remove(tabId)
+        val enrichedFallback = error.httpFallbackUrl ?: if (
+            upgradedUrl != null &&
+            HiddenLinkGuard.urlsLooselyMatch(upgradedUrl, error.failingUrl)
+        ) {
+            WebSecurityPolicy.downgradeHttpsToHttp(error.failingUrl)
+        } else {
+            null
+        }
+        val enrichedError = if (enrichedFallback != error.httpFallbackUrl) {
+            error.copy(httpFallbackUrl = enrichedFallback)
+        } else {
+            error
+        }
         updateTab(tabId) {
             it.copy(
                 isLoading = false,
                 progress = 0,
-                webError = error
+                webError = enrichedError
             )
         }
     }
@@ -788,6 +844,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun onPageFinished(tabId: String, url: String, title: String?, canGoBack: Boolean, canGoForward: Boolean) {
+        autoUpgradedTabUrls.remove(tabId)
         val safeTitle = title?.takeIf { it.isNotBlank() } ?: url
         updateTab(tabId) {
             it.copy(
@@ -1991,6 +2048,28 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setSearchEngine(engine: SearchEngine) = viewModelScope.launch { prefsRepo.setSearchEngine(engine) }
+    fun setSafeBrowsingEnabled(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setSafeBrowsingEnabled(enabled)
+        _snackbarMessages.tryEmit(
+            if (enabled) "Safe Browsing protection enabled" else "Safe Browsing protection disabled"
+        )
+    }
+    fun setHttpsFirstEnabled(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setHttpsFirstEnabled(enabled)
+        _snackbarMessages.tryEmit(
+            if (enabled) "HTTPS-First auto-upgrade enabled" else "HTTPS-First mode disabled"
+        )
+    }
+    fun setStrictMixedContent(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setStrictMixedContent(enabled)
+        val tab = currentTab()
+        if (!tab.isHome) _webViewCommands.tryEmit(WebViewCommand.Reload(tab.id))
+    }
+    fun setBlockThirdPartyCookies(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setBlockThirdPartyCookies(enabled)
+        val tab = currentTab()
+        if (!tab.isHome) _webViewCommands.tryEmit(WebViewCommand.Reload(tab.id))
+    }
     fun setAdBlockEnabled(enabled: Boolean) = viewModelScope.launch {
         prefsRepo.setAdBlockEnabled(enabled)
         val tab = currentTab()

@@ -32,13 +32,13 @@ object DnsResolver {
             DnsProvider.CUSTOM -> customUrl.trim()
             else -> provider.dohEndpoint
         }
-        if (base.isBlank()) {
+        if (base.isBlank() || !base.startsWith("https://", ignoreCase = true)) {
             return@withContext DnsLookupResult(
                 host = hostToQuery,
                 resolvedIps = emptyList(),
                 latencyMs = 0L,
                 blockedByDns = false,
-                error = "Please enter a valid DoH endpoint URL"
+                error = "Please enter a valid HTTPS DoH endpoint URL"
             )
         }
 

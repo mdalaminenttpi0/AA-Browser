@@ -1,6 +1,7 @@
 package com.example.adblock
 
 import android.webkit.WebResourceResponse
+import com.example.browser.WebSecurityPolicy
 import com.example.data.local.CustomAdRuleEntity
 import java.io.ByteArrayInputStream
 import java.util.Locale
@@ -128,6 +129,11 @@ class AdBlockEngine {
             return null
         }
         val normalizedPageHost = pageHost?.lowercase(Locale.ROOT)?.removePrefix("www.")
+        if (WebSecurityPolicy.isGoogleAuthAssetHost(reqHost) ||
+            WebSecurityPolicy.isGoogleAuthHost(normalizedPageHost)
+        ) {
+            return null
+        }
 
         if (normalizedPageHost != null && allowlistedHosts.any {
                 normalizedPageHost == it || normalizedPageHost.endsWith(".$it")

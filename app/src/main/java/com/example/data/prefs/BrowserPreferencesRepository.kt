@@ -136,6 +136,10 @@ data class BrowserSettings(
     val totalAdsBlocked: Long = 0L,
     val allowlistedHosts: Set<String> = emptySet(),
     val speedDialSeeded: Boolean = false,
+    val safeBrowsingEnabled: Boolean = true,
+    val httpsFirstEnabled: Boolean = true,
+    val strictMixedContent: Boolean = true,
+    val blockThirdPartyCookies: Boolean = false,
     val audioEffectConfig: AudioEffectConfig = AudioEffectConfig(enabled = true)
 )
 
@@ -178,6 +182,10 @@ class BrowserPreferencesRepository(private val context: Context) {
         val TOTAL_ADS_BLOCKED = longPreferencesKey("total_ads_blocked")
         val ALLOWLISTED_HOSTS = stringSetPreferencesKey("allowlisted_hosts")
         val SPEED_DIAL_SEEDED = booleanPreferencesKey("speed_dial_seeded")
+        val SAFE_BROWSING_ENABLED = booleanPreferencesKey("safe_browsing_enabled")
+        val HTTPS_FIRST_ENABLED = booleanPreferencesKey("https_first_enabled")
+        val STRICT_MIXED_CONTENT = booleanPreferencesKey("strict_mixed_content")
+        val BLOCK_THIRD_PARTY_COOKIES = booleanPreferencesKey("block_third_party_cookies")
         val EQ_ENABLED = booleanPreferencesKey("eq_enabled")
         val EQ_BAND_COUNT = intPreferencesKey("eq_band_count")
         val EQ_PRESET_ID = stringPreferencesKey("eq_preset_id")
@@ -249,6 +257,10 @@ class BrowserPreferencesRepository(private val context: Context) {
             totalAdsBlocked = prefs[Keys.TOTAL_ADS_BLOCKED] ?: 0L,
             allowlistedHosts = prefs[Keys.ALLOWLISTED_HOSTS] ?: emptySet(),
             speedDialSeeded = prefs[Keys.SPEED_DIAL_SEEDED] ?: false,
+            safeBrowsingEnabled = prefs[Keys.SAFE_BROWSING_ENABLED] ?: true,
+            httpsFirstEnabled = prefs[Keys.HTTPS_FIRST_ENABLED] ?: true,
+            strictMixedContent = prefs[Keys.STRICT_MIXED_CONTENT] ?: true,
+            blockThirdPartyCookies = prefs[Keys.BLOCK_THIRD_PARTY_COOKIES] ?: false,
             audioEffectConfig = readAudioEffectConfig(prefs)
         )
     }
@@ -499,6 +511,22 @@ class BrowserPreferencesRepository(private val context: Context) {
         }
     }
 
+    suspend fun setSafeBrowsingEnabled(enabled: Boolean) {
+        context.browserDataStore.edit { it[Keys.SAFE_BROWSING_ENABLED] = enabled }
+    }
+
+    suspend fun setHttpsFirstEnabled(enabled: Boolean) {
+        context.browserDataStore.edit { it[Keys.HTTPS_FIRST_ENABLED] = enabled }
+    }
+
+    suspend fun setStrictMixedContent(enabled: Boolean) {
+        context.browserDataStore.edit { it[Keys.STRICT_MIXED_CONTENT] = enabled }
+    }
+
+    suspend fun setBlockThirdPartyCookies(enabled: Boolean) {
+        context.browserDataStore.edit { it[Keys.BLOCK_THIRD_PARTY_COOKIES] = enabled }
+    }
+
     suspend fun incrementBlockedCount(delta: Long = 1L) {
         context.browserDataStore.edit { prefs ->
             val current = prefs[Keys.TOTAL_ADS_BLOCKED] ?: 0L
@@ -584,6 +612,10 @@ class BrowserPreferencesRepository(private val context: Context) {
             it[Keys.DNS_PROVIDER] = imported.dnsProvider.name
             it[Keys.CUSTOM_DNS_URL] = imported.customDnsUrl.trim()
             it[Keys.ALLOWLISTED_HOSTS] = imported.allowlistedHosts
+            it[Keys.SAFE_BROWSING_ENABLED] = imported.safeBrowsingEnabled
+            it[Keys.HTTPS_FIRST_ENABLED] = imported.httpsFirstEnabled
+            it[Keys.STRICT_MIXED_CONTENT] = imported.strictMixedContent
+            it[Keys.BLOCK_THIRD_PARTY_COOKIES] = imported.blockThirdPartyCookies
             val eq = imported.audioEffectConfig
             it[Keys.EQ_ENABLED] = eq.enabled
             it[Keys.EQ_BAND_COUNT] = eq.bandCount.count

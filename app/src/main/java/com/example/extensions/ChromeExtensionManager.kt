@@ -88,10 +88,11 @@ object ChromeExtensionManager {
                 ?: throw IllegalArgumentException("Invalid Chrome Web Store link or 32-char Extension ID")
 
             val tempFile = File(context.cacheDir, "cws_${extId}.crx")
+            val crVersion = com.example.browser.WebSecurityPolicy.TARGET_CHROMIUM_VERSION
             val primaryUrl =
-                "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=131.0.6778.200&acceptformat=crx2,crx3&x=id%3D${extId}%26uc"
+                "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=$crVersion&acceptformat=crx2,crx3&x=id%3D${extId}%26uc"
             val fallbackUrl =
-                "https://clients2.google.com/service/update2/crx?response=redirect&os=linux&arch=x86-64&os_arch=x86-64&nacl_arch=x86-64&prod=chromiumcrx&prodchannel=stable&prodversion=131.0.6778.200&acceptformat=crx2,crx3&x=id%3D${extId}%26uc"
+                "https://clients2.google.com/service/update2/crx?response=redirect&os=linux&arch=x86-64&os_arch=x86-64&nacl_arch=x86-64&prod=chromiumcrx&prodchannel=stable&prodversion=$crVersion&acceptformat=crx2,crx3&x=id%3D${extId}%26uc"
 
             val downloaded = runCatching { downloadWithRedirects(primaryUrl, tempFile) }
                 .recoverCatching { downloadWithRedirects(fallbackUrl, tempFile) }
@@ -153,16 +154,22 @@ object ChromeExtensionManager {
     }
 
     private fun downloadWithRedirects(startUrl: String, targetFile: File) {
-        var currentUrl = startUrl
+        var currentUrl = startUrl.trim()
         var redirects = 0
         while (redirects < 8) {
-            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+            val parsedUrl = URL(currentUrl)
+            if (!parsedUrl.protocol.equals("https", ignoreCase = true) ||
+                com.example.browser.WebSecurityPolicy.isPrivateOrLocalHost(parsedUrl.host)
+            ) {
+                throw IllegalStateException("Extension packages must load over public HTTPS")
+            }
+            val conn = (parsedUrl.openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 connectTimeout = 20_000
                 readTimeout = 45_000
                 setRequestProperty(
                     "User-Agent",
-                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.200 Safari/537.36"
+                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${com.example.browser.WebSecurityPolicy.TARGET_CHROMIUM_VERSION} Safari/537.36"
                 )
             }
             val code = conn.responseCode
@@ -170,7 +177,13 @@ object ChromeExtensionManager {
                 val loc = conn.getHeaderField("Location")
                 conn.disconnect()
                 if (loc.isNullOrBlank()) throw IllegalStateException("Empty redirect from Chrome Web Store")
-                currentUrl = URL(URL(currentUrl), loc).toString()
+                val nextUrl = URL(parsedUrl, loc)
+                if (!nextUrl.protocol.equals("https", ignoreCase = true) ||
+                    com.example.browser.WebSecurityPolicy.isPrivateOrLocalHost(nextUrl.host)
+                ) {
+                    throw IllegalStateException("Unsafe redirect blocked while downloading extension")
+                }
+                currentUrl = nextUrl.toString()
                 redirects++
                 continue
             }

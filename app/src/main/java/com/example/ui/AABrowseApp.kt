@@ -60,8 +60,10 @@ import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.GppBad
 import androidx.compose.material.icons.rounded.HideImage
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Visibility
@@ -1216,7 +1218,7 @@ fun AABrowseApp(
                                                                     shape = MaterialTheme.shapes.large
                                                                 ) {
                                                                     Icon(
-                                                                        imageVector = Icons.Rounded.WifiOff,
+                                                                        imageVector = if (loadErr.isSecurityError) Icons.Rounded.GppBad else Icons.Rounded.WifiOff,
                                                                         contentDescription = null,
                                                                         tint = MaterialTheme.colorScheme.onErrorContainer,
                                                                         modifier = Modifier
@@ -1225,7 +1227,11 @@ fun AABrowseApp(
                                                                     )
                                                                 }
                                                                 Text(
-                                                                    text = stringResource(R.string.web_error_title),
+                                                                    text = if (loadErr.isSecurityError) {
+                                                                        stringResource(R.string.web_security_error_title)
+                                                                    } else {
+                                                                        stringResource(R.string.web_error_title)
+                                                                    },
                                                                     style = MaterialTheme.typography.titleLarge,
                                                                     fontWeight = FontWeight.Bold,
                                                                     textAlign = TextAlign.Center
@@ -1251,26 +1257,32 @@ fun AABrowseApp(
                                                                     textAlign = TextAlign.Center
                                                                 )
                                                                 Text(
-                                                                    text = stringResource(R.string.web_error_subtitle),
+                                                                    text = if (loadErr.isSecurityError) {
+                                                                        stringResource(R.string.web_security_error_subtitle)
+                                                                    } else {
+                                                                        stringResource(R.string.web_error_subtitle)
+                                                                    },
                                                                     style = MaterialTheme.typography.bodyMedium,
                                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                                     textAlign = TextAlign.Center
                                                                 )
                                                                 Spacer(Modifier.height(4.dp))
-                                                                Button(
-                                                                    onClick = { viewModel.retryWithCloudflareDoh(activeTab.id) },
-                                                                    modifier = Modifier
-                                                                        .fillMaxWidth()
-                                                                        .heightIn(min = 48.dp)
-                                                                        .testTag("web_error_doh_retry_button")
-                                                                ) {
-                                                                    Icon(
-                                                                        imageVector = Icons.Rounded.Dns,
-                                                                        contentDescription = null,
-                                                                        modifier = Modifier.size(18.dp)
-                                                                    )
-                                                                    Spacer(Modifier.size(8.dp))
-                                                                    Text(stringResource(R.string.web_error_retry_doh))
+                                                                if (!loadErr.isSecurityError) {
+                                                                    Button(
+                                                                        onClick = { viewModel.retryWithCloudflareDoh(activeTab.id) },
+                                                                        modifier = Modifier
+                                                                            .fillMaxWidth()
+                                                                            .heightIn(min = 48.dp)
+                                                                            .testTag("web_error_doh_retry_button")
+                                                                    ) {
+                                                                        Icon(
+                                                                            imageVector = Icons.Rounded.Dns,
+                                                                            contentDescription = null,
+                                                                            modifier = Modifier.size(18.dp)
+                                                                        )
+                                                                        Spacer(Modifier.size(8.dp))
+                                                                        Text(stringResource(R.string.web_error_retry_doh))
+                                                                    }
                                                                 }
                                                                 FilledTonalButton(
                                                                     onClick = { viewModel.reloadPage() },
@@ -1287,48 +1299,79 @@ fun AABrowseApp(
                                                                     Spacer(Modifier.size(8.dp))
                                                                     Text(stringResource(R.string.web_error_retry))
                                                                 }
-                                                                OutlinedButton(
-                                                                    onClick = { viewModel.toggleDesktopModeForActiveTab() },
-                                                                    modifier = Modifier
-                                                                        .fillMaxWidth()
-                                                                        .heightIn(min = 48.dp)
-                                                                        .testTag("web_error_toggle_ua_button")
-                                                                ) {
-                                                                    Icon(
-                                                                        imageVector = if (activeTab.isDesktopMode) Icons.Rounded.Smartphone else Icons.Rounded.DesktopWindows,
-                                                                        contentDescription = null,
-                                                                        modifier = Modifier.size(18.dp)
-                                                                    )
-                                                                    Spacer(Modifier.size(8.dp))
-                                                                    Text(
-                                                                        if (activeTab.isDesktopMode) {
-                                                                            stringResource(R.string.web_error_switch_mobile)
-                                                                        } else {
-                                                                            stringResource(R.string.web_error_switch_desktop)
-                                                                        }
-                                                                    )
-                                                                }
-                                                                TextButton(
-                                                                    onClick = {
-                                                                        openUrlInExternalBrowser(
-                                                                            context = context,
-                                                                            url = loadErr.failingUrl,
-                                                                            chooserTitle = "Open link in browser",
-                                                                            onMessage = viewModel::notifyMessage
+                                                                loadErr.httpFallbackUrl?.let { fallbackHttp ->
+                                                                    OutlinedButton(
+                                                                        onClick = {
+                                                                            viewModel.openHttpFallbackInTab(activeTab.id, fallbackHttp)
+                                                                        },
+                                                                        modifier = Modifier
+                                                                            .fillMaxWidth()
+                                                                            .heightIn(min = 48.dp)
+                                                                            .testTag("web_error_http_fallback_button")
+                                                                    ) {
+                                                                        Icon(
+                                                                            imageVector = Icons.Rounded.LockOpen,
+                                                                            contentDescription = null,
+                                                                            modifier = Modifier.size(18.dp)
                                                                         )
-                                                                    },
-                                                                    modifier = Modifier
-                                                                        .fillMaxWidth()
-                                                                        .heightIn(min = 48.dp)
-                                                                        .testTag("web_error_external_browser_button")
-                                                                ) {
-                                                                    Icon(
-                                                                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                                                                        contentDescription = null,
-                                                                        modifier = Modifier.size(18.dp)
-                                                                    )
-                                                                    Spacer(Modifier.size(8.dp))
-                                                                    Text(stringResource(R.string.web_error_open_external))
+                                                                        Spacer(Modifier.size(8.dp))
+                                                                        Text(stringResource(R.string.web_error_load_http_fallback))
+                                                                    }
+                                                                }
+                                                                if (!loadErr.isSecurityError) {
+                                                                    OutlinedButton(
+                                                                        onClick = { viewModel.toggleDesktopModeForActiveTab() },
+                                                                        modifier = Modifier
+                                                                            .fillMaxWidth()
+                                                                            .heightIn(min = 48.dp)
+                                                                            .testTag("web_error_toggle_ua_button")
+                                                                    ) {
+                                                                        Icon(
+                                                                            imageVector = if (activeTab.isDesktopMode) Icons.Rounded.Smartphone else Icons.Rounded.DesktopWindows,
+                                                                            contentDescription = null,
+                                                                            modifier = Modifier.size(18.dp)
+                                                                        )
+                                                                        Spacer(Modifier.size(8.dp))
+                                                                        Text(
+                                                                            if (activeTab.isDesktopMode) {
+                                                                                stringResource(R.string.web_error_switch_mobile)
+                                                                            } else {
+                                                                                stringResource(R.string.web_error_switch_desktop)
+                                                                            }
+                                                                        )
+                                                                    }
+                                                                    TextButton(
+                                                                        onClick = {
+                                                                            openUrlInExternalBrowser(
+                                                                                context = context,
+                                                                                url = loadErr.failingUrl,
+                                                                                chooserTitle = "Open link in browser",
+                                                                                onMessage = viewModel::notifyMessage
+                                                                            )
+                                                                        },
+                                                                        modifier = Modifier
+                                                                            .fillMaxWidth()
+                                                                            .heightIn(min = 48.dp)
+                                                                            .testTag("web_error_external_browser_button")
+                                                                    ) {
+                                                                        Icon(
+                                                                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                                                            contentDescription = null,
+                                                                            modifier = Modifier.size(18.dp)
+                                                                        )
+                                                                        Spacer(Modifier.size(8.dp))
+                                                                        Text(stringResource(R.string.web_error_open_external))
+                                                                    }
+                                                                } else {
+                                                                    OutlinedButton(
+                                                                        onClick = { viewModel.goHome() },
+                                                                        modifier = Modifier
+                                                                            .fillMaxWidth()
+                                                                            .heightIn(min = 48.dp)
+                                                                            .testTag("web_security_go_home_button")
+                                                                    ) {
+                                                                        Text("Go Home Safely")
+                                                                    }
                                                                 }
                                                             }
                                                         }
@@ -1541,6 +1584,10 @@ fun AABrowseApp(
                                 onSetShowNavHome = viewModel::setShowNavHome,
                                 onSetShowNavDownload = viewModel::setShowNavDownload,
                                 onSetIconEffect = viewModel::setIconEffect,
+                                onSetSafeBrowsingEnabled = viewModel::setSafeBrowsingEnabled,
+                                onSetHttpsFirstEnabled = viewModel::setHttpsFirstEnabled,
+                                onSetStrictMixedContent = viewModel::setStrictMixedContent,
+                                onSetBlockThirdPartyCookies = viewModel::setBlockThirdPartyCookies,
                                 onExportBackup = {
                                     exportDialogInitialCategories = BackupCategory.entries.toSet()
                                 },

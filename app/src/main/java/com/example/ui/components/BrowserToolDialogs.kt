@@ -303,7 +303,7 @@ fun AboutBrowserDialog(
                     style = MaterialTheme.typography.titleSmall
                 )
                 Text(
-                    text = "WebView Engine: Chromium $webViewVersion • Android ${Build.VERSION.RELEASE}",
+                    text = "Engine: Chromium 158 Profile (System WebView $webViewVersion) • Android ${Build.VERSION.RELEASE}",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary
                 )
