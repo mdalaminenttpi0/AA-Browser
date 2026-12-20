@@ -50,6 +50,20 @@ val RobotoMonoFontFamily = FontFamily(
     Font(R.font.roboto_mono, FontWeight.Bold)
 )
 
+val NotoSansBengaliFontFamily = FontFamily(
+    Font(R.font.noto_sans_bengali, FontWeight.Normal),
+    Font(R.font.noto_sans_bengali, FontWeight.Medium),
+    Font(R.font.noto_sans_bengali, FontWeight.SemiBold),
+    Font(R.font.noto_sans_bengali, FontWeight.Bold)
+)
+
+val NotoSerifBengaliFontFamily = FontFamily(
+    Font(R.font.noto_serif_bengali, FontWeight.Normal),
+    Font(R.font.noto_serif_bengali, FontWeight.Medium),
+    Font(R.font.noto_serif_bengali, FontWeight.SemiBold),
+    Font(R.font.noto_serif_bengali, FontWeight.Bold)
+)
+
 fun fontFamiliesForOption(option: TextStyleOption): Triple<FontFamily, FontFamily, FontFamily> {
     return when (option) {
         TextStyleOption.MODERN_SANS -> Triple(

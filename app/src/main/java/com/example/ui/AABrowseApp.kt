@@ -120,6 +120,7 @@ import com.example.browser.BackgroundWebViewParkHost
 import com.example.browser.BrowserDestination
 import com.example.browser.BrowserViewModel
 import com.example.browser.BrowserWebViewHost
+import com.example.browser.DohTunnelProxy
 import com.example.browser.HOME_URL
 import com.example.browser.HiddenLinkGuard
 import com.example.browser.LinkContextAction
@@ -318,7 +319,8 @@ fun AABrowseApp(
                         BackgroundMediaService.startOrUpdate(
                             context = context,
                             title = playingTab.title.ifBlank { playingTab.displayHost },
-                            host = playingTab.displayHost
+                            host = playingTab.displayHost,
+                            isPlaying = latestPlayingMediaTabIds.isNotEmpty()
                         )
                     }
                 }
@@ -341,23 +343,39 @@ fun AABrowseApp(
         }
     }
 
+    LaunchedEffect(settings.dnsProvider, settings.customDnsUrl) {
+        DohTunnelProxy.syncWithWebView(settings.dnsProvider, settings.customDnsUrl)
+    }
+
     DisposableEffect(context) {
-        val stopReceiver = object : BroadcastReceiver() {
+        val mediaReceiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
-                if (intent?.action == BackgroundMediaService.ACTION_BG_PLAY_STOPPED) {
-                    viewModel.setBackgroundPlayEnabled(false)
-                    webViewPool.stopBackgroundPlayAndPauseMedia()
+                when (intent?.action) {
+                    BackgroundMediaService.ACTION_BG_PLAY_STOPPED -> {
+                        viewModel.setBackgroundPlayEnabled(false)
+                        webViewPool.stopBackgroundPlayAndPauseMedia()
+                    }
+                    BackgroundMediaService.ACTION_BG_MEDIA_COMMAND -> {
+                        val cmd = intent.getStringExtra(BackgroundMediaService.EXTRA_COMMAND)
+                        if (!cmd.isNullOrBlank()) {
+                            webViewPool.controlBackgroundMedia(cmd)
+                        }
+                    }
                 }
             }
         }
+        val filter = IntentFilter().apply {
+            addAction(BackgroundMediaService.ACTION_BG_PLAY_STOPPED)
+            addAction(BackgroundMediaService.ACTION_BG_MEDIA_COMMAND)
+        }
         ContextCompat.registerReceiver(
             context,
-            stopReceiver,
-            IntentFilter(BackgroundMediaService.ACTION_BG_PLAY_STOPPED),
+            mediaReceiver,
+            filter,
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
         onDispose {
-            runCatching { context.unregisterReceiver(stopReceiver) }
+            runCatching { context.unregisterReceiver(mediaReceiver) }
         }
     }
 
@@ -376,7 +394,8 @@ fun AABrowseApp(
             BackgroundMediaService.startOrUpdate(
                 context = context,
                 title = target.title.ifBlank { target.displayHost },
-                host = target.displayHost
+                host = target.displayHost,
+                isPlaying = playingMediaTabIds.isNotEmpty()
             )
         } else {
             BackgroundMediaService.stop(context)
@@ -716,6 +735,7 @@ fun AABrowseApp(
                                             onHome = { viewModel.goHome() },
                                             onSelectTab = { viewModel.selectTab(it) },
                                             onCloseTab = { viewModel.closeTab(it) },
+                                            onMoveTab = viewModel::moveTab,
                                             onNewTab = { viewModel.openUrlInNewTab(HOME_URL) },
                                             onOpenTabSwitcher = {
                                                 viewModel.navigateTo(BrowserDestination.TAB_SWITCHER)
@@ -893,6 +913,7 @@ fun AABrowseApp(
                                                 onCreateFolder = viewModel::createSpeedDialFolder,
                                                 onUpdateShortcut = viewModel::updateShortcutItem,
                                                 onMoveShortcutOrder = viewModel::moveShortcutOrder,
+                                                onReorderTopLevelShortcuts = viewModel::reorderTopLevelShortcuts,
                                                 onDeleteShortcut = viewModel::deleteShortcut,
                                                 onResetSpeedDials = viewModel::resetDefaultSpeedDials,
                                                 onOpenIconEffects = { showIconEffectSheet = true },
@@ -1312,6 +1333,7 @@ fun AABrowseApp(
                                 canReopenClosedTab = canReopenClosedTab,
                                 onSelectTab = { viewModel.selectTab(it) },
                                 onCloseTab = { viewModel.closeTab(it) },
+                                onMoveTab = viewModel::moveTab,
                                 onReopenClosedTab = { viewModel.reopenLastClosedTab() },
                                 onNewTab = { incognito ->
                                     viewModel.openUrlInNewTab(HOME_URL, incognito = incognito)

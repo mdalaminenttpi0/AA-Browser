@@ -116,6 +116,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.R
+import com.example.browser.BijoyUnicodeConverter
 import com.example.browser.DocumentSearchHelper
 import com.example.browser.HtmlConsoleEntry
 import com.example.browser.HtmlConsoleLevel
@@ -936,6 +937,7 @@ private fun HtmlWebViewPane(
     val latestOnConsoleEntry by rememberUpdatedState(onConsoleEntry)
     val latestOnOpenExternalLink by rememberUpdatedState(onOpenExternalLink)
     val latestOnFindMatchesUpdated by rememberUpdatedState(onFindMatchesUpdated)
+    val latestJsEnabled by rememberUpdatedState(jsEnabled)
     val latestOnWebViewAvailable by rememberUpdatedState(onWebViewAvailable)
 
     val webView = remember(context) {
@@ -963,6 +965,12 @@ private fun HtmlWebViewPane(
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             }
             webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    if (latestJsEnabled) {
+                        view?.evaluateJavascript(BijoyUnicodeConverter.BIJOY_WEB_DOM_CONVERTER_JS, null)
+                    }
+                }
+
                 override fun shouldOverrideUrlLoading(
                     view: WebView?,
                     request: WebResourceRequest?

@@ -960,4 +960,252 @@ class BrowserLogicTest {
         )
         assertEquals(1.0, scaleFor2s, 0.001)
     }
+
+    @Test
+    fun tabAndShortcutReordering_moveItemAndMoveTabMoveElementsCleanly() {
+        val moved = com.example.browser.moveItemInList(listOf("A", "B", "C", "D"), 0, 2)
+        assertEquals(listOf("B", "C", "A", "D"), moved)
+
+        val tabs = listOf(
+            com.example.browser.BrowserTab(id = "t1", url = "https://one.test"),
+            com.example.browser.BrowserTab(id = "t2", url = "https://two.test"),
+            com.example.browser.BrowserTab(id = "t3", url = "https://three.test")
+        )
+        val reordered = com.example.browser.moveTabInList(tabs, tabId = "t3", targetIndex = 0)
+        assertEquals(listOf("t3", "t1", "t2"), reordered.map { it.id })
+
+        val unchanged = com.example.browser.moveTabInList(tabs, tabId = "missing", targetIndex = 1)
+        assertEquals(listOf("t1", "t2", "t3"), unchanged.map { it.id })
+    }
+
+    @Test
+    fun dohTunnelProxy_parsesConnectAndRewritesHttpProxyRequests() {
+        val httpsTarget = com.example.browser.DohTunnelProxy.parseConnectTarget("CONNECT mlwbd.study:443 HTTP/1.1")
+        assertNotNull(httpsTarget)
+        assertEquals("mlwbd.study", httpsTarget!!.host)
+        assertEquals(443, httpsTarget.port)
+
+        val ipv6Target = com.example.browser.DohTunnelProxy.parseConnectTarget("CONNECT [2606:4700::1]:8443 HTTP/1.1")
+        assertNotNull(ipv6Target)
+        assertEquals("2606:4700::1", ipv6Target!!.host)
+        assertEquals(8443, ipv6Target.port)
+
+        assertNull(com.example.browser.DohTunnelProxy.parseConnectTarget("GET / HTTP/1.1"))
+
+        val rewritten = com.example.browser.DohTunnelProxy.rewriteAbsoluteHttpRequestLine(
+            "GET http://example.org:8080/movies/view?id=9 HTTP/1.1"
+        )
+        assertNotNull(rewritten)
+        assertEquals("example.org", rewritten!!.host)
+        assertEquals(8080, rewritten.port)
+        assertEquals("GET /movies/view?id=9 HTTP/1.1", rewritten.rewrittenRequestLine)
+
+        assertEquals(com.example.data.prefs.DnsProvider.CLOUDFLARE, BrowserSettings().dnsProvider)
+    }
+
+    @Test
+    fun documentZoomHelper_supportsOver500PercentClampingPinchFocalPointAndOverflowPan() {
+        val helper = com.example.browser.DocumentZoomHelper
+        assertTrue(com.example.browser.MAX_DOCUMENT_ZOOM >= 5.0f)
+        assertEquals(6.0f, com.example.browser.MAX_DOCUMENT_ZOOM, 0.001f)
+        assertTrue(com.example.browser.DOCUMENT_ZOOM_PRESETS.any { it >= 5.0f })
+
+        assertEquals(0.75f, helper.clampDocumentZoom(0.1f), 0.001f)
+        assertEquals(6.0f, helper.clampDocumentZoom(8.5f), 0.001f)
+        assertEquals(1.0f, helper.clampDocumentZoom(Float.NaN), 0.001f)
+
+        // Button stepping reaches 500% and 600%
+        var scale = 1.0f
+        repeat(15) { scale = helper.stepDocumentZoom(scale, zoomIn = true) }
+        assertEquals(6.0f, scale, 0.001f)
+        assertEquals(5.5f, helper.stepDocumentZoom(6.0f, zoomIn = false), 0.001f)
+
+        // Double-tap toggles 100% <-> 250%
+        assertEquals(2.5f, helper.computeDoubleTapTargetZoom(1.0f), 0.001f)
+        assertEquals(1.0f, helper.computeDoubleTapTargetZoom(5.0f), 0.001f)
+
+        // Pinching around top-left quadrant keeps focal point anchored while clamping within bounds
+        val zoomed = helper.applyPinchZoomUpdate(
+            current = com.example.browser.ZoomTransformState(scale = 1.0f, offsetX = 0f, offsetY = 0f),
+            zoomChange = 5.5f,
+            panChangeX = 0f,
+            panChangeY = 0f,
+            centroidX = 250f,
+            centroidY = 500f,
+            viewportWidth = 1000f,
+            viewportHeight = 2000f
+        )
+        assertEquals(5.5f, zoomed.scale, 0.001f)
+        assertEquals(1125f, zoomed.offsetX, 0.5f)
+        assertEquals(2250f, zoomed.offsetY, 0.5f)
+
+        // Overflow pan forwards excess drag once edge of viewport is reached
+        val maxPanX = helper.computeMaxPan(scale = 5.0f, viewportSize = 1000f)
+        assertEquals(2000f, maxPanX, 0.001f)
+        val overflow = helper.applyPanWithOverflow(
+            current = com.example.browser.ZoomTransformState(scale = 5.0f, offsetX = -1980f, offsetY = 0f),
+            deltaX = -70f,
+            deltaY = 25f,
+            viewportWidth = 1000f,
+            viewportHeight = 2000f
+        )
+        assertEquals(-2000f, overflow.state.offsetX, 0.001f)
+        assertEquals(25f, overflow.state.offsetY, 0.001f)
+        assertEquals(-50f, overflow.overflowX, 0.001f)
+        assertEquals(0f, overflow.overflowY, 0.001f)
+    }
+
+    @Test
+    fun bijoyConverter_detectsFontsAndConvertsBijoyAnsiToNormalizedUnicode() {
+        val conv = com.example.browser.BijoyUnicodeConverter
+
+        assertTrue(conv.isBijoyFontName("SutonnyMJ"))
+        assertTrue(conv.isBijoyFontName("SutonnyOMJ"))
+        assertTrue(conv.isBijoyFontName("TonnyBanglaMJ"))
+        assertTrue(conv.isBijoyFontName("Bijoy Classic"))
+        assertFalse(conv.isBijoyFontName("Noto Sans Bengali"))
+        assertFalse(conv.isBijoyFontName("Nikosh"))
+        assertFalse(conv.isBijoyFontName("SolaimanLipi"))
+        assertFalse(conv.isBijoyFontName("Arial"))
+
+        assertEquals("আমার সোনার বাংলা", conv.convertToUnicode("Avgvi \u2020mvbvi evsjv"))
+        assertEquals("বাংলাদেশ", conv.convertToUnicode("evsjv\u2021`k"))
+        assertEquals("প্রতিষ্ঠান", conv.convertToUnicode("c\u00D6wZ\u00F4vb"))
+        assertEquals("সম্পত্তি", conv.convertToUnicode("m\u00A4\u00FAw\u00CB"))
+        assertEquals("শিক্ষা", conv.convertToUnicode("wk\u00FFv"))
+        assertEquals("কর্মকর্তা", conv.convertToUnicode("Kg\u00A9KZ\u00A9v"))
+        assertEquals("স্কুল", conv.convertToUnicode("\u00AF\u2039zj"))
+        assertEquals("নির্ধারিত", conv.convertToUnicode("wba\u00A9vwiZ"))
+        assertEquals("০১২৩৪৫৬৭৮৯", conv.convertToUnicode("0123456789"))
+
+        // C1 control character repair (e.g., raw ISO-8859-1 byte 0x86 = †)
+        assertEquals("দেশ", conv.convertToUnicode("\u0086`k"))
+
+        // Normal English prose must not falsely trigger looksLikeBijoyAnsi
+        assertFalse(conv.looksLikeBijoyAnsi("Hello World! Quarterly report 2026."))
+        assertTrue(conv.looksLikeBijoyAnsi("Avgvi \u2020mvbvi evsjv"))
+    }
+
+    @Test
+    fun bijoyDocumentParsers_convertDocxRtfXlsxAndPptxWithBijoyFonts() {
+        // 1. DOCX mixing SutonnyMJ and Calibri runs
+        val docXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:body>
+                <w:p>
+                  <w:r>
+                    <w:rPr><w:rFonts w:ascii="SutonnyMJ" w:hAnsi="SutonnyMJ"/></w:rPr>
+                    <w:t>Avgvi †mvbvi evsjv</w:t>
+                  </w:r>
+                  <w:r>
+                    <w:rPr><w:rFonts w:ascii="Calibri"/></w:rPr>
+                    <w:t> - English</w:t>
+                  </w:r>
+                </w:p>
+              </w:body>
+            </w:document>
+        """.trimIndent().toByteArray()
+        val docxBytes = java.io.ByteArrayOutputStream().apply {
+            java.util.zip.ZipOutputStream(this).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("word/document.xml"))
+                zos.write(docXml)
+                zos.closeEntry()
+            }
+        }.toByteArray()
+        val wordDoc = com.example.browser.DocumentParser.parseDocxStream(
+            "bijoy.docx",
+            java.io.ByteArrayInputStream(docxBytes)
+        )
+        val para = wordDoc.blocks.single() as com.example.browser.WordBlock.RichParagraph
+        assertEquals("আমার সোনার বাংলা - English", para.plainText)
+        assertEquals(
+            1,
+            com.example.browser.DocumentSearchHelper.findWordMatches(wordDoc.blocks, "সোনার").size
+        )
+
+        // 2. RTF with SutonnyMJ font table + CP1252 \'86 escape
+        val rtfBytes = """{\rtf1\ansi{\fonttbl{\f0 SutonnyMJ;}{\f1 Arial;}}\f0 evsjv\'87`k \f1 OK\par}""".toByteArray()
+        val rtfDoc = com.example.browser.DocxRichParser.parseRtfDocument("bijoy.rtf", rtfBytes)
+        val rtfPara = rtfDoc.blocks.single() as com.example.browser.WordBlock.RichParagraph
+        assertEquals("বাংলাদেশ OK", rtfPara.plainText)
+
+        // 3. XLSX with SutonnyMJ style in xl/styles.xml
+        val stylesXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+              <fonts count="2">
+                <font><name val="Calibri"/></font>
+                <font><name val="SutonnyMJ"/></font>
+              </fonts>
+              <cellXfs count="2">
+                <xf fontId="0"/>
+                <xf fontId="1"/>
+              </cellXfs>
+            </styleSheet>
+        """.trimIndent().toByteArray()
+        val sharedStringsXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+              <si><t>wkÿv</t></si>
+              <si><t>Total</t></si>
+            </sst>
+        """.trimIndent().toByteArray()
+        val sheetXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+              <sheetData>
+                <row r="1">
+                  <c r="A1" t="s" s="1"><v>0</v></c>
+                  <c r="B1" t="s" s="0"><v>1</v></c>
+                </row>
+              </sheetData>
+            </worksheet>
+        """.trimIndent().toByteArray()
+        val xlsxBytes = java.io.ByteArrayOutputStream().apply {
+            java.util.zip.ZipOutputStream(this).use { zos ->
+                listOf(
+                    "xl/styles.xml" to stylesXml,
+                    "xl/sharedStrings.xml" to sharedStringsXml,
+                    "xl/worksheets/sheet1.xml" to sheetXml
+                ).forEach { (name, data) ->
+                    zos.putNextEntry(java.util.zip.ZipEntry(name))
+                    zos.write(data)
+                    zos.closeEntry()
+                }
+            }
+        }.toByteArray()
+        val excelDoc = com.example.browser.DocumentParser.parseXlsxStream(
+            "bijoy.xlsx",
+            java.io.ByteArrayInputStream(xlsxBytes)
+        )
+        assertEquals(listOf("শিক্ষা", "Total"), excelDoc.sheets.single().rows.single())
+
+        // 4. PPTX with SutonnyMJ run font
+        val slideXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <p:cSld><p:spTree><p:sp>
+                <p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+                <p:txBody>
+                  <a:p><a:r><a:rPr><a:latin typeface="SutonnyMJ"/></a:rPr><a:t>evsjv‡`k</a:t></a:r></a:p>
+                  <a:p><a:r><a:rPr><a:latin typeface="SutonnyMJ"/></a:rPr><a:t>Kg©KZ©v</a:t></a:r></a:p>
+                </p:txBody>
+              </p:sp></p:spTree></p:cSld>
+            </p:sld>
+        """.trimIndent().toByteArray()
+        val pptxBytes = java.io.ByteArrayOutputStream().apply {
+            java.util.zip.ZipOutputStream(this).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("ppt/slides/slide1.xml"))
+                zos.write(slideXml)
+                zos.closeEntry()
+            }
+        }.toByteArray()
+        val pptDoc = com.example.browser.DocumentParser.parsePptxStream(
+            "bijoy.pptx",
+            java.io.ByteArrayInputStream(pptxBytes)
+        )
+        assertEquals("বাংলাদেশ", pptDoc.slides.single().title)
+        assertEquals(listOf("কর্মকর্তা"), pptDoc.slides.single().bullets)
+    }
 }

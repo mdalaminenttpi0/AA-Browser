@@ -4,12 +4,11 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -33,7 +32,6 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CreateNewFolder
-import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -45,20 +43,31 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
+import com.example.browser.moveItemInList
 import com.example.data.local.ShortcutEntity
 import com.example.data.prefs.BrowserSettings
 import com.example.ui.components.AABrowseBrandMark
@@ -87,6 +96,7 @@ fun NewTabHomePage(
     onCreateFolder: (title: String, colorArgb: Long) -> Unit,
     onUpdateShortcut: (item: ShortcutEntity, title: String, url: String, parentFolderId: Long?, colorArgb: Long) -> Unit,
     onMoveShortcutOrder: (itemId: Long, delta: Int) -> Unit,
+    onReorderTopLevelShortcuts: (List<Long>) -> Unit = {},
     onDeleteShortcut: (Long) -> Unit,
     onResetSpeedDials: () -> Unit,
     onOpenIconEffects: () -> Unit = {},
@@ -105,6 +115,18 @@ fun NewTabHomePage(
     val topLevelItems = remember(shortcuts) {
         shortcuts.filter { it.parentFolderId == null }
     }
+    var localTopLevelItems by remember { mutableStateOf(topLevelItems) }
+    var draggingShortcutId by remember { mutableStateOf<Long?>(null) }
+    var dragPointerRoot by remember { mutableStateOf(Offset.Zero) }
+    val cellBounds = remember { mutableStateMapOf<Long, Rect>() }
+    val latestOnReorder by rememberUpdatedState(onReorderTopLevelShortcuts)
+
+    LaunchedEffect(topLevelItems, draggingShortcutId) {
+        if (draggingShortcutId == null) {
+            localTopLevelItems = topLevelItems
+        }
+    }
+
     val foldersList = remember(shortcuts) {
         shortcuts.filter { it.isFolder }
     }
@@ -146,8 +168,8 @@ fun NewTabHomePage(
             )
         }
 
-        val gridSlots: List<DialGridSlot> = remember(topLevelItems) {
-            topLevelItems.map { DialGridSlot.Entry(it) } + DialGridSlot.AddButton
+        val gridSlots: List<DialGridSlot> = remember(localTopLevelItems) {
+            localTopLevelItems.map { DialGridSlot.Entry(it) } + DialGridSlot.AddButton
         }
         val rows = remember(gridSlots, columns) {
             gridSlots.chunked(columns)
@@ -164,6 +186,7 @@ fun NewTabHomePage(
         ) {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
+                userScrollEnabled = draggingShortcutId == null,
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
@@ -269,48 +292,59 @@ fun NewTabHomePage(
                                 extrudeDp = 3.5.dp
                             )
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            TextButton(
-                                onClick = {
-                                    addDialogInitialFolderId = null
-                                    addDialogInitialCreateFolder = false
-                                    editingTarget = null
-                                    showAddDialog = true
-                                }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Icon(Icons.Rounded.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
-                                Text(" Site", color = Color.White, fontSize = 12.sp)
-                            }
-                            TextButton(
-                                onClick = {
-                                    addDialogInitialFolderId = null
-                                    addDialogInitialCreateFolder = true
-                                    editingTarget = null
-                                    showAddDialog = true
+                                TextButton(
+                                    onClick = {
+                                        addDialogInitialFolderId = null
+                                        addDialogInitialCreateFolder = false
+                                        editingTarget = null
+                                        showAddDialog = true
+                                    }
+                                ) {
+                                    Icon(Icons.Rounded.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                    Text(" Site", color = Color.White, fontSize = 12.sp)
                                 }
-                            ) {
-                                Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
-                                Text(" Folder", color = Color.White, fontSize = 12.sp)
+                                TextButton(
+                                    onClick = {
+                                        addDialogInitialFolderId = null
+                                        addDialogInitialCreateFolder = true
+                                        editingTarget = null
+                                        showAddDialog = true
+                                    }
+                                ) {
+                                    Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                    Text(" Folder", color = Color.White, fontSize = 12.sp)
+                                }
+                                TextButton(onClick = onResetSpeedDials) {
+                                    Icon(Icons.Rounded.Refresh, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                    Text(" Reset", color = Color.White, fontSize = 12.sp)
+                                }
+                                TextButton(onClick = { editMode = false }) {
+                                    Text("Done", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                }
                             }
-                            TextButton(onClick = onResetSpeedDials) {
-                                Icon(Icons.Rounded.Refresh, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
-                                Text(" Reset", color = Color.White, fontSize = 12.sp)
-                            }
-                            TextButton(onClick = { editMode = false }) {
-                                Text("Done", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                            }
+                            Text(
+                                text = "Drag any icon to move it • Tap an icon to edit or move",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White.copy(alpha = 0.78f),
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
                         }
                     }
                 }
             }
 
-            // Speed Dial Circular Grid (matching screenshot)
+            // Speed Dial Circular Grid with direct drag-to-reorder
             items(rows) { rowSlots ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -363,27 +397,94 @@ fun NewTabHomePage(
                                 } else {
                                     emptyList()
                                 }
+                                val isDraggingThis = draggingShortcutId == entity.id
+                                val myRect = cellBounds[entity.id]
+                                val visualDelta = if (isDraggingThis && myRect != null) {
+                                    dragPointerRoot - myRect.center
+                                } else {
+                                    Offset.Zero
+                                }
+
+                                fun startDrag(localOffset: Offset) {
+                                    val rect = cellBounds[entity.id] ?: return
+                                    draggingShortcutId = entity.id
+                                    dragPointerRoot = rect.topLeft + localOffset
+                                }
+
+                                fun moveDrag(delta: Offset) {
+                                    if (draggingShortcutId != entity.id) return
+                                    dragPointerRoot += delta
+                                    val hitEntry = cellBounds.entries.firstOrNull { (otherId, otherRect) ->
+                                        otherId != entity.id && otherRect.contains(dragPointerRoot)
+                                    } ?: return
+                                    val currentList = localTopLevelItems
+                                    val fromIdx = currentList.indexOfFirst { it.id == entity.id }
+                                    val toIdx = currentList.indexOfFirst { it.id == hitEntry.key }
+                                    if (fromIdx != -1 && toIdx != -1 && fromIdx != toIdx) {
+                                        localTopLevelItems = moveItemInList(currentList, fromIdx, toIdx)
+                                    }
+                                }
+
+                                fun finishDrag() {
+                                    if (draggingShortcutId == entity.id) {
+                                        val finalIds = localTopLevelItems.map { it.id }
+                                        draggingShortcutId = null
+                                        dragPointerRoot = Offset.Zero
+                                        latestOnReorder(finalIds)
+                                    }
+                                }
 
                                 Box(
                                     modifier = Modifier
                                         .weight(1f)
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .combinedClickable(
-                                            onClick = {
-                                                if (editMode) {
-                                                    editingTarget = entity
-                                                    showAddDialog = true
-                                                } else if (entity.isFolder) {
-                                                    openedFolderId = entity.id
-                                                } else {
-                                                    onOpenUrl(entity.url)
+                                        .zIndex(if (isDraggingThis) 10f else 0f)
+                                        .graphicsLayer {
+                                            translationX = visualDelta.x
+                                            translationY = visualDelta.y
+                                            scaleX = if (isDraggingThis) 1.12f else 1f
+                                            scaleY = if (isDraggingThis) 1.12f else 1f
+                                        }
+                                        .onGloballyPositioned { coords ->
+                                            cellBounds[entity.id] = coords.boundsInRoot()
+                                        }
+                                        .then(
+                                            if (editMode) {
+                                                Modifier.pointerInput(entity.id, editMode) {
+                                                    detectDragGestures(
+                                                        onDragStart = { start -> startDrag(start) },
+                                                        onDrag = { change, amount ->
+                                                            change.consume()
+                                                            moveDrag(amount)
+                                                        },
+                                                        onDragEnd = { finishDrag() },
+                                                        onDragCancel = { finishDrag() }
+                                                    )
                                                 }
-                                            },
-                                            onLongClick = {
-                                                editingTarget = entity
-                                                showAddDialog = true
+                                            } else {
+                                                Modifier.pointerInput(entity.id, editMode) {
+                                                    detectDragGesturesAfterLongPress(
+                                                        onDragStart = { start -> startDrag(start) },
+                                                        onDrag = { change, amount ->
+                                                            change.consume()
+                                                            moveDrag(amount)
+                                                        },
+                                                        onDragEnd = { finishDrag() },
+                                                        onDragCancel = { finishDrag() }
+                                                    )
+                                                }
                                             }
                                         )
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable {
+                                            if (editMode) {
+                                                editingTarget = entity
+                                                showAddDialog = true
+                                            } else if (entity.isFolder) {
+                                                openedFolderId = entity.id
+                                            } else {
+                                                onOpenUrl(entity.url)
+                                            }
+                                        }
                                         .padding(vertical = 4.dp)
                                         .testTag("speed_dial_${entity.id}")
                                 ) {
@@ -405,18 +506,23 @@ fun NewTabHomePage(
                                                     modifier = Modifier
                                                         .offset(x = 4.dp, y = (-4).dp)
                                                         .minimumInteractiveComponentSize()
-                                                        .size(20.dp)
-                                                        .clip(CircleShape)
-                                                        .background(MaterialTheme.colorScheme.error)
                                                         .clickable { onDeleteShortcut(entity.id) },
                                                     contentAlignment = Alignment.Center
                                                 ) {
-                                                    Icon(
-                                                        imageVector = Icons.Rounded.Close,
-                                                        contentDescription = "Remove ${entity.title}",
-                                                        tint = Color.White,
-                                                        modifier = Modifier.size(12.dp)
-                                                    )
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(20.dp)
+                                                            .clip(CircleShape)
+                                                            .background(MaterialTheme.colorScheme.error),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Close,
+                                                            contentDescription = "Remove ${entity.title}",
+                                                            tint = Color.White,
+                                                            modifier = Modifier.size(12.dp)
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }

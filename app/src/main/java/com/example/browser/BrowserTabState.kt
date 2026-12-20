@@ -329,3 +329,20 @@ fun computeVisibleTabStrip(
         overflowCount = tabs.size - maxVisibleTabs
     )
 }
+
+fun <T> moveItemInList(items: List<T>, fromIndex: Int, toIndex: Int): List<T> {
+    if (items.size <= 1) return items
+    if (fromIndex !in items.indices) return items
+    val clampedTarget = toIndex.coerceIn(0, items.lastIndex)
+    if (fromIndex == clampedTarget) return items
+    val mutable = items.toMutableList()
+    val moved = mutable.removeAt(fromIndex)
+    mutable.add(clampedTarget, moved)
+    return mutable
+}
+
+fun moveTabInList(tabs: List<BrowserTab>, tabId: String, targetIndex: Int): List<BrowserTab> {
+    val fromIndex = tabs.indexOfFirst { it.id == tabId }
+    if (fromIndex == -1) return tabs
+    return moveItemInList(tabs, fromIndex, targetIndex)
+}

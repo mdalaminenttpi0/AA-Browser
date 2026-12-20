@@ -4,6 +4,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,14 +22,17 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.OpenWith
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Search
@@ -50,19 +55,28 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import com.example.R
 import com.example.browser.BrowserTab
 import com.example.browser.HOME_URL
@@ -83,6 +97,7 @@ fun TabSwitcherScreen(
     canReopenClosedTab: Boolean,
     onSelectTab: (String) -> Unit,
     onCloseTab: (String) -> Unit,
+    onMoveTab: (tabId: String, targetIndex: Int) -> Unit = { _, _ -> },
     onReopenClosedTab: () -> Unit,
     onNewTab: (incognito: Boolean) -> Unit,
     onCloseAllTabs: (incognitoOnly: Boolean) -> Unit,
@@ -92,6 +107,7 @@ fun TabSwitcherScreen(
 
     var filter by remember { mutableStateOf(TabFilter.ALL) }
     var searchQuery by remember { mutableStateOf("") }
+    var reorderMode by remember { mutableStateOf(false) }
     val semantic = LocalBrowserColors.current
 
     val displayedTabs = remember(tabs, filter, searchQuery) {
@@ -107,6 +123,13 @@ fun TabSwitcherScreen(
                 it.url.contains(clean, ignoreCase = true)
         }
     }
+
+    val cellBounds = remember { mutableStateMapOf<String, Rect>() }
+    var draggingTabId by remember { mutableStateOf<String?>(null) }
+    var dragPointerRoot by remember { mutableStateOf(Offset.Zero) }
+    val latestTabs by rememberUpdatedState(tabs)
+    val latestOnMoveTab by rememberUpdatedState(onMoveTab)
+    val canDragReorder = searchQuery.isBlank() && tabs.size > 1
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -134,6 +157,18 @@ fun TabSwitcherScreen(
                     )
                 },
                 actions = {
+                    if (tabs.size > 1) {
+                        IconButton(
+                            onClick = { reorderMode = !reorderMode },
+                            modifier = Modifier.testTag("tabs_reorder_toggle_button")
+                        ) {
+                            Icon(
+                                imageVector = if (reorderMode) Icons.Rounded.Check else Icons.Rounded.OpenWith,
+                                contentDescription = if (reorderMode) "Done reordering tabs" else "Reorder tabs",
+                                tint = if (reorderMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
                     if (canReopenClosedTab) {
                         IconButton(
                             onClick = onReopenClosedTab,
@@ -264,6 +299,15 @@ fun TabSwitcherScreen(
                 }
             }
 
+            if (reorderMode && canDragReorder) {
+                Text(
+                    text = "Drag any tab or use arrows to move it",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
+                )
+            }
+
             if (displayedTabs.isEmpty()) {
                 Box(
                     modifier = Modifier.fillMaxSize(),
@@ -297,14 +341,96 @@ fun TabSwitcherScreen(
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    userScrollEnabled = draggingTabId == null,
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    items(displayedTabs, key = { it.id }) { tab ->
+                    itemsIndexed(displayedTabs, key = { _, t -> t.id }) { _, tab ->
+                        val isDraggingThis = draggingTabId == tab.id
+                        val myRect = cellBounds[tab.id]
+                        val visualDelta = if (isDraggingThis && myRect != null) {
+                            dragPointerRoot - myRect.center
+                        } else {
+                            Offset.Zero
+                        }
+                        val fullListIdx = tabs.indexOfFirst { it.id == tab.id }
+
+                        fun handleDragStart(localOffset: Offset) {
+                            val rect = cellBounds[tab.id] ?: return
+                            draggingTabId = tab.id
+                            dragPointerRoot = rect.topLeft + localOffset
+                        }
+
+                        fun handleDragDelta(delta: Offset) {
+                            if (draggingTabId != tab.id) return
+                            dragPointerRoot += delta
+                            val hitEntry = cellBounds.entries.firstOrNull { (otherId, otherRect) ->
+                                otherId != tab.id && otherRect.contains(dragPointerRoot)
+                            } ?: return
+                            val targetIdx = latestTabs.indexOfFirst { it.id == hitEntry.key }
+                            if (targetIdx != -1) {
+                                latestOnMoveTab(tab.id, targetIdx)
+                            }
+                        }
+
+                        fun handleDragEnd() {
+                            draggingTabId = null
+                            dragPointerRoot = Offset.Zero
+                        }
+
                         TabGridCard(
                             tab = tab,
                             isActive = tab.id == activeTabId,
+                            reorderMode = reorderMode && canDragReorder,
+                            canMoveEarlier = fullListIdx > 0,
+                            canMoveLater = fullListIdx in 0 until tabs.lastIndex,
+                            onMoveEarlier = {
+                                if (fullListIdx > 0) onMoveTab(tab.id, fullListIdx - 1)
+                            },
+                            onMoveLater = {
+                                if (fullListIdx in 0 until tabs.lastIndex) onMoveTab(tab.id, fullListIdx + 1)
+                            },
                             onSelect = { onSelectTab(tab.id) },
-                            onClose = { onCloseTab(tab.id) }
+                            onClose = { onCloseTab(tab.id) },
+                            modifier = Modifier
+                                .zIndex(if (isDraggingThis) 10f else 0f)
+                                .graphicsLayer {
+                                    translationX = visualDelta.x
+                                    translationY = visualDelta.y
+                                    scaleX = if (isDraggingThis) 1.05f else 1f
+                                    scaleY = if (isDraggingThis) 1.05f else 1f
+                                }
+                                .onGloballyPositioned { coords ->
+                                    cellBounds[tab.id] = coords.boundsInRoot()
+                                }
+                                .then(
+                                    if (!canDragReorder) {
+                                        Modifier
+                                    } else if (reorderMode) {
+                                        Modifier.pointerInput(tab.id, reorderMode) {
+                                            detectDragGestures(
+                                                onDragStart = { start -> handleDragStart(start) },
+                                                onDrag = { change, amount ->
+                                                    change.consume()
+                                                    handleDragDelta(amount)
+                                                },
+                                                onDragEnd = { handleDragEnd() },
+                                                onDragCancel = { handleDragEnd() }
+                                            )
+                                        }
+                                    } else {
+                                        Modifier.pointerInput(tab.id, reorderMode) {
+                                            detectDragGesturesAfterLongPress(
+                                                onDragStart = { start -> handleDragStart(start) },
+                                                onDrag = { change, amount ->
+                                                    change.consume()
+                                                    handleDragDelta(amount)
+                                                },
+                                                onDragEnd = { handleDragEnd() },
+                                                onDragCancel = { handleDragEnd() }
+                                            )
+                                        }
+                                    }
+                                )
                         )
                     }
                 }
@@ -317,8 +443,14 @@ fun TabSwitcherScreen(
 private fun TabGridCard(
     tab: BrowserTab,
     isActive: Boolean,
+    reorderMode: Boolean,
+    canMoveEarlier: Boolean,
+    canMoveLater: Boolean,
+    onMoveEarlier: () -> Unit,
+    onMoveLater: () -> Unit,
     onSelect: () -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val semantic = LocalBrowserColors.current
     val cardColor = if (tab.isIncognito) {
@@ -332,9 +464,9 @@ private fun TabGridCard(
         onClick = onSelect,
         shape = RoundedCornerShape(semantic.cardCornerDp.dp),
         color = Color.Transparent,
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .height(152.dp)
+            .height(if (reorderMode) 172.dp else 152.dp)
             .threeDSurface(
                 cornerRadius = semantic.cardCornerDp.dp,
                 baseColor = cardColor,
@@ -485,6 +617,37 @@ private fun TabGridCard(
                                     color = semantic.shieldGreen
                                 )
                             }
+                        }
+                    }
+                }
+
+                if (reorderMode) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(
+                            onClick = onMoveEarlier,
+                            enabled = canMoveEarlier,
+                            modifier = Modifier.testTag("move_tab_left_${tab.id}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "Move tab earlier",
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = onMoveLater,
+                            enabled = canMoveLater,
+                            modifier = Modifier.testTag("move_tab_right_${tab.id}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                                contentDescription = "Move tab later",
+                                modifier = Modifier.size(18.dp)
+                            )
                         }
                     }
                 }

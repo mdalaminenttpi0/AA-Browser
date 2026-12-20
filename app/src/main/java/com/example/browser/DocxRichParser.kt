@@ -132,11 +132,12 @@ internal object DocxRichParser {
         var highlightArgb: Long? = null,
         var verticalAlign: WordVerticalAlign? = null,
         var isMonospace: Boolean? = null,
-        var isSerif: Boolean? = null
+        var isSerif: Boolean? = null,
+        var isBijoyFont: Boolean? = null
     ) {
         fun copy(): RunStyleProps = RunStyleProps(
             bold, italic, underline, strike, caps, fontSizeSp,
-            colorArgb, highlightArgb, verticalAlign, isMonospace, isSerif
+            colorArgb, highlightArgb, verticalAlign, isMonospace, isSerif, isBijoyFont
         )
 
         fun overlayFrom(child: RunStyleProps) {
@@ -151,6 +152,7 @@ internal object DocxRichParser {
             child.verticalAlign?.let { verticalAlign = it }
             child.isMonospace?.let { isMonospace = it }
             child.isSerif?.let { isSerif = it }
+            child.isBijoyFont?.let { isBijoyFont = it }
         }
     }
 
@@ -860,7 +862,11 @@ internal object DocxRichParser {
             effective.overlayFrom(runProps)
 
             var rawText = runTextBuf.toString()
-            if (effective.caps == true) {
+            val shouldConvertBijoy = effective.isBijoyFont == true ||
+                (effective.isBijoyFont == null && BijoyUnicodeConverter.looksLikeBijoyAnsi(rawText))
+            if (shouldConvertBijoy) {
+                rawText = BijoyUnicodeConverter.convertToUnicode(rawText)
+            } else if (effective.caps == true) {
                 rawText = rawText.uppercase(Locale.getDefault())
             }
 
@@ -1391,10 +1397,16 @@ internal object DocxRichParser {
                 }
             }
             "rFonts" -> {
-                val font = (parser.attr("ascii") ?: parser.attr("hAnsi") ?: parser.attr("cs")).orEmpty().lowercase(Locale.US)
+                val fontRaw = (parser.attr("ascii")
+                    ?: parser.attr("hAnsi")
+                    ?: parser.attr("cs")
+                    ?: parser.attr("eastAsia")).orEmpty()
+                val font = fontRaw.lowercase(Locale.US)
                 if (font.isNotBlank()) {
-                    target.isMonospace = font.contains("mono") || font.contains("courier") || font.contains("consolas")
-                    target.isSerif = !target.isMonospace!! && (font.contains("times") || font.contains("georgia") || font.contains("garamond") || font.contains("cambria") || font.contains("serif"))
+                    val bijoy = BijoyUnicodeConverter.isBijoyFontName(fontRaw)
+                    target.isBijoyFont = bijoy
+                    target.isMonospace = !bijoy && (font.contains("mono") || font.contains("courier") || font.contains("consolas"))
+                    target.isSerif = !bijoy && !(target.isMonospace ?: false) && (font.contains("times") || font.contains("georgia") || font.contains("garamond") || font.contains("cambria") || font.contains("serif"))
                 }
             }
         }
@@ -1538,22 +1550,41 @@ internal object DocxRichParser {
             var strike: Boolean = false,
             var align: WordTextAlign = WordTextAlign.START,
             var fontSizeSp: Float? = null,
+            var fontIndex: Int? = null,
+            var inFontTable: Boolean = false,
             var skipGroup: Boolean = false,
             var ucSkip: Int = 1
         ) {
             fun clone() = copy()
         }
 
+        val bijoyFontIds = hashSetOf<Int>()
+        val fontNameBuf = StringBuilder()
+        var currentTableFontId: Int? = null
+
         val stack = ArrayDeque<RtfState>()
         var state = RtfState()
         var currentRuns = mutableListOf<WordRun>()
         val textBuf = StringBuilder()
 
+        fun registerPendingTableFont() {
+            val fid = currentTableFontId
+            val name = fontNameBuf.toString().trim().trimEnd(';').trim()
+            if (fid != null && name.isNotEmpty() && BijoyUnicodeConverter.isBijoyFontName(name)) {
+                bijoyFontIds.add(fid)
+            }
+            fontNameBuf.clear()
+        }
+
         fun flushRtfRun() {
             if (textBuf.isEmpty()) return
+            val raw = textBuf.toString()
+            val isBijoy = (state.fontIndex != null && state.fontIndex in bijoyFontIds) ||
+                BijoyUnicodeConverter.looksLikeBijoyAnsi(raw)
+            val text = if (isBijoy) BijoyUnicodeConverter.convertToUnicode(raw) else raw
             currentRuns.add(
                 WordRun(
-                    text = textBuf.toString(),
+                    text = text,
                     isBold = state.bold,
                     isItalic = state.italic,
                     isUnderline = state.underline,
@@ -1579,9 +1610,9 @@ internal object DocxRichParser {
         }
 
         val skippableDestinations = setOf(
-            "fonttbl", "colortbl", "stylesheet", "info", "pict", "object",
+            "colortbl", "stylesheet", "info", "pict", "object",
             "header", "footer", "headerl", "headerr", "headerf", "footerl", "footerr", "footerf",
-            "themedata", "colorschememapping", "latentstyles", "datastore", "xmlnstbl"
+            "themedata", "colorschememapping", "latentstyles", "datastore", "xmlnstbl", "panose", "falt"
         )
 
         var i = 0
@@ -1595,7 +1626,12 @@ internal object DocxRichParser {
                     i++
                 }
                 '}' -> {
-                    flushRtfRun()
+                    if (state.inFontTable) {
+                        registerPendingTableFont()
+                        currentTableFontId = null
+                    } else {
+                        flushRtfRun()
+                    }
                     if (stack.isNotEmpty()) {
                         state = stack.removeLast()
                     }
@@ -1606,17 +1642,19 @@ internal object DocxRichParser {
                     val next = rtf[i + 1]
                     when {
                         next == '\\' || next == '{' || next == '}' -> {
-                            if (!state.skipGroup) {
+                            if (state.inFontTable && !state.skipGroup) {
+                                fontNameBuf.append(next)
+                            } else if (!state.skipGroup) {
                                 if (skipFallbackChars > 0) skipFallbackChars-- else textBuf.append(next)
                             }
                             i += 2
                         }
                         next == '~' -> {
-                            if (!state.skipGroup) textBuf.append('\u00A0')
+                            if (!state.skipGroup && !state.inFontTable) textBuf.append('\u00A0')
                             i += 2
                         }
                         next == '-' || next == '_' -> {
-                            if (!state.skipGroup && next == '_') textBuf.append('-')
+                            if (!state.skipGroup && !state.inFontTable && next == '_') textBuf.append('-')
                             i += 2
                         }
                         next == '*' -> {
@@ -1625,8 +1663,12 @@ internal object DocxRichParser {
                         }
                         next == '\'' && i + 3 < rtf.length -> {
                             val hex = rtf.substring(i + 2, i + 4).toIntOrNull(16)
-                            if (!state.skipGroup && hex != null) {
-                                if (skipFallbackChars > 0) skipFallbackChars-- else textBuf.append(hex.toChar())
+                            if (!state.skipGroup && !state.inFontTable && hex != null) {
+                                if (skipFallbackChars > 0) {
+                                    skipFallbackChars--
+                                } else {
+                                    textBuf.append(BijoyUnicodeConverter.decodeCp1252Byte(hex))
+                                }
                             }
                             i += 4
                         }
@@ -1643,12 +1685,25 @@ internal object DocxRichParser {
                             }
                             if (j < rtf.length && rtf[j] == ' ') j++
 
-                            if (word in skippableDestinations) {
+                            if (word == "fonttbl") {
+                                state.inFontTable = true
+                                fontNameBuf.clear()
+                                currentTableFontId = null
+                            } else if (word in skippableDestinations) {
                                 state.skipGroup = true
+                            } else if (state.inFontTable && !state.skipGroup) {
+                                if (word == "f" && param != null) {
+                                    registerPendingTableFont()
+                                    currentTableFontId = param
+                                }
                             } else if (!state.skipGroup) {
                                 when (word) {
                                     "par", "line" -> flushRtfParagraph()
                                     "tab" -> textBuf.append("    ")
+                                    "f" -> if (param != null) {
+                                        flushRtfRun()
+                                        state.fontIndex = param
+                                    }
                                     "b" -> {
                                         flushRtfRun()
                                         state.bold = param != 0
@@ -1700,7 +1755,14 @@ internal object DocxRichParser {
                 }
                 '\r', '\n' -> i++
                 else -> {
-                    if (!state.skipGroup) {
+                    if (state.inFontTable && !state.skipGroup) {
+                        if (ch == ';') {
+                            registerPendingTableFont()
+                            currentTableFontId = null
+                        } else {
+                            fontNameBuf.append(ch)
+                        }
+                    } else if (!state.skipGroup) {
                         if (skipFallbackChars > 0) skipFallbackChars-- else textBuf.append(ch)
                     }
                     i++

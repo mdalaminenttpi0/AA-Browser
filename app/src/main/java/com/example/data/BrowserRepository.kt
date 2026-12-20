@@ -157,6 +157,21 @@ class BrowserRepository(
         shortcutDao.updateAll(updated)
     }
 
+    suspend fun reorderShortcuts(parentFolderId: Long?, orderedIds: List<Long>) {
+        if (orderedIds.isEmpty()) return
+        val all = shortcutDao.getAllOnce()
+        val siblingsById = all.filter { it.parentFolderId == parentFolderId }.associateBy { it.id }
+        if (siblingsById.isEmpty()) return
+        val orderedSet = orderedIds.toHashSet()
+        val reordered = buildList {
+            orderedIds.forEach { id ->
+                siblingsById[id]?.let { add(it) }
+            }
+            siblingsById.values.filterNot { orderedSet.contains(it.id) }.forEach { add(it) }
+        }.mapIndexed { index, entity -> entity.copy(sortOrder = index) }
+        shortcutDao.updateAll(reordered)
+    }
+
     suspend fun seedDefaultSpeedDialsIfEmpty() {
         if (shortcutDao.countOnce() > 0) return
         insertDefaultSpeedDials()

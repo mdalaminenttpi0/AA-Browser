@@ -278,6 +278,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private fun restoreTabs() {
         viewModelScope.launch(Dispatchers.IO) {
             val loadedSettings = prefsRepo.settingsFlow.first()
+            DohTunnelProxy.syncWithWebView(loadedSettings.dnsProvider, loadedSettings.customDnsUrl)
             updateTab(initialBlankTabId) { tab ->
                 if (tab.isHome && !tab.isLoading) {
                     tab.copy(isDesktopMode = loadedSettings.desktopModeDefault)
@@ -485,6 +486,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             _activeTabId.value = tabId
             updateTab(tabId) { it.copy(lastAccessedAt = System.currentTimeMillis()) }
             _destination.value = BrowserDestination.BROWSER
+            persistTabs()
+        }
+    }
+
+    fun moveTab(tabId: String, targetIndex: Int) {
+        val current = _tabs.value
+        val updated = moveTabInList(current, tabId, targetIndex)
+        if (updated !== current && updated != current) {
+            _tabs.value = updated
             persistTabs()
         }
     }
@@ -709,6 +719,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val targetUrl = tab.webError?.failingUrl?.takeIf { it.isNotBlank() } ?: tab.url
         val host = runCatching { Uri.parse(targetUrl).host }.getOrNull() ?: tab.displayHost
         DohHttpTransport.enableFallbackForHost(host)
+        val currentSettings = settings.value
+        DohTunnelProxy.syncWithWebView(
+            if (currentSettings.dnsProvider == DnsProvider.SYSTEM) DnsProvider.CLOUDFLARE else currentSettings.dnsProvider,
+            currentSettings.customDnsUrl
+        )
         updateTab(tabId) {
             it.copy(
                 hasRenderCrash = false,
@@ -893,6 +908,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun moveShortcutOrder(itemId: Long, delta: Int) {
         viewModelScope.launch(Dispatchers.IO) {
             repository.moveShortcutOrder(itemId, delta)
+        }
+    }
+
+    fun reorderTopLevelShortcuts(orderedIds: List<Long>) {
+        if (orderedIds.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.reorderShortcuts(parentFolderId = null, orderedIds = orderedIds)
         }
     }
 
@@ -1830,6 +1852,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun setDnsConfig(provider: DnsProvider, customUrl: String) =
         viewModelScope.launch {
             DohHttpTransport.clearHostCache()
+            DohTunnelProxy.syncWithWebView(provider, customUrl)
             prefsRepo.setDnsConfig(provider, customUrl)
         }
 

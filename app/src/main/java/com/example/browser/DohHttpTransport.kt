@@ -34,8 +34,8 @@ object DohHttpTransport {
 
     private val bootstrapClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(5, TimeUnit.SECONDS)
+            .connectTimeout(3500, TimeUnit.MILLISECONDS)
+            .readTimeout(3500, TimeUnit.MILLISECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -58,11 +58,18 @@ object DohHttpTransport {
             .build()
     }
 
+    fun updateActiveConfig(provider: DnsProvider, customUrl: String) {
+        activeProvider = provider
+        activeCustomUrl = customUrl
+    }
+
     fun enableFallbackForHost(host: String?) {
         val clean = normalizeHost(host) ?: return
         sessionFallbackHosts.add(clean)
         dnsCache.remove(clean)
     }
+
+    fun hasAnyFallbackHost(): Boolean = sessionFallbackHosts.isNotEmpty()
 
     fun isFallbackEnabledForHost(host: String?): Boolean {
         val clean = normalizeHost(host) ?: return false
@@ -78,6 +85,12 @@ object DohHttpTransport {
             dnsCache.remove(clean)
         }
     }
+
+    fun resolveAddresses(
+        hostname: String,
+        provider: DnsProvider = activeProvider,
+        customUrl: String = activeCustomUrl
+    ): List<InetAddress> = resolveWithDoh(hostname, provider, customUrl)
 
     fun shouldInterceptWithDoh(
         dnsProvider: DnsProvider,

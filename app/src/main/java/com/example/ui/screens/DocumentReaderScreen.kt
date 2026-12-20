@@ -114,6 +114,13 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.gestures.ScrollableState
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.text.KeyboardActions
@@ -121,10 +128,22 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.automirrored.rounded.Article
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.ParagraphStyle
@@ -139,19 +158,32 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.IntSize
+import com.example.browser.BijoyUnicodeConverter
+import com.example.browser.DOCUMENT_ZOOM_PRESETS
 import com.example.browser.DocumentSearchHelper
+import com.example.browser.DocumentZoomHelper
+import com.example.browser.ExcelSheet
+import com.example.browser.MAX_DOCUMENT_ZOOM
+import com.example.browser.MIN_DOCUMENT_ZOOM
 import com.example.browser.WordParagraphFormat
 import com.example.browser.WordRun
 import com.example.browser.WordTableCell
+import com.example.browser.WordTableRow
 import com.example.browser.WordTextAlign
 import com.example.browser.WordVerticalAlign
 import com.example.browser.WordBlock
+import com.example.browser.ZoomTransformState
+import com.example.ui.theme.NotoSansBengaliFontFamily
+import com.example.ui.theme.NotoSerifBengaliFontFamily
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.roundToInt
 
 private val DOC_PICKER_MIMES = arrayOf(
     "application/pdf",
@@ -618,6 +650,292 @@ private fun EmptyDocumentReaderPlaceholder(onPickFile: () -> Unit) {
     }
 }
 
+// ==================== SHARED ZOOM CONTAINER & CONTROLS ====================
+
+@Composable
+private fun DocumentZoomControls(
+    zoomState: ZoomTransformState,
+    viewportSize: IntSize,
+    onZoomStateChange: (ZoomTransformState) -> Unit,
+    tagPrefix: String,
+    modifier: Modifier = Modifier
+) {
+    var presetMenuExpanded by remember { mutableStateOf(false) }
+    val percent = (zoomState.scale * 100f).roundToInt()
+    val isZoomed = kotlin.math.abs(zoomState.scale - 1.0f) > 0.02f
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+    ) {
+        IconButton(
+            onClick = {
+                val target = DocumentZoomHelper.stepDocumentZoom(zoomState.scale, zoomIn = false)
+                onZoomStateChange(
+                    DocumentZoomHelper.applyScaleTarget(
+                        current = zoomState,
+                        targetScale = target,
+                        focusX = viewportSize.width / 2f,
+                        focusY = viewportSize.height / 2f,
+                        viewportWidth = viewportSize.width.toFloat(),
+                        viewportHeight = viewportSize.height.toFloat()
+                    )
+                )
+            },
+            enabled = zoomState.scale > MIN_DOCUMENT_ZOOM + 0.01f,
+            modifier = Modifier.testTag("${tagPrefix}_zoom_out")
+        ) {
+            Icon(Icons.Rounded.ZoomOut, contentDescription = "Zoom out")
+        }
+
+        Box {
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = if (isZoomed) {
+                    MaterialTheme.colorScheme.primaryContainer
+                } else {
+                    MaterialTheme.colorScheme.surface
+                },
+                border = BorderStroke(
+                    1.dp,
+                    if (isZoomed) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                    } else {
+                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+                    }
+                ),
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .clickable { presetMenuExpanded = true }
+                    .testTag("${tagPrefix}_zoom_badge")
+            ) {
+                Text(
+                    text = "$percent%",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = if (isZoomed) FontWeight.Bold else FontWeight.Medium,
+                    color = if (isZoomed) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                )
+            }
+
+            DropdownMenu(
+                expanded = presetMenuExpanded,
+                onDismissRequest = { presetMenuExpanded = false }
+            ) {
+                DOCUMENT_ZOOM_PRESETS.forEach { preset ->
+                    val presetPct = (preset * 100f).roundToInt()
+                    val selected = kotlin.math.abs(zoomState.scale - preset) < 0.08f
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (presetPct == 100) "100% (Reset)" else "$presetPct%",
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                            )
+                        },
+                        onClick = {
+                            presetMenuExpanded = false
+                            onZoomStateChange(
+                                DocumentZoomHelper.applyScaleTarget(
+                                    current = zoomState,
+                                    targetScale = preset,
+                                    focusX = viewportSize.width / 2f,
+                                    focusY = viewportSize.height / 2f,
+                                    viewportWidth = viewportSize.width.toFloat(),
+                                    viewportHeight = viewportSize.height.toFloat()
+                                )
+                            )
+                        }
+                    )
+                }
+            }
+        }
+
+        IconButton(
+            onClick = {
+                val target = DocumentZoomHelper.stepDocumentZoom(zoomState.scale, zoomIn = true)
+                onZoomStateChange(
+                    DocumentZoomHelper.applyScaleTarget(
+                        current = zoomState,
+                        targetScale = target,
+                        focusX = viewportSize.width / 2f,
+                        focusY = viewportSize.height / 2f,
+                        viewportWidth = viewportSize.width.toFloat(),
+                        viewportHeight = viewportSize.height.toFloat()
+                    )
+                )
+            },
+            enabled = zoomState.scale < MAX_DOCUMENT_ZOOM - 0.01f,
+            modifier = Modifier.testTag("${tagPrefix}_zoom_in")
+        ) {
+            Icon(Icons.Rounded.ZoomIn, contentDescription = "Zoom in")
+        }
+    }
+}
+
+@Composable
+private fun DocumentZoomViewport(
+    zoomState: ZoomTransformState,
+    onZoomStateChange: (ZoomTransformState) -> Unit,
+    onViewportSizeChanged: (IntSize) -> Unit,
+    modifier: Modifier = Modifier,
+    verticalScrollableState: ScrollableState? = null,
+    horizontalScrollableState: ScrollableState? = null,
+    content: @Composable BoxScope.() -> Unit
+) {
+    val liveZoomState = remember { mutableStateOf(zoomState) }
+    SideEffect {
+        liveZoomState.value = zoomState
+    }
+
+    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
+    val latestOnZoomStateChange by rememberUpdatedState(onZoomStateChange)
+    val latestOnViewportSizeChanged by rememberUpdatedState(onViewportSizeChanged)
+    val latestVerticalScroll by rememberUpdatedState(verticalScrollableState)
+    val latestHorizontalScroll by rememberUpdatedState(horizontalScrollableState)
+    val density = LocalDensity.current
+
+    var lastTapTimeMs by remember { mutableStateOf(0L) }
+    var lastTapPosition by remember { mutableStateOf(Offset.Zero) }
+
+    Box(
+        modifier = modifier
+            .clipToBounds()
+            .onSizeChanged { newSize ->
+                viewportSize = newSize
+                latestOnViewportSizeChanged(newSize)
+                val cur = liveZoomState.value
+                val (clampedX, clampedY) = DocumentZoomHelper.clampPanOffset(
+                    offsetX = cur.offsetX,
+                    offsetY = cur.offsetY,
+                    scale = cur.scale,
+                    viewportWidth = newSize.width.toFloat(),
+                    viewportHeight = newSize.height.toFloat()
+                )
+                if (clampedX != cur.offsetX || clampedY != cur.offsetY) {
+                    val updated = cur.copy(offsetX = clampedX, offsetY = clampedY)
+                    liveZoomState.value = updated
+                    latestOnZoomStateChange(updated)
+                }
+            }
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    val downTime = System.currentTimeMillis()
+                    var hadMultiTouch = false
+                    var didPanOrZoom = false
+                    var panTouchSlopPassed = false
+                    var totalSingleFingerDrag = Offset.Zero
+
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val pressed = event.changes.filter { it.pressed }
+                        if (pressed.isEmpty()) {
+                            if (!hadMultiTouch && !didPanOrZoom) {
+                                val upChange = event.changes.firstOrNull { it.id == down.id }
+                                val upPos = upChange?.position ?: down.position
+                                val tapDuration = System.currentTimeMillis() - downTime
+                                val moved = (upPos - down.position).getDistance()
+                                if (tapDuration < 260L && moved < viewConfiguration.touchSlop) {
+                                    val now = System.currentTimeMillis()
+                                    val maxTapGapPx = with(density) { 36.dp.toPx() }
+                                    if (now - lastTapTimeMs < 300L && (upPos - lastTapPosition).getDistance() < maxTapGapPx) {
+                                        lastTapTimeMs = 0L
+                                        val cur = liveZoomState.value
+                                        val target = DocumentZoomHelper.computeDoubleTapTargetZoom(cur.scale)
+                                        val next = DocumentZoomHelper.applyScaleTarget(
+                                            current = cur,
+                                            targetScale = target,
+                                            focusX = upPos.x,
+                                            focusY = upPos.y,
+                                            viewportWidth = viewportSize.width.toFloat(),
+                                            viewportHeight = viewportSize.height.toFloat()
+                                        )
+                                        liveZoomState.value = next
+                                        latestOnZoomStateChange(next)
+                                    } else {
+                                        lastTapTimeMs = now
+                                        lastTapPosition = upPos
+                                    }
+                                }
+                            }
+                            break
+                        }
+
+                        if (pressed.size >= 2) {
+                            hadMultiTouch = true
+                            val zoomChange = event.calculateZoom()
+                            val panChange = event.calculatePan()
+                            val centroid = event.calculateCentroid(useCurrent = false)
+                            if (zoomChange != 1f || panChange != Offset.Zero) {
+                                didPanOrZoom = true
+                                val next = DocumentZoomHelper.applyPinchZoomUpdate(
+                                    current = liveZoomState.value,
+                                    zoomChange = zoomChange,
+                                    panChangeX = panChange.x,
+                                    panChangeY = panChange.y,
+                                    centroidX = centroid.x,
+                                    centroidY = centroid.y,
+                                    viewportWidth = viewportSize.width.toFloat(),
+                                    viewportHeight = viewportSize.height.toFloat()
+                                )
+                                liveZoomState.value = next
+                                latestOnZoomStateChange(next)
+                            }
+                            event.changes.forEach { it.consume() }
+                        } else if (hadMultiTouch) {
+                            event.changes.forEach { it.consume() }
+                        } else if (liveZoomState.value.scale > 1.02f) {
+                            val change = pressed.first()
+                            val delta = change.positionChange()
+                            if (!panTouchSlopPassed) {
+                                totalSingleFingerDrag += delta
+                                if (totalSingleFingerDrag.getDistance() > viewConfiguration.touchSlop) {
+                                    panTouchSlopPassed = true
+                                }
+                            }
+                            if (panTouchSlopPassed && delta != Offset.Zero) {
+                                didPanOrZoom = true
+                                val res = DocumentZoomHelper.applyPanWithOverflow(
+                                    current = liveZoomState.value,
+                                    deltaX = delta.x,
+                                    deltaY = delta.y,
+                                    viewportWidth = viewportSize.width.toFloat(),
+                                    viewportHeight = viewportSize.height.toFloat()
+                                )
+                                liveZoomState.value = res.state
+                                latestOnZoomStateChange(res.state)
+                                if (res.overflowY != 0f) {
+                                    latestVerticalScroll?.dispatchRawDelta(-res.overflowY / res.state.scale)
+                                }
+                                if (res.overflowX != 0f) {
+                                    latestHorizontalScroll?.dispatchRawDelta(-res.overflowX / res.state.scale)
+                                }
+                                change.consume()
+                            }
+                        }
+                    }
+                }
+            }
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = zoomState.scale
+                    scaleY = zoomState.scale
+                    translationX = zoomState.offsetX
+                    translationY = zoomState.offsetY
+                },
+            content = content
+        )
+    }
+}
+
 // ==================== PDF VIEWER ====================
 
 @Composable
@@ -628,10 +946,21 @@ private fun PdfViewerBody(
     onSearchQueryChange: (String) -> Unit,
     onCloseSearch: () -> Unit
 ) {
-    var zoomScale by remember(doc.filePath) { mutableFloatStateOf(1.0f) }
+    var zoomState by remember(doc.filePath) { mutableStateOf(ZoomTransformState()) }
+    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
+    var settledRenderZoom by remember(doc.filePath) { mutableFloatStateOf(1.0f) }
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
     val renderMutex = remember(doc.filePath) { Mutex() }
+
+    LaunchedEffect(zoomState.scale) {
+        delay(180L)
+        settledRenderZoom = when {
+            zoomState.scale >= 2.2f -> 2.5f
+            zoomState.scale >= 1.4f -> 1.75f
+            else -> 1.0f
+        }
+    }
 
     val rendererHolder = remember(doc.filePath) {
         runCatching {
@@ -685,24 +1014,12 @@ private fun PdfViewerBody(
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold
                 )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = { zoomScale = (zoomScale - 0.25f).coerceAtLeast(1.0f) },
-                        enabled = zoomScale > 1.0f
-                    ) {
-                        Icon(Icons.Rounded.ZoomOut, contentDescription = "Zoom out")
-                    }
-                    Text(
-                        text = "${(zoomScale * 100).toInt()}%",
-                        style = MaterialTheme.typography.labelMedium
-                    )
-                    IconButton(
-                        onClick = { zoomScale = (zoomScale + 0.25f).coerceAtMost(2.5f) },
-                        enabled = zoomScale < 2.5f
-                    ) {
-                        Icon(Icons.Rounded.ZoomIn, contentDescription = "Zoom in")
-                    }
-                }
+                DocumentZoomControls(
+                    zoomState = zoomState,
+                    viewportSize = viewportSize,
+                    onZoomStateChange = { zoomState = it },
+                    tagPrefix = "pdf"
+                )
             }
         }
 
@@ -734,77 +1051,80 @@ private fun PdfViewerBody(
             onClose = onCloseSearch
         )
 
-        BoxWithConstraints(
+        DocumentZoomViewport(
+            zoomState = zoomState,
+            onZoomStateChange = { zoomState = it },
+            onViewportSizeChanged = { viewportSize = it },
+            verticalScrollableState = listState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f))
         ) {
-            val density = LocalDensity.current
-            val baseWidthPx = with(density) { (maxWidth - 24.dp).toPx().toInt().coerceAtLeast(360) }
-            val targetRenderWidth = (baseWidthPx * zoomScale.coerceAtMost(2.2f)).toInt().coerceAtMost(2400)
-            val horizontalScroll = rememberScrollState()
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val density = LocalDensity.current
+                val baseWidthPx = with(density) { (maxWidth - 24.dp).toPx().toInt().coerceAtLeast(360) }
+                val targetRenderWidth = (baseWidthPx * settledRenderZoom).toInt().coerceIn(360, 2560)
+                val pageWidthDp = maxWidth - 24.dp
 
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .then(if (zoomScale > 1.01f) Modifier.horizontalScroll(horizontalScroll) else Modifier),
-                contentPadding = PaddingValues(12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                items(totalPages, key = { it }) { pageIdx ->
-                    val pageWidthDp = (maxWidth - 24.dp) * zoomScale
-                    val bitmap by produceState<Bitmap?>(initialValue = null, doc.filePath, pageIdx, targetRenderWidth) {
-                        value = withContext(Dispatchers.Default) {
-                            renderMutex.withLock {
-                                runCatching {
-                                    renderer.openPage(pageIdx).use { page ->
-                                        val ratio = page.height.toFloat() / page.width.toFloat().coerceAtLeast(1f)
-                                        val outW = targetRenderWidth
-                                        val outH = (outW * ratio).toInt().coerceAtLeast(1)
-                                        val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-                                        bmp.eraseColor(AndroidColor.WHITE)
-                                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                        bmp
-                                    }
-                                }.getOrNull()
-                            }
-                        }
-                    }
-
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        shadowElevation = 2.dp,
-                        color = Color.White,
-                        modifier = Modifier.width(pageWidthDp)
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            val rendered = bitmap
-                            if (rendered != null) {
-                                Image(
-                                    bitmap = rendered.asImageBitmap(),
-                                    contentDescription = "PDF page ${pageIdx + 1}",
-                                    contentScale = ContentScale.FillWidth,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            } else {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(340.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    CircularProgressIndicator(modifier = Modifier.size(28.dp))
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    items(totalPages, key = { it }) { pageIdx ->
+                        val bitmap by produceState<Bitmap?>(initialValue = null, doc.filePath, pageIdx, targetRenderWidth) {
+                            value = withContext(Dispatchers.Default) {
+                                renderMutex.withLock {
+                                    runCatching {
+                                        renderer.openPage(pageIdx).use { page ->
+                                            val ratio = page.height.toFloat() / page.width.toFloat().coerceAtLeast(1f)
+                                            val outW = targetRenderWidth
+                                            val outH = (outW * ratio).toInt().coerceAtLeast(1)
+                                            val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                                            bmp.eraseColor(AndroidColor.WHITE)
+                                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                            bmp
+                                        }
+                                    }.getOrNull()
                                 }
                             }
-                            Text(
-                                text = "Page ${pageIdx + 1}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color(0xFF64748B),
-                                modifier = Modifier.padding(vertical = 4.dp)
-                            )
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            shadowElevation = 2.dp,
+                            color = Color.White,
+                            modifier = Modifier.width(pageWidthDp)
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                val rendered = bitmap
+                                if (rendered != null) {
+                                    Image(
+                                        bitmap = rendered.asImageBitmap(),
+                                        contentDescription = "PDF page ${pageIdx + 1}",
+                                        contentScale = ContentScale.FillWidth,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(340.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        CircularProgressIndicator(modifier = Modifier.size(28.dp))
+                                    }
+                                }
+                                Text(
+                                    text = "Page ${pageIdx + 1}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFF64748B),
+                                    modifier = Modifier.padding(vertical = 4.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -823,17 +1143,23 @@ private fun WordViewerBody(
     onSearchQueryChange: (String) -> Unit,
     onCloseSearch: () -> Unit
 ) {
-    var scalePercent by remember(doc.title) { mutableIntStateOf(100) }
+    var zoomState by remember(doc.title) { mutableStateOf(ZoomTransformState()) }
+    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
     var filterMatchesOnly by remember(doc.title) { mutableStateOf(false) }
     var paperMode by remember(doc.title) { mutableStateOf(true) }
+    var forceBijoy by remember(doc.title) { mutableStateOf(false) }
     var currentMatchIdx by remember(doc.title) { mutableIntStateOf(0) }
     val listState = rememberLazyListState()
 
-    val textScale = scalePercent / 100f
+    val effectiveBlocks = remember(doc.blocks, forceBijoy) {
+        if (!forceBijoy) doc.blocks else convertWordBlocksToBijoy(doc.blocks)
+    }
+
+    val textScale = 1.0f
     val isDarkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
 
-    val wordMatches = remember(doc.blocks, searchQuery) {
-        DocumentSearchHelper.findWordMatches(doc.blocks, searchQuery)
+    val wordMatches = remember(effectiveBlocks, searchQuery) {
+        DocumentSearchHelper.findWordMatches(effectiveBlocks, searchQuery)
     }
     val totalOccurrences = remember(wordMatches) {
         wordMatches.sumOf { it.matchCount }
@@ -846,12 +1172,12 @@ private fun WordViewerBody(
     val safeMatchIdx = if (wordMatches.isEmpty()) 0 else currentMatchIdx.coerceIn(0, wordMatches.lastIndex)
     val focusedBlockIndex = wordMatches.getOrNull(safeMatchIdx)?.blockIndex
 
-    val displayedBlocks = remember(doc.blocks, wordMatches, searchQuery, filterMatchesOnly) {
+    val displayedBlocks = remember(effectiveBlocks, wordMatches, searchQuery, filterMatchesOnly) {
         if (searchQuery.isBlank() || !filterMatchesOnly) {
-            doc.blocks.mapIndexed { idx, block -> idx to block }
+            effectiveBlocks.mapIndexed { idx, block -> idx to block }
         } else {
             val matchingBlockIndices = wordMatches.map { it.blockIndex }.toHashSet()
-            doc.blocks.mapIndexedNotNull { idx, block ->
+            effectiveBlocks.mapIndexedNotNull { idx, block ->
                 if (matchingBlockIndices.contains(idx)) idx to block else null
             }
         }
@@ -880,12 +1206,17 @@ private fun WordViewerBody(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState())
                 ) {
                     FilterChip(
                         selected = paperMode,
                         onClick = { paperMode = !paperMode },
-                        modifier = Modifier.testTag("word_paper_mode_chip"),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("word_paper_mode_chip"),
                         label = {
                             Text(
                                 text = if (paperMode) "Paper" else "Theme",
@@ -900,28 +1231,32 @@ private fun WordViewerBody(
                             )
                         }
                     )
+                    FilterChip(
+                        selected = forceBijoy,
+                        onClick = { forceBijoy = !forceBijoy },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("word_bijoy_chip"),
+                        label = {
+                            Text(
+                                text = "Bijoy",
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    )
                     Text(
-                        text = if (searchQuery.isBlank()) "${doc.blocks.size} blocks"
+                        text = if (searchQuery.isBlank()) "${effectiveBlocks.size} blocks"
                         else "$totalOccurrences matches",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = { scalePercent = (scalePercent - 10).coerceAtLeast(70) },
-                        modifier = Modifier.testTag("word_zoom_out")
-                    ) {
-                        Icon(Icons.Rounded.Remove, contentDescription = "Zoom out text")
-                    }
-                    Text("${scalePercent}%", style = MaterialTheme.typography.labelMedium)
-                    IconButton(
-                        onClick = { scalePercent = (scalePercent + 10).coerceAtMost(180) },
-                        modifier = Modifier.testTag("word_zoom_in")
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = "Zoom in text")
-                    }
-                }
+                DocumentZoomControls(
+                    zoomState = zoomState,
+                    viewportSize = viewportSize,
+                    onZoomStateChange = { zoomState = it },
+                    tagPrefix = "word"
+                )
             }
         }
 
@@ -987,9 +1322,14 @@ private fun WordViewerBody(
         val subtleBorderColor = if (paperMode) Color(0xFFCBD5E1) else MaterialTheme.colorScheme.outlineVariant
         val adaptDarkColors = !paperMode && isDarkTheme
 
-        Box(
+        DocumentZoomViewport(
+            zoomState = zoomState,
+            onZoomStateChange = { zoomState = it },
+            onViewportSizeChanged = { viewportSize = it },
+            verticalScrollableState = listState,
             modifier = Modifier
-                .fillMaxSize()
+                .weight(1f)
+                .fillMaxWidth()
                 .background(canvasBackdrop)
         ) {
             SelectionContainer {
@@ -1253,11 +1593,11 @@ private fun buildWordAnnotatedString(
                 WordVerticalAlign.SUBSCRIPT -> BaselineShift.Subscript
                 WordVerticalAlign.BASELINE -> null
             },
-            fontFamily = when {
-                run.isMonospace -> FontFamily.Monospace
-                run.isSerif -> FontFamily.Serif
-                else -> FontFamily.SansSerif
-            }
+            fontFamily = resolveDocumentFontFamily(
+                text = run.text,
+                isMonospace = run.isMonospace,
+                isSerif = run.isSerif
+            )
         )
 
         val externalUrl = run.linkUrl?.takeIf { url ->
@@ -1551,6 +1891,7 @@ private fun DocumentTableCard(
                         Text(
                             text = remember(cell, searchQuery) { buildHighlightedString(cell, searchQuery) },
                             style = MaterialTheme.typography.bodySmall,
+                            fontFamily = resolveDocumentFontFamily(cell),
                             fontWeight = if (rowIdx == 0) FontWeight.Bold else FontWeight.Normal,
                             modifier = Modifier
                                 .widthIn(min = 96.dp, max = 220.dp)
@@ -1579,13 +1920,20 @@ private fun ExcelViewerBody(
     var selectedSheetIdx by remember(doc.title) { mutableIntStateOf(0) }
     var inspectedCell by remember { mutableStateOf<Pair<String, String>?>(null) }
     var currentMatchIdx by remember(doc.title) { mutableIntStateOf(0) }
+    var forceBijoy by remember(doc.title) { mutableStateOf(false) }
+    var zoomState by remember(doc.title) { mutableStateOf(ZoomTransformState()) }
+    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
+
+    val effectiveSheets = remember(doc.sheets, forceBijoy) {
+        if (!forceBijoy) doc.sheets else convertExcelSheetsToBijoy(doc.sheets)
+    }
 
     val verticalListState = rememberLazyListState()
     val horizontalScroll = rememberScrollState()
     val density = LocalDensity.current
 
-    val matches = remember(doc.sheets, searchQuery) {
-        DocumentSearchHelper.findExcelMatches(doc.sheets, searchQuery)
+    val matches = remember(effectiveSheets, searchQuery) {
+        DocumentSearchHelper.findExcelMatches(effectiveSheets, searchQuery)
     }
 
     LaunchedEffect(matches) {
@@ -1599,6 +1947,7 @@ private fun ExcelViewerBody(
         if (focusedMatch != null) {
             if (selectedSheetIdx != focusedMatch.sheetIndex) {
                 selectedSheetIdx = focusedMatch.sheetIndex
+                zoomState = zoomState.copy(offsetX = 0f, offsetY = 0f)
             }
             verticalListState.animateScrollToItem(focusedMatch.rowIndex)
             val targetX = with(density) { (focusedMatch.colIndex * 128.dp.toPx() - 48.dp.toPx()).toInt().coerceAtLeast(0) }
@@ -1606,7 +1955,7 @@ private fun ExcelViewerBody(
         }
     }
 
-    val activeSheet = doc.sheets.getOrNull(selectedSheetIdx) ?: doc.sheets.firstOrNull()
+    val activeSheet = effectiveSheets.getOrNull(selectedSheetIdx) ?: effectiveSheets.firstOrNull()
 
     Column(modifier = Modifier.fillMaxSize()) {
         doc.note?.let { note ->
@@ -1623,6 +1972,50 @@ private fun ExcelViewerBody(
             }
         }
 
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    val sheetCountLabel = if (effectiveSheets.size > 1) {
+                        "Sheet ${selectedSheetIdx + 1}/${effectiveSheets.size} • "
+                    } else ""
+                    Text(
+                        text = "$sheetCountLabel${activeSheet?.rows?.size ?: 0} rows",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    FilterChip(
+                        selected = forceBijoy,
+                        onClick = { forceBijoy = !forceBijoy },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("excel_bijoy_chip"),
+                        label = { Text("Bijoy", style = MaterialTheme.typography.labelSmall) }
+                    )
+                }
+                DocumentZoomControls(
+                    zoomState = zoomState,
+                    viewportSize = viewportSize,
+                    onZoomStateChange = { zoomState = it },
+                    tagPrefix = "excel"
+                )
+            }
+        }
+
         DocumentSearchBar(
             visible = searchVisible,
             query = searchQuery,
@@ -1632,7 +2025,7 @@ private fun ExcelViewerBody(
                 matches.isEmpty() -> "No matching cells found"
                 else -> {
                     val hit = focusedMatch!!
-                    val hitSheet = doc.sheets.getOrNull(hit.sheetIndex)?.name ?: "Sheet ${hit.sheetIndex + 1}"
+                    val hitSheet = effectiveSheets.getOrNull(hit.sheetIndex)?.name ?: "Sheet ${hit.sheetIndex + 1}"
                     "Match ${safeMatchIdx + 1} / ${matches.size} • $hitSheet ${hit.cellRef}"
                 }
             },
@@ -1652,16 +2045,19 @@ private fun ExcelViewerBody(
             onClose = onCloseSearch
         )
 
-        if (doc.sheets.size > 1) {
+        if (effectiveSheets.size > 1) {
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                itemsIndexed(doc.sheets) { idx, sheet ->
+                itemsIndexed(effectiveSheets) { idx, sheet ->
                     val sheetMatchCount = if (searchQuery.isBlank()) 0 else matches.count { it.sheetIndex == idx }
                     FilterChip(
                         selected = idx == selectedSheetIdx,
-                        onClick = { selectedSheetIdx = idx },
+                        onClick = {
+                            selectedSheetIdx = idx
+                            zoomState = zoomState.copy(offsetX = 0f, offsetY = 0f)
+                        },
                         label = {
                             Text(
                                 if (sheetMatchCount > 0) "${sheet.name} ($sheetMatchCount)" else sheet.name
@@ -1684,114 +2080,125 @@ private fun ExcelViewerBody(
         } else {
             val colCount = activeSheet.rows.maxOfOrNull { it.size } ?: 0
 
-            Column(
+            DocumentZoomViewport(
+                zoomState = zoomState,
+                onZoomStateChange = { zoomState = it },
+                onViewportSizeChanged = { viewportSize = it },
+                verticalScrollableState = verticalListState,
+                horizontalScrollableState = horizontalScroll,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .horizontalScroll(horizontalScroll)
             ) {
-                // Column Letter Header Row
-                Row(
-                    modifier = Modifier.background(MaterialTheme.colorScheme.surfaceVariant)
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .horizontalScroll(horizontalScroll)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .width(48.dp)
-                            .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
-                            .padding(vertical = 8.dp),
-                        contentAlignment = Alignment.Center
+                    // Column Letter Header Row
+                    Row(
+                        modifier = Modifier.background(MaterialTheme.colorScheme.surfaceVariant)
                     ) {
-                        Text(
-                            text = "#",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                    for (col in 0 until colCount) {
                         Box(
                             modifier = Modifier
-                                .width(128.dp)
+                                .width(48.dp)
                                 .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
-                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                                .padding(vertical = 8.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = DocumentSearchHelper.indexToExcelColName(col),
+                                text = "#",
                                 style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.primary
+                                fontWeight = FontWeight.Bold
                             )
                         }
-                    }
-                }
-
-                LazyColumn(
-                    state = verticalListState,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    itemsIndexed(activeSheet.rows) { rowIdx, row ->
-                        val isHeader = rowIdx == 0
-                        Row(
-                            modifier = Modifier.background(
-                                when {
-                                    isHeader -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
-                                    rowIdx % 2 == 0 -> MaterialTheme.colorScheme.surface
-                                    else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.2f)
-                                }
-                            )
-                        ) {
+                        for (col in 0 until colCount) {
                             Box(
                                 modifier = Modifier
-                                    .width(48.dp)
-                                    .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
-                                    .padding(vertical = 10.dp),
+                                    .width(128.dp)
+                                    .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
+                                    .padding(horizontal = 8.dp, vertical = 8.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    text = "${rowIdx + 1}",
+                                    text = DocumentSearchHelper.indexToExcelColName(col),
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary
                                 )
                             }
-                            for (col in 0 until colCount) {
-                                val cellVal = row.getOrElse(col) { "" }
-                                val cellRef = "${DocumentSearchHelper.indexToExcelColName(col)}${rowIdx + 1}"
-                                val hasMatch = searchQuery.isNotBlank() && cellVal.contains(searchQuery.trim(), ignoreCase = true)
-                                val isFocusedCell = focusedMatch != null &&
-                                    focusedMatch.sheetIndex == selectedSheetIdx &&
-                                    focusedMatch.rowIndex == rowIdx &&
-                                    focusedMatch.colIndex == col
-                                val cellBg = when {
-                                    isFocusedCell -> Color(0xFFFED7AA).copy(alpha = 0.55f)
-                                    hasMatch -> Color(0xFFFEF08A).copy(alpha = 0.35f)
-                                    else -> Color.Transparent
-                                }
-                                val borderWidth = if (isFocusedCell) 2.dp else 0.5.dp
-                                val borderColor = if (isFocusedCell) {
-                                    Color(0xFFEA580C)
-                                } else {
-                                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-                                }
+                        }
+                    }
+
+                    LazyColumn(
+                        state = verticalListState,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        itemsIndexed(activeSheet.rows) { rowIdx, row ->
+                            val isHeader = rowIdx == 0
+                            Row(
+                                modifier = Modifier.background(
+                                    when {
+                                        isHeader -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+                                        rowIdx % 2 == 0 -> MaterialTheme.colorScheme.surface
+                                        else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.2f)
+                                    }
+                                )
+                            ) {
                                 Box(
                                     modifier = Modifier
-                                        .width(128.dp)
-                                        .background(cellBg)
-                                        .border(borderWidth, borderColor)
-                                        .clickable(enabled = cellVal.isNotEmpty()) {
-                                            inspectedCell = cellRef to cellVal
-                                        }
-                                        .padding(horizontal = 8.dp, vertical = 10.dp),
-                                    contentAlignment = Alignment.CenterStart
+                                        .width(48.dp)
+                                        .border(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                                        .padding(vertical = 10.dp),
+                                    contentAlignment = Alignment.Center
                                 ) {
                                     Text(
-                                        text = remember(cellVal, searchQuery, isFocusedCell) {
-                                            buildHighlightedString(cellVal, searchQuery.trim(), focused = isFocusedCell)
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = if (isHeader || isFocusedCell) FontWeight.Bold else FontWeight.Normal,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
+                                        text = "${rowIdx + 1}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
+                                }
+                                for (col in 0 until colCount) {
+                                    val cellVal = row.getOrElse(col) { "" }
+                                    val cellRef = "${DocumentSearchHelper.indexToExcelColName(col)}${rowIdx + 1}"
+                                    val hasMatch = searchQuery.isNotBlank() && cellVal.contains(searchQuery.trim(), ignoreCase = true)
+                                    val isFocusedCell = focusedMatch != null &&
+                                        focusedMatch.sheetIndex == selectedSheetIdx &&
+                                        focusedMatch.rowIndex == rowIdx &&
+                                        focusedMatch.colIndex == col
+                                    val cellBg = when {
+                                        isFocusedCell -> Color(0xFFFED7AA).copy(alpha = 0.55f)
+                                        hasMatch -> Color(0xFFFEF08A).copy(alpha = 0.35f)
+                                        else -> Color.Transparent
+                                    }
+                                    val borderWidth = if (isFocusedCell) 2.dp else 0.5.dp
+                                    val borderColor = if (isFocusedCell) {
+                                        Color(0xFFEA580C)
+                                    } else {
+                                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .width(128.dp)
+                                            .background(cellBg)
+                                            .border(borderWidth, borderColor)
+                                            .clickable(enabled = cellVal.isNotEmpty()) {
+                                                inspectedCell = cellRef to cellVal
+                                            }
+                                            .padding(horizontal = 8.dp, vertical = 10.dp),
+                                        contentAlignment = Alignment.CenterStart
+                                    ) {
+                                        Text(
+                                            text = remember(cellVal, searchQuery, isFocusedCell) {
+                                                buildHighlightedString(cellVal, searchQuery.trim(), focused = isFocusedCell)
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontFamily = resolveDocumentFontFamily(cellVal),
+                                            fontWeight = if (isHeader || isFocusedCell) FontWeight.Bold else FontWeight.Normal,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1807,7 +2214,11 @@ private fun ExcelViewerBody(
             title = { Text("Cell $ref") },
             text = {
                 SelectionContainer {
-                    Text(text = text, style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        text = text,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontFamily = resolveDocumentFontFamily(text)
+                    )
                 }
             },
             confirmButton = {
@@ -1842,10 +2253,18 @@ private fun PowerPointViewerBody(
 ) {
     var currentSlideIdx by remember(doc.title) { mutableIntStateOf(0) }
     var showAllSlides by remember(doc.title) { mutableStateOf(false) }
+    var forceBijoy by remember(doc.title) { mutableStateOf(false) }
     var currentMatchIdx by remember(doc.title) { mutableIntStateOf(0) }
+    var zoomState by remember(doc.title) { mutableStateOf(ZoomTransformState()) }
+    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
     val allSlidesListState = rememberLazyListState()
+    val singleSlideScrollState = rememberScrollState()
 
-    if (doc.slides.isEmpty()) {
+    val effectiveSlides = remember(doc.slides, forceBijoy) {
+        if (!forceBijoy) doc.slides else convertPptSlidesToBijoy(doc.slides)
+    }
+
+    if (effectiveSlides.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Text(
                 text = doc.note ?: "No slides found in presentation.",
@@ -1856,8 +2275,8 @@ private fun PowerPointViewerBody(
         return
     }
 
-    val matches = remember(doc.slides, searchQuery) {
-        DocumentSearchHelper.findPowerPointMatches(doc.slides, searchQuery)
+    val matches = remember(effectiveSlides, searchQuery) {
+        DocumentSearchHelper.findPowerPointMatches(effectiveSlides, searchQuery)
     }
     val totalHits = remember(matches) { matches.sumOf { it.matchCount } }
 
@@ -1877,7 +2296,7 @@ private fun PowerPointViewerBody(
         }
     }
 
-    val safeIndex = currentSlideIdx.coerceIn(0, doc.slides.lastIndex)
+    val safeIndex = currentSlideIdx.coerceIn(0, effectiveSlides.lastIndex)
 
     Column(modifier = Modifier.fillMaxSize()) {
         doc.note?.let { note ->
@@ -1898,40 +2317,91 @@ private fun PowerPointViewerBody(
             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = if (showAllSlides) "${doc.slides.size} slides" else "Slide ${safeIndex + 1} / ${doc.slides.size}",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (!showAllSlides) {
-                        IconButton(
-                            onClick = { if (safeIndex > 0) currentSlideIdx = safeIndex - 1 },
-                            enabled = safeIndex > 0
-                        ) {
-                            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, contentDescription = "Previous slide")
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = if (showAllSlides) "${effectiveSlides.size} slides" else "Slide ${safeIndex + 1} / ${effectiveSlides.size}",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (!showAllSlides) {
+                            IconButton(
+                                onClick = {
+                                    if (safeIndex > 0) {
+                                        currentSlideIdx = safeIndex - 1
+                                        zoomState = zoomState.copy(offsetX = 0f, offsetY = 0f)
+                                    }
+                                },
+                                enabled = safeIndex > 0
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, contentDescription = "Previous slide")
+                            }
+                            IconButton(
+                                onClick = {
+                                    if (safeIndex < effectiveSlides.lastIndex) {
+                                        currentSlideIdx = safeIndex + 1
+                                        zoomState = zoomState.copy(offsetX = 0f, offsetY = 0f)
+                                    }
+                                },
+                                enabled = safeIndex < effectiveSlides.lastIndex
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = "Next slide")
+                            }
                         }
-                        IconButton(
-                            onClick = { if (safeIndex < doc.slides.lastIndex) currentSlideIdx = safeIndex + 1 },
-                            enabled = safeIndex < doc.slides.lastIndex
-                        ) {
-                            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = "Next slide")
-                        }
+                        FilterChip(
+                            selected = forceBijoy,
+                            onClick = { forceBijoy = !forceBijoy },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("ppt_bijoy_chip"),
+                            label = { Text("Bijoy") }
+                        )
+                        FilterChip(
+                            selected = showAllSlides,
+                            onClick = {
+                                showAllSlides = !showAllSlides
+                                zoomState = zoomState.copy(offsetX = 0f, offsetY = 0f)
+                            },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.ViewAgenda, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            label = { Text(if (showAllSlides) "Single" else "All") }
+                        )
                     }
-                    FilterChip(
-                        selected = showAllSlides,
-                        onClick = { showAllSlides = !showAllSlides },
-                        leadingIcon = {
-                            Icon(Icons.Rounded.ViewAgenda, contentDescription = null, modifier = Modifier.size(16.dp))
-                        },
-                        label = { Text(if (showAllSlides) "Single" else "All") }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Pinch or double-tap slide to zoom",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    DocumentZoomControls(
+                        zoomState = zoomState,
+                        viewportSize = viewportSize,
+                        onZoomStateChange = { zoomState = it },
+                        tagPrefix = "ppt"
                     )
                 }
             }
@@ -1942,7 +2412,7 @@ private fun PowerPointViewerBody(
             query = searchQuery,
             placeholder = "Search slides, bullets, tables & notes...",
             statusText = when {
-                searchQuery.isBlank() -> "Type to search across ${doc.slides.size} slides"
+                searchQuery.isBlank() -> "Type to search across ${effectiveSlides.size} slides"
                 matches.isEmpty() -> "No matches found"
                 else -> "Slide ${focusedMatch!!.slideNumber} • ${safeMatchIdx + 1} / ${matches.size} slides ($totalHits hits)"
             },
@@ -1965,55 +2435,68 @@ private fun PowerPointViewerBody(
         val trimmedQuery = searchQuery.trim()
         val matchingSlideIndexSet = remember(matches) { matches.map { it.slideIndex }.toHashSet() }
 
-        if (showAllSlides) {
-            LazyColumn(
-                state = allSlidesListState,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .widthIn(max = 820.dp)
-                    .align(Alignment.CenterHorizontally),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                itemsIndexed(doc.slides, key = { _, s -> s.number }) { idx, slide ->
+        DocumentZoomViewport(
+            zoomState = zoomState,
+            onZoomStateChange = { zoomState = it },
+            onViewportSizeChanged = { viewportSize = it },
+            verticalScrollableState = if (showAllSlides) allSlidesListState else singleSlideScrollState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        ) {
+            if (showAllSlides) {
+                LazyColumn(
+                    state = allSlidesListState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .widthIn(max = 820.dp)
+                        .align(Alignment.TopCenter),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    itemsIndexed(effectiveSlides, key = { _, s -> s.number }) { idx, slide ->
+                        SlideCard(
+                            slide = slide,
+                            searchQuery = trimmedQuery,
+                            isFocusedMatch = focusedMatch?.slideIndex == idx
+                        )
+                    }
+                }
+            } else {
+                val activeSlide = effectiveSlides[safeIndex]
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .widthIn(max = 820.dp)
+                        .align(Alignment.TopCenter)
+                        .verticalScroll(singleSlideScrollState)
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
                     SlideCard(
-                        slide = slide,
+                        slide = activeSlide,
                         searchQuery = trimmedQuery,
-                        isFocusedMatch = focusedMatch?.slideIndex == idx
+                        isFocusedMatch = focusedMatch?.slideIndex == safeIndex
                     )
                 }
             }
-        } else {
-            val activeSlide = doc.slides[safeIndex]
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .widthIn(max = 820.dp)
-                    .align(Alignment.CenterHorizontally)
-                    .verticalScroll(rememberScrollState())
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                SlideCard(
-                    slide = activeSlide,
-                    searchQuery = trimmedQuery,
-                    isFocusedMatch = focusedMatch?.slideIndex == safeIndex
-                )
-            }
+        }
 
+        if (!showAllSlides) {
             // Slide thumbnail strip at bottom
             HorizontalDivider()
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                itemsIndexed(doc.slides) { idx, slide ->
+                itemsIndexed(effectiveSlides) { idx, slide ->
                     val selected = idx == safeIndex
                     val hasSearchHit = trimmedQuery.isNotEmpty() && matchingSlideIndexSet.contains(idx)
                     Surface(
-                        onClick = { currentSlideIdx = idx },
+                        onClick = {
+                            currentSlideIdx = idx
+                            zoomState = zoomState.copy(offsetX = 0f, offsetY = 0f)
+                        },
                         shape = RoundedCornerShape(10.dp),
                         color = when {
                             selected -> MaterialTheme.colorScheme.primaryContainer
@@ -2043,6 +2526,7 @@ private fun PowerPointViewerBody(
                             Text(
                                 text = slide.title,
                                 style = MaterialTheme.typography.bodySmall,
+                                fontFamily = resolveDocumentFontFamily(slide.title),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -2099,6 +2583,7 @@ private fun SlideCard(
                         buildHighlightedString(slide.title, searchQuery, focused = isFocusedMatch)
                     },
                     style = MaterialTheme.typography.headlineSmall,
+                    fontFamily = resolveDocumentFontFamily(slide.title),
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface
                 )
@@ -2121,6 +2606,7 @@ private fun SlideCard(
                                     buildHighlightedString(bullet, searchQuery, focused = isFocusedMatch)
                                 },
                                 style = MaterialTheme.typography.bodyLarge,
+                                fontFamily = resolveDocumentFontFamily(bullet),
                                 color = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.weight(1f)
                             )
@@ -2153,6 +2639,7 @@ private fun SlideCard(
                                     buildHighlightedString(slide.notes, searchQuery, focused = isFocusedMatch)
                                 },
                                 style = MaterialTheme.typography.bodySmall,
+                                fontFamily = resolveDocumentFontFamily(slide.notes),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
@@ -2161,6 +2648,68 @@ private fun SlideCard(
             }
         }
     }
+}
+
+private fun resolveDocumentFontFamily(
+    text: String,
+    isMonospace: Boolean = false,
+    isSerif: Boolean = false
+): FontFamily = when {
+    BijoyUnicodeConverter.containsUnicodeBengali(text) -> {
+        if (isSerif) NotoSerifBengaliFontFamily else NotoSansBengaliFontFamily
+    }
+    isMonospace -> FontFamily.Monospace
+    isSerif -> FontFamily.Serif
+    else -> FontFamily.SansSerif
+}
+
+private fun convertWordParagraphToBijoy(p: WordBlock.RichParagraph): WordBlock.RichParagraph =
+    p.copy(
+        runs = p.runs.map { r ->
+            r.copy(text = BijoyUnicodeConverter.convertToUnicode(r.text))
+        }
+    )
+
+private fun convertWordBlocksToBijoy(blocks: List<WordBlock>): List<WordBlock> = blocks.map { block ->
+    when (block) {
+        is WordBlock.RichParagraph -> convertWordParagraphToBijoy(block)
+        is WordBlock.Table -> block.copy(
+            rows = block.rows.map { row ->
+                row.copy(
+                    cells = row.cells.map { cell ->
+                        cell.copy(paragraphs = cell.paragraphs.map(::convertWordParagraphToBijoy))
+                    }
+                )
+            }
+        )
+        is WordBlock.ImageBlock -> block
+        is WordBlock.PageBreak -> block
+    }
+}
+
+private fun convertExcelSheetsToBijoy(sheets: List<ExcelSheet>): List<ExcelSheet> = sheets.map { sheet ->
+    sheet.copy(
+        rows = sheet.rows.map { row ->
+            row.map { cell ->
+                if (cell.isBlank()) cell else BijoyUnicodeConverter.convertToUnicode(cell)
+            }
+        }
+    )
+}
+
+private fun convertPptSlidesToBijoy(slides: List<PptSlide>): List<PptSlide> = slides.map { slide ->
+    slide.copy(
+        title = BijoyUnicodeConverter.convertToUnicode(slide.title),
+        bullets = slide.bullets.map { BijoyUnicodeConverter.convertToUnicode(it) },
+        tables = slide.tables.map { table ->
+            table.map { row ->
+                row.map { cell ->
+                    if (cell.isBlank()) cell else BijoyUnicodeConverter.convertToUnicode(cell)
+                }
+            }
+        },
+        notes = if (slide.notes.isBlank()) slide.notes else BijoyUnicodeConverter.convertToUnicode(slide.notes)
+    )
 }
 
 private fun openExternalDocument(

@@ -10,11 +10,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
@@ -27,6 +29,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -117,8 +122,10 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -128,7 +135,10 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -137,12 +147,12 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import com.example.R
 import com.example.browser.BrowserTab
 import com.example.browser.OmniboxSuggestion
 import com.example.browser.SuggestionSource
 import com.example.browser.computeOmniboxSuggestions
-import com.example.browser.computeVisibleTabStrip
 import com.example.data.local.BookmarkEntity
 import com.example.data.local.ExtensionEntity
 import com.example.data.local.HistoryEntity
@@ -186,6 +196,7 @@ fun BrowserTopBar(
     onHome: () -> Unit,
     onSelectTab: (String) -> Unit,
     onCloseTab: (String) -> Unit,
+    onMoveTab: (tabId: String, targetIndex: Int) -> Unit = { _, _ -> },
     onNewTab: () -> Unit,
     onOpenTabSwitcher: () -> Unit,
     onOpenDownloads: () -> Unit,
@@ -245,7 +256,7 @@ fun BrowserTopBar(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy((-14).dp)
             ) {
-                // Compact Top Tab Strip: adapts to fit screen width regardless of tab count
+                // Scrollable Top Tab Strip: always keeps "X" close button visible and supports drag-to-reorder
                 BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -253,24 +264,30 @@ fun BrowserTopBar(
                 ) {
                     val addButtonWidth = 48.dp
                     val rawTabsBudget = (maxWidth - addButtonWidth).coerceAtLeast(120.dp)
-                    val minTabWidth = 28.dp
-                    val maxDirectTabs = (rawTabsBudget / minTabWidth).toInt().coerceAtLeast(4)
-                    val needsOverflowChip = tabs.size > maxDirectTabs
-                    val overflowChipReserve = if (needsOverflowChip) 48.dp else 0.dp
-                    val tabsBudget = (rawTabsBudget - overflowChipReserve).coerceAtLeast(96.dp)
-                    val maxVisibleSlots = if (needsOverflowChip) {
-                        (tabsBudget / minTabWidth).toInt().coerceAtLeast(3)
-                    } else {
-                        maxDirectTabs
+                    val gapDp = 4.dp
+                    val tabWidth = when {
+                        tabs.size <= 1 -> minOf(164.dp, rawTabsBudget)
+                        tabs.size == 2 -> ((rawTabsBudget - gapDp) / 2).coerceIn(104.dp, 156.dp)
+                        else -> 114.dp
                     }
-                    val slice = remember(tabs, activeTab.id, maxVisibleSlots) {
-                        computeVisibleTabStrip(tabs, activeTab.id, maxVisibleSlots)
+                    val density = LocalDensity.current
+                    val tabSlotPx = with(density) { (tabWidth + gapDp).toPx() }.coerceAtLeast(1f)
+                    val tabStripState = rememberLazyListState()
+                    val latestTabs by rememberUpdatedState(tabs)
+                    val latestOnMoveTab by rememberUpdatedState(onMoveTab)
+                    var draggingTabId by remember { mutableStateOf<String?>(null) }
+                    var dragOffsetX by remember { mutableFloatStateOf(0f) }
+
+                    LaunchedEffect(activeTab.id, tabs.size) {
+                        if (draggingTabId != null) return@LaunchedEffect
+                        val idx = tabs.indexOfFirst { it.id == activeTab.id }
+                        if (idx >= 0) {
+                            val isVisible = tabStripState.layoutInfo.visibleItemsInfo.any { it.index == idx }
+                            if (!isVisible) {
+                                tabStripState.animateScrollToItem(idx)
+                            }
+                        }
                     }
-                    val visibleTabs = slice.visibleTabs
-                    val count = visibleTabs.size.coerceAtLeast(1)
-                    val gapDp = if (count >= 6) 2.dp else 3.dp
-                    val estimatedSlotWidth = ((tabsBudget - gapDp * (count - 1)) / count).coerceAtLeast(24.dp)
-                    val stretchSingleOrPair = 144.dp * count <= tabsBudget
 
                     Row(
                         modifier = Modifier
@@ -278,30 +295,61 @@ fun BrowserTopBar(
                             .height(48.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
+                        LazyRow(
+                            state = tabStripState,
                             modifier = Modifier.weight(1f),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(gapDp)
+                            horizontalArrangement = Arrangement.spacedBy(gapDp),
+                            contentPadding = PaddingValues(end = 4.dp)
                         ) {
-                            visibleTabs.forEach { tab ->
+                            itemsIndexed(tabs, key = { _, t -> t.id }) { _, tab ->
                                 val selected = tab.id == activeTab.id
-                                val tabModifier = if (stretchSingleOrPair) {
-                                    Modifier.width(136.dp.coerceAtMost(tabsBudget / count))
-                                } else {
-                                    val w = if (selected && estimatedSlotWidth < 56.dp) 1.45f else 1f
-                                    Modifier.weight(w)
-                                }
-                                val showClose = estimatedSlotWidth >= 78.dp
-                                val showTitle = estimatedSlotWidth >= 46.dp || (selected && estimatedSlotWidth >= 38.dp)
+                                val isDraggingThis = draggingTabId == tab.id
 
                                 Box(
-                                    modifier = tabModifier
+                                    modifier = Modifier
+                                        .width(tabWidth)
                                         .heightIn(min = 48.dp)
+                                        .zIndex(if (isDraggingThis) 2f else 0f)
+                                        .graphicsLayer {
+                                            translationX = if (isDraggingThis) dragOffsetX else 0f
+                                            scaleX = if (isDraggingThis) 1.04f else 1f
+                                            scaleY = if (isDraggingThis) 1.04f else 1f
+                                        }
+                                        .pointerInput(tab.id) {
+                                            detectDragGesturesAfterLongPress(
+                                                onDragStart = {
+                                                    draggingTabId = tab.id
+                                                    dragOffsetX = 0f
+                                                },
+                                                onDrag = { change, dragAmount ->
+                                                    change.consume()
+                                                    dragOffsetX += dragAmount.x
+                                                    val list = latestTabs
+                                                    val curIdx = list.indexOfFirst { it.id == tab.id }
+                                                    if (curIdx != -1) {
+                                                        val threshold = tabSlotPx * 0.55f
+                                                        if (dragOffsetX > threshold && curIdx < list.lastIndex) {
+                                                            latestOnMoveTab(tab.id, curIdx + 1)
+                                                            dragOffsetX -= tabSlotPx
+                                                        } else if (dragOffsetX < -threshold && curIdx > 0) {
+                                                            latestOnMoveTab(tab.id, curIdx - 1)
+                                                            dragOffsetX += tabSlotPx
+                                                        }
+                                                    }
+                                                },
+                                                onDragEnd = {
+                                                    draggingTabId = null
+                                                    dragOffsetX = 0f
+                                                },
+                                                onDragCancel = {
+                                                    draggingTabId = null
+                                                    dragOffsetX = 0f
+                                                }
+                                            )
+                                        }
                                         .clip(RoundedCornerShape(9.dp))
-                                        .combinedClickable(
-                                            onClick = { onSelectTab(tab.id) },
-                                            onLongClick = { onCloseTab(tab.id) }
-                                        )
+                                        .clickable { onSelectTab(tab.id) }
                                         .testTag("top_strip_tab_${tab.id}"),
                                     contentAlignment = Alignment.Center
                                 ) {
@@ -310,19 +358,19 @@ fun BrowserTopBar(
                                         color = Color.Transparent,
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .height(28.dp)
+                                            .height(30.dp)
                                             .then(
-                                                if (selected) {
+                                                if (selected || isDraggingThis) {
                                                     Modifier.threeDSurface(
                                                         cornerRadius = 9.dp,
-                                                        baseColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.92f),
+                                                        baseColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.94f),
                                                         isPressedOrSelected = true,
-                                                        extrudeDp = 2.dp,
-                                                        shadowDp = 3.dp
+                                                        extrudeDp = if (isDraggingThis) 3.5.dp else 2.dp,
+                                                        shadowDp = if (isDraggingThis) 6.dp else 3.dp
                                                     )
                                                 } else {
                                                     Modifier.background(
-                                                        MaterialTheme.colorScheme.surface.copy(alpha = 0.30f),
+                                                        MaterialTheme.colorScheme.surface.copy(alpha = 0.34f),
                                                         RoundedCornerShape(9.dp)
                                                     )
                                                 }
@@ -331,63 +379,61 @@ fun BrowserTopBar(
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxSize()
-                                                .padding(
-                                                    start = if (showTitle) 6.dp else 2.dp,
-                                                    end = when {
-                                                        showClose -> 24.dp
-                                                        showTitle -> 6.dp
-                                                        else -> 2.dp
-                                                    }
-                                                ),
+                                                .padding(start = 6.dp, end = 26.dp),
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = if (showTitle) {
-                                                Arrangement.spacedBy(4.dp)
-                                            } else {
-                                                Arrangement.Center
-                                            }
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
                                         ) {
                                             when {
                                                 tab.isIncognito -> Icon(
                                                     imageVector = Icons.Rounded.VisibilityOff,
-                                                    contentDescription = if (showTitle) null else "Private tab",
+                                                    contentDescription = null,
                                                     tint = semantic.privateAccent,
                                                     modifier = Modifier.size(13.dp)
                                                 )
                                                 tab.isHome -> Icon(
                                                     imageVector = Icons.Rounded.Home,
-                                                    contentDescription = if (showTitle) null else "Start Page",
+                                                    contentDescription = null,
                                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     modifier = Modifier.size(13.dp)
                                                 )
                                                 else -> Icon(
                                                     imageVector = Icons.Rounded.Public,
-                                                    contentDescription = if (showTitle) null else tab.displayHost,
+                                                    contentDescription = null,
                                                     tint = MaterialTheme.colorScheme.primary,
                                                     modifier = Modifier.size(13.dp)
                                                 )
                                             }
-                                            if (showTitle) {
-                                                Text(
-                                                    text = if (tab.isHome) "Start Page" else tab.title.ifBlank { tab.displayHost },
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    modifier = Modifier.weight(1f)
-                                                )
-                                            }
+                                            Text(
+                                                text = if (tab.isHome) "Start Page" else tab.title.ifBlank { tab.displayHost },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
                                         }
                                     }
 
-                                    if (showClose) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.CenterEnd)
+                                            .minimumInteractiveComponentSize()
+                                            .clickable { onCloseTab(tab.id) }
+                                            .padding(horizontal = 6.dp, vertical = 6.dp)
+                                            .testTag("close_top_tab_${tab.id}"),
+                                        contentAlignment = Alignment.Center
+                                    ) {
                                         Box(
                                             modifier = Modifier
-                                                .align(Alignment.CenterEnd)
-                                                .padding(end = 3.dp)
-                                                .minimumInteractiveComponentSize()
-                                                .size(22.dp)
+                                                .size(18.dp)
                                                 .clip(CircleShape)
-                                                .clickable { onCloseTab(tab.id) },
+                                                .background(
+                                                    if (selected) {
+                                                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f)
+                                                    } else {
+                                                        Color.Transparent
+                                                    }
+                                                ),
                                             contentAlignment = Alignment.Center
                                         ) {
                                             Icon(
@@ -396,36 +442,6 @@ fun BrowserTopBar(
                                                 modifier = Modifier.size(12.dp)
                                             )
                                         }
-                                    }
-                                }
-                            }
-                        }
-
-                        if (slice.overflowCount > 0) {
-                            Box(
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .padding(start = 2.dp)
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .clickable(onClick = onOpenTabSwitcher)
-                                    .testTag("top_strip_overflow_tabs"),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Surface(
-                                    shape = RoundedCornerShape(9.dp),
-                                    color = MaterialTheme.colorScheme.secondaryContainer,
-                                    modifier = Modifier.height(28.dp)
-                                ) {
-                                    Box(
-                                        modifier = Modifier.padding(horizontal = 8.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = "+${slice.overflowCount}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.Bold,
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer
-                                        )
                                     }
                                 }
                             }

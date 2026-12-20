@@ -123,7 +123,7 @@ data class BrowserSettings(
     val backgroundPlayEnabled: Boolean = false,
     val forceContextMenuEnabled: Boolean = false,
     val captureMediaEnabled: Boolean = true,
-    val dnsProvider: DnsProvider = DnsProvider.SYSTEM,
+    val dnsProvider: DnsProvider = DnsProvider.CLOUDFLARE,
     val customDnsUrl: String = "",
     val totalAdsBlocked: Long = 0L,
     val allowlistedHosts: Set<String> = emptySet(),
@@ -189,7 +189,7 @@ class BrowserPreferencesRepository(private val context: Context) {
         val engine = prefs[Keys.SEARCH_ENGINE]?.let { runCatching { SearchEngine.valueOf(it) }.getOrNull() }
             ?: SearchEngine.DUCKDUCKGO
         val dns = prefs[Keys.DNS_PROVIDER]?.let { runCatching { DnsProvider.valueOf(it) }.getOrNull() }
-            ?: DnsProvider.SYSTEM
+            ?: DnsProvider.CLOUDFLARE
 
         BrowserSettings(
             themeMode = theme,

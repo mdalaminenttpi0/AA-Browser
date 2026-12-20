@@ -5,15 +5,19 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import org.w3c.dom.Element
+import org.w3c.dom.Node
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.InputStream
+import java.io.Reader
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
 import java.util.zip.ZipInputStream
+import javax.xml.parsers.DocumentBuilderFactory
 
 enum class DocumentKind(val badge: String, val label: String) {
     PDF("PDF", "PDF Document"),
@@ -197,7 +201,7 @@ object DocumentParser {
                 val ext = displayName.substringAfterLast('.', "").lowercase(Locale.US)
                 openInputStream(context, uri).use { stream ->
                     if (ext == "csv" || ext == "tsv" || mime?.contains("csv") == true || mime?.contains("tab-separated") == true) {
-                        val text = String(stream.readBytes(), Charsets.UTF_8)
+                        val text = decodeCsvOrTextBytes(stream.readBytes())
                         val sep = if (ext == "tsv" || mime?.contains("tab-separated") == true) '\t' else null
                         val rows = parseCsvText(text, forcedSeparator = sep)
                         ParsedDocument.ExcelDocument(
@@ -308,12 +312,105 @@ object DocumentParser {
     }
 
     private fun newXmlParser(bytes: ByteArray): XmlPullParser {
-        val factory = XmlPullParserFactory.newInstance().apply {
-            isNamespaceAware = false
+        return try {
+            val factory = XmlPullParserFactory.newInstance().apply {
+                isNamespaceAware = false
+            }
+            factory.newPullParser().apply {
+                setInput(ByteArrayInputStream(bytes), "UTF-8")
+            }
+        } catch (_: RuntimeException) {
+            DomEventPullParser(bytes)
         }
-        return factory.newPullParser().apply {
-            setInput(ByteArrayInputStream(bytes), "UTF-8")
+    }
+
+    private class DomEventPullParser(bytes: ByteArray) : XmlPullParser {
+        private data class XmlEvent(
+            val type: Int,
+            val name: String? = null,
+            val text: String? = null,
+            val attrs: Map<String, String> = emptyMap()
+        )
+
+        private val events: List<XmlEvent> = buildList {
+            add(XmlEvent(XmlPullParser.START_DOCUMENT))
+            val doc = DocumentBuilderFactory.newInstance().apply {
+                isNamespaceAware = false
+            }.newDocumentBuilder().parse(ByteArrayInputStream(bytes))
+
+            fun visit(node: Node) {
+                when (node.nodeType) {
+                    Node.ELEMENT_NODE -> {
+                        val el = node as Element
+                        val attrMap = LinkedHashMap<String, String>(el.attributes.length)
+                        for (i in 0 until el.attributes.length) {
+                            val a = el.attributes.item(i)
+                            attrMap[a.nodeName] = a.nodeValue.orEmpty()
+                        }
+                        add(XmlEvent(XmlPullParser.START_TAG, name = el.tagName, attrs = attrMap))
+                        val children = el.childNodes
+                        for (i in 0 until children.length) {
+                            visit(children.item(i))
+                        }
+                        add(XmlEvent(XmlPullParser.END_TAG, name = el.tagName))
+                    }
+                    Node.TEXT_NODE, Node.CDATA_SECTION_NODE -> {
+                        val value = node.nodeValue.orEmpty()
+                        if (value.isNotEmpty()) {
+                            add(XmlEvent(XmlPullParser.TEXT, text = value))
+                        }
+                    }
+                }
+            }
+            doc.documentElement?.let(::visit)
+            add(XmlEvent(XmlPullParser.END_DOCUMENT))
         }
+
+        private var cursor = 0
+
+        override fun getEventType(): Int = events[cursor].type
+        override fun next(): Int {
+            if (cursor < events.lastIndex) cursor++
+            return events[cursor].type
+        }
+        override fun getName(): String? = events[cursor].name
+        override fun getText(): String? = events[cursor].text
+        override fun getAttributeValue(namespace: String?, name: String?): String? =
+            if (name == null) null else events[cursor].attrs[name]
+        override fun getAttributeCount(): Int = events[cursor].attrs.size
+        override fun getAttributeName(index: Int): String = events[cursor].attrs.keys.elementAt(index)
+        override fun getAttributeValue(index: Int): String = events[cursor].attrs.values.elementAt(index)
+
+        override fun setFeature(name: String?, state: Boolean) = Unit
+        override fun getFeature(name: String?): Boolean = false
+        override fun setProperty(name: String?, value: Any?) = Unit
+        override fun getProperty(name: String?): Any? = null
+        override fun setInput(reader: Reader?) = Unit
+        override fun setInput(inputStream: InputStream?, inputEncoding: String?) = Unit
+        override fun getInputEncoding(): String = "UTF-8"
+        override fun defineEntityReplacementText(entityName: String?, replacementText: String?) = Unit
+        override fun getNamespaceCount(depth: Int): Int = 0
+        override fun getNamespacePrefix(pos: Int): String? = null
+        override fun getNamespaceUri(pos: Int): String? = null
+        override fun getNamespace(prefix: String?): String? = null
+        override fun getDepth(): Int = 0
+        override fun getPositionDescription(): String = ""
+        override fun getLineNumber(): Int = 0
+        override fun getColumnNumber(): Int = 0
+        override fun isWhitespace(): Boolean = events[cursor].text?.isBlank() == true
+        override fun getTextCharacters(holderForStartAndLength: IntArray?): CharArray =
+            (events[cursor].text ?: "").toCharArray()
+        override fun getNamespace(): String = ""
+        override fun getPrefix(): String? = null
+        override fun isEmptyElementTag(): Boolean = false
+        override fun getAttributeNamespace(index: Int): String = ""
+        override fun getAttributePrefix(index: Int): String? = null
+        override fun getAttributeType(index: Int): String = "CDATA"
+        override fun isAttributeDefault(index: Int): Boolean = false
+        override fun nextToken(): Int = next()
+        override fun require(type: Int, namespace: String?, name: String?) = Unit
+        override fun nextText(): String = if (next() == XmlPullParser.TEXT) (getText() ?: "") else ""
+        override fun nextTag(): Int = next()
     }
 
     // ==================== WORD (.docx / .doc) ====================
@@ -344,14 +441,21 @@ object DocumentParser {
 
     // ==================== EXCEL (.xlsx / .csv / .xls) ====================
 
+    private data class SharedStringEntry(
+        val text: String,
+        val hasPreConvertedRuns: Boolean
+    )
+
     fun parseXlsxStream(title: String, input: InputStream): ParsedDocument.ExcelDocument {
         val entries = readZipEntries(input) { name ->
             name == "xl/workbook.xml" ||
                 name == "xl/_rels/workbook.xml.rels" ||
                 name == "xl/sharedStrings.xml" ||
+                name == "xl/styles.xml" ||
                 (name.startsWith("xl/worksheets/") && name.endsWith(".xml"))
         }
 
+        val bijoyStyleIndices = entries["xl/styles.xml"]?.let(::parseXlsxStylesBijoyXfSet) ?: emptySet()
         val sharedStrings = entries["xl/sharedStrings.xml"]?.let(::parseSharedStrings) ?: emptyList()
         val relTargets = entries["xl/_rels/workbook.xml.rels"]?.let(::parseRelationships) ?: emptyMap()
         val sheetMeta = entries["xl/workbook.xml"]?.let(::parseWorkbookSheets) ?: emptyList()
@@ -365,7 +469,7 @@ object DocumentParser {
                 }
                 val sheetBytes = relPath?.let { entries[it] }
                 if (sheetBytes != null) {
-                    val rows = parseWorksheetXml(sheetBytes, sharedStrings)
+                    val rows = parseWorksheetXml(sheetBytes, sharedStrings, bijoyStyleIndices)
                     sheets.add(ExcelSheet(name = sheetName, rows = rows))
                 }
             }
@@ -376,7 +480,7 @@ object DocumentParser {
                 .filter { it.startsWith("xl/worksheets/") && it.endsWith(".xml") }
                 .sorted()
                 .forEachIndexed { idx, path ->
-                    val rows = parseWorksheetXml(entries.getValue(path), sharedStrings)
+                    val rows = parseWorksheetXml(entries.getValue(path), sharedStrings, bijoyStyleIndices)
                     sheets.add(ExcelSheet(name = "Sheet ${idx + 1}", rows = rows))
                 }
         }
@@ -385,12 +489,72 @@ object DocumentParser {
         return ParsedDocument.ExcelDocument(title = title, sheets = sheets, note = note)
     }
 
-    private fun parseSharedStrings(bytes: ByteArray): List<String> {
-        val list = mutableListOf<String>()
+    private fun parseXlsxStylesBijoyXfSet(bytes: ByteArray): Set<Int> {
+        val fontIsBijoy = mutableListOf<Boolean>()
+        val bijoyXfIndices = mutableSetOf<Int>()
+        val parser = newXmlParser(bytes)
+
+        var inFonts = false
+        var inFont = false
+        var currentFontBijoy = false
+        var inCellXfs = false
+        var xfIndex = 0
+
+        var event = parser.eventType
+        while (event != XmlPullParser.END_DOCUMENT) {
+            when (event) {
+                XmlPullParser.START_TAG -> {
+                    when (parser.name) {
+                        "fonts" -> inFonts = true
+                        "font" -> if (inFonts) {
+                            inFont = true
+                            currentFontBijoy = false
+                        }
+                        "name" -> if (inFont) {
+                            val fontName = parser.getAttributeValue(null, "val")
+                            if (BijoyUnicodeConverter.isBijoyFontName(fontName)) {
+                                currentFontBijoy = true
+                            }
+                        }
+                        "cellXfs" -> {
+                            inCellXfs = true
+                            xfIndex = 0
+                        }
+                        "xf" -> if (inCellXfs) {
+                            val fontId = parser.getAttributeValue(null, "fontId")?.toIntOrNull()
+                            if (fontId != null && fontId in fontIsBijoy.indices && fontIsBijoy[fontId]) {
+                                bijoyXfIndices.add(xfIndex)
+                            }
+                            xfIndex++
+                        }
+                    }
+                }
+                XmlPullParser.END_TAG -> {
+                    when (parser.name) {
+                        "font" -> if (inFont) {
+                            fontIsBijoy.add(currentFontBijoy)
+                            inFont = false
+                        }
+                        "fonts" -> inFonts = false
+                        "cellXfs" -> inCellXfs = false
+                    }
+                }
+            }
+            event = parser.next()
+        }
+        return bijoyXfIndices
+    }
+
+    private fun parseSharedStrings(bytes: ByteArray): List<SharedStringEntry> {
+        val list = mutableListOf<SharedStringEntry>()
         val parser = newXmlParser(bytes)
         var inSi = false
+        var inRichRun = false
+        var runIsBijoy = false
+        var siHadBijoyRun = false
         var inText = false
-        val sb = StringBuilder()
+        val siBuf = StringBuilder()
+        val runBuf = StringBuilder()
 
         var event = parser.eventType
         while (event != XmlPullParser.END_DOCUMENT) {
@@ -399,19 +563,64 @@ object DocumentParser {
                     when (parser.name) {
                         "si" -> {
                             inSi = true
-                            sb.clear()
+                            inRichRun = false
+                            runIsBijoy = false
+                            siHadBijoyRun = false
+                            siBuf.clear()
+                            runBuf.clear()
                         }
-                        "t" -> if (inSi) inText = true
+                        "r" -> if (inSi) {
+                            inRichRun = true
+                            runIsBijoy = false
+                            runBuf.clear()
+                        }
+                        "rFont" -> if (inSi && inRichRun) {
+                            val fontName = parser.getAttributeValue(null, "val")
+                            if (BijoyUnicodeConverter.isBijoyFontName(fontName)) {
+                                runIsBijoy = true
+                            }
+                        }
+                        "t" -> if (inSi) {
+                            inText = true
+                            if (!inRichRun) runBuf.clear()
+                        }
                     }
                 }
                 XmlPullParser.TEXT -> {
-                    if (inText) sb.append(parser.text.orEmpty())
+                    if (inText) runBuf.append(parser.text.orEmpty())
                 }
                 XmlPullParser.END_TAG -> {
                     when (parser.name) {
-                        "t" -> inText = false
+                        "t" -> {
+                            if (inText && !inRichRun) {
+                                siBuf.append(runBuf.toString())
+                                runBuf.clear()
+                            }
+                            inText = false
+                        }
+                        "r" -> {
+                            if (inSi && inRichRun) {
+                                val rawRun = runBuf.toString()
+                                if (runIsBijoy) {
+                                    siHadBijoyRun = true
+                                    siBuf.append(BijoyUnicodeConverter.convertToUnicode(rawRun))
+                                } else {
+                                    siBuf.append(rawRun)
+                                }
+                                runBuf.clear()
+                                inRichRun = false
+                                runIsBijoy = false
+                            }
+                        }
                         "si" -> {
-                            if (inSi) list.add(sb.toString())
+                            if (inSi) {
+                                list.add(
+                                    SharedStringEntry(
+                                        text = siBuf.toString(),
+                                        hasPreConvertedRuns = siHadBijoyRun
+                                    )
+                                )
+                            }
                             inSi = false
                         }
                     }
@@ -456,7 +665,11 @@ object DocumentParser {
         return result
     }
 
-    private fun parseWorksheetXml(bytes: ByteArray, sharedStrings: List<String>): List<List<String>> {
+    private fun parseWorksheetXml(
+        bytes: ByteArray,
+        sharedStrings: List<SharedStringEntry>,
+        bijoyStyleIndices: Set<Int>
+    ): List<List<String>> {
         val rawRows = mutableListOf<Map<Int, String>>()
         var maxCol = 0
         val parser = newXmlParser(bytes)
@@ -465,6 +678,7 @@ object DocumentParser {
         var currentRow = mutableMapOf<Int, String>()
         var currentColIdx = 0
         var cellType = ""
+        var cellStyleIsBijoy = false
         var inVal = false
         var inInlineText = false
         val valBuf = StringBuilder()
@@ -483,6 +697,8 @@ object DocumentParser {
                                 val ref = parser.getAttributeValue(null, "r").orEmpty()
                                 currentColIdx = columnRefToIndex(ref) ?: currentRow.size
                                 cellType = parser.getAttributeValue(null, "t").orEmpty()
+                                val styleIdx = parser.getAttributeValue(null, "s")?.toIntOrNull()
+                                cellStyleIsBijoy = styleIdx != null && styleIdx in bijoyStyleIndices
                                 valBuf.clear()
                             }
                         }
@@ -505,10 +721,34 @@ object DocumentParser {
                                 val resolved = when (cellType) {
                                     "s" -> {
                                         val idx = raw.trim().toIntOrNull()
-                                        if (idx != null && idx in sharedStrings.indices) sharedStrings[idx] else raw
+                                        if (idx != null && idx in sharedStrings.indices) {
+                                            val entry = sharedStrings[idx]
+                                            if (entry.hasPreConvertedRuns) {
+                                                entry.text
+                                            } else if (cellStyleIsBijoy || BijoyUnicodeConverter.looksLikeBijoyAnsi(entry.text)) {
+                                                BijoyUnicodeConverter.convertToUnicode(entry.text)
+                                            } else {
+                                                entry.text
+                                            }
+                                        } else {
+                                            raw
+                                        }
                                     }
                                     "b" -> if (raw.trim() == "1") "TRUE" else "FALSE"
-                                    else -> raw
+                                    "inlineStr", "str" -> {
+                                        if (cellStyleIsBijoy || BijoyUnicodeConverter.looksLikeBijoyAnsi(raw)) {
+                                            BijoyUnicodeConverter.convertToUnicode(raw)
+                                        } else {
+                                            raw
+                                        }
+                                    }
+                                    else -> {
+                                        if (cellStyleIsBijoy && raw.isNotBlank()) {
+                                            BijoyUnicodeConverter.convertToUnicode(raw)
+                                        } else {
+                                            raw
+                                        }
+                                    }
                                 }
                                 if (resolved.isNotEmpty()) {
                                     currentRow[currentColIdx] = resolved
@@ -552,8 +792,18 @@ object DocumentParser {
         return if (hasLetters && acc > 0) acc - 1 else null
     }
 
+    private fun decodeCsvOrTextBytes(bytes: ByteArray): String {
+        val utf8 = String(bytes, Charsets.UTF_8)
+        if (!utf8.contains('\uFFFD')) return utf8
+        return buildString(bytes.size) {
+            for (b in bytes) {
+                append(BijoyUnicodeConverter.decodeCp1252Byte(b.toInt()))
+            }
+        }
+    }
+
     fun parseCsvText(text: String, forcedSeparator: Char? = null): List<List<String>> {
-        val clean = text.removePrefix("\uFEFF")
+        val clean = BijoyUnicodeConverter.repairCp1252ControlChars(text.removePrefix("\uFEFF"))
         if (clean.isBlank()) return emptyList()
 
         val firstLine = clean.lineSequence().firstOrNull().orEmpty()
@@ -568,6 +818,16 @@ object DocumentParser {
         val field = StringBuilder()
         var inQuotes = false
         var i = 0
+
+        fun normalizeCsvCell(rawCell: String): String {
+            val trimmed = rawCell.trim()
+            return if (BijoyUnicodeConverter.looksLikeBijoyAnsi(trimmed)) {
+                BijoyUnicodeConverter.convertToUnicode(trimmed)
+            } else {
+                trimmed
+            }
+        }
+
         while (i < clean.length) {
             val c = clean[i]
             when {
@@ -585,12 +845,12 @@ object DocumentParser {
                 }
                 c == '"' -> inQuotes = true
                 c == sep -> {
-                    row.add(field.toString().trim())
+                    row.add(normalizeCsvCell(field.toString()))
                     field.clear()
                 }
                 c == '\r' -> Unit
                 c == '\n' -> {
-                    row.add(field.toString().trim())
+                    row.add(normalizeCsvCell(field.toString()))
                     field.clear()
                     if (row.any { it.isNotEmpty() }) {
                         rows.add(row)
@@ -601,7 +861,7 @@ object DocumentParser {
             }
             i++
         }
-        row.add(field.toString().trim())
+        row.add(normalizeCsvCell(field.toString()))
         if (row.any { it.isNotEmpty() }) {
             rows.add(row)
         }
@@ -670,9 +930,16 @@ object DocumentParser {
         var inTable = false
         var inCell = false
         var inParagraph = false
+        var inRun = false
+        var inRPr = false
+        var inDefRPr = false
         var inText = false
 
+        var paraDefaultBijoy = false
+        var runFontIsBijoy: Boolean? = null
+
         val paraBuf = StringBuilder()
+        val runBuf = StringBuilder()
         var currentRows = mutableListOf<List<String>>()
         var currentCells = mutableListOf<String>()
         val cellBuf = StringBuilder()
@@ -705,20 +972,69 @@ object DocumentParser {
                         }
                         "a:p" -> {
                             inParagraph = true
+                            paraDefaultBijoy = false
+                            inRun = false
+                            runFontIsBijoy = null
                             paraBuf.clear()
+                            runBuf.clear()
                         }
-                        "a:t" -> inText = true
+                        "a:defRPr" -> if (inParagraph) inDefRPr = true
+                        "a:r" -> if (inParagraph) {
+                            inRun = true
+                            runFontIsBijoy = null
+                            runBuf.clear()
+                        }
+                        "a:rPr" -> if (inRun) inRPr = true
+                        "a:latin", "a:cs", "a:ea" -> {
+                            val typeface = parser.getAttributeValue(null, "typeface")
+                            if (!typeface.isNullOrBlank()) {
+                                val isBijoy = BijoyUnicodeConverter.isBijoyFontName(typeface)
+                                if (inRPr) {
+                                    if (runFontIsBijoy != true) runFontIsBijoy = isBijoy
+                                } else if (inDefRPr) {
+                                    if (isBijoy) paraDefaultBijoy = true
+                                }
+                            }
+                        }
+                        "a:t" -> if (inParagraph) {
+                            inText = true
+                            if (!inRun) runBuf.clear()
+                        }
                         "a:br" -> if (inParagraph) paraBuf.append('\n')
                     }
                 }
                 XmlPullParser.TEXT -> {
                     if (inText && inParagraph) {
-                        paraBuf.append(parser.text.orEmpty())
+                        runBuf.append(parser.text.orEmpty())
                     }
                 }
                 XmlPullParser.END_TAG -> {
                     when (parser.name) {
-                        "a:t" -> inText = false
+                        "a:t" -> {
+                            if (inText && !inRun) {
+                                val raw = runBuf.toString()
+                                val useBijoy = paraDefaultBijoy || BijoyUnicodeConverter.looksLikeBijoyAnsi(raw)
+                                paraBuf.append(if (useBijoy) BijoyUnicodeConverter.convertToUnicode(raw) else raw)
+                                runBuf.clear()
+                            }
+                            inText = false
+                        }
+                        "a:rPr" -> inRPr = false
+                        "a:defRPr" -> inDefRPr = false
+                        "a:r" -> {
+                            if (inRun) {
+                                val rawRun = runBuf.toString()
+                                val useBijoy = runFontIsBijoy ?: (
+                                    paraDefaultBijoy || BijoyUnicodeConverter.looksLikeBijoyAnsi(rawRun)
+                                )
+                                paraBuf.append(
+                                    if (useBijoy) BijoyUnicodeConverter.convertToUnicode(rawRun) else rawRun
+                                )
+                                runBuf.clear()
+                                inRun = false
+                                runFontIsBijoy = null
+                            }
+                        }
                         "a:p" -> {
                             val txt = paraBuf.toString().trim()
                             if (txt.isNotEmpty()) {
@@ -779,8 +1095,12 @@ object DocumentParser {
         val parser = newXmlParser(bytes)
         val lines = mutableListOf<String>()
         var inParagraph = false
+        var inRun = false
+        var inRPr = false
+        var runFontIsBijoy: Boolean? = null
         var inText = false
         val buf = StringBuilder()
+        val runBuf = StringBuilder()
 
         var event = parser.eventType
         while (event != XmlPullParser.END_DOCUMENT) {
@@ -788,13 +1108,52 @@ object DocumentParser {
                 XmlPullParser.START_TAG -> when (parser.name) {
                     "a:p" -> {
                         inParagraph = true
+                        inRun = false
+                        runFontIsBijoy = null
                         buf.clear()
+                        runBuf.clear()
                     }
-                    "a:t" -> inText = true
+                    "a:r" -> if (inParagraph) {
+                        inRun = true
+                        runFontIsBijoy = null
+                        runBuf.clear()
+                    }
+                    "a:rPr" -> if (inRun) inRPr = true
+                    "a:latin", "a:cs", "a:ea" -> if (inRPr) {
+                        val typeface = parser.getAttributeValue(null, "typeface")
+                        if (!typeface.isNullOrBlank() && BijoyUnicodeConverter.isBijoyFontName(typeface)) {
+                            runFontIsBijoy = true
+                        }
+                    }
+                    "a:t" -> if (inParagraph) {
+                        inText = true
+                        if (!inRun) runBuf.clear()
+                    }
                 }
-                XmlPullParser.TEXT -> if (inText && inParagraph) buf.append(parser.text.orEmpty())
+                XmlPullParser.TEXT -> if (inText && inParagraph) runBuf.append(parser.text.orEmpty())
                 XmlPullParser.END_TAG -> when (parser.name) {
-                    "a:t" -> inText = false
+                    "a:t" -> {
+                        if (inText && !inRun) {
+                            val raw = runBuf.toString()
+                            buf.append(
+                                if (BijoyUnicodeConverter.looksLikeBijoyAnsi(raw)) BijoyUnicodeConverter.convertToUnicode(raw)
+                                else raw
+                            )
+                            runBuf.clear()
+                        }
+                        inText = false
+                    }
+                    "a:rPr" -> inRPr = false
+                    "a:r" -> {
+                        if (inRun) {
+                            val rawRun = runBuf.toString()
+                            val useBijoy = runFontIsBijoy ?: BijoyUnicodeConverter.looksLikeBijoyAnsi(rawRun)
+                            buf.append(if (useBijoy) BijoyUnicodeConverter.convertToUnicode(rawRun) else rawRun)
+                            runBuf.clear()
+                            inRun = false
+                            runFontIsBijoy = null
+                        }
+                    }
                     "a:p" -> {
                         val txt = buf.toString().trim()
                         if (txt.isNotEmpty() && txt.toIntOrNull() == null) {
@@ -829,6 +1188,8 @@ object DocumentParser {
 
     private fun extractReadableTextFromBinary(bytes: ByteArray): List<String> {
         val segments = mutableListOf<String>()
+        val rawLatin = String(bytes, Charsets.ISO_8859_1).lowercase(Locale.US)
+        val binaryMentionsBijoy = rawLatin.contains("sutonny") || rawLatin.contains("bijoy")
 
         // Pass 1: UTF-16LE runs (common in MS Word/PowerPoint/Excel binary streams)
         val utf16Buf = StringBuilder()
@@ -836,8 +1197,16 @@ object DocumentParser {
             val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
             while (bb.remaining() >= 2) {
                 val ch = bb.short.toInt() and 0xFFFF
-                if (ch in 32..126 || ch in 0x0980..0x09FF || ch in 0x00A0..0x024F || ch == 10 || ch == 13) {
-                    utf16Buf.append(ch.toChar())
+                val c = ch.toChar()
+                if (ch in 32..126 ||
+                    ch in 0x0980..0x09FF ||
+                    ch in 0x00A0..0x024F ||
+                    ch == 10 ||
+                    ch == 13 ||
+                    ch == 9 ||
+                    BijoyUnicodeConverter.isCp1252ExtendedChar(c)
+                ) {
+                    utf16Buf.append(c)
                 } else {
                     flushBinaryTextRun(utf16Buf, segments)
                 }
@@ -845,18 +1214,18 @@ object DocumentParser {
             flushBinaryTextRun(utf16Buf, segments)
         }
 
-        // Pass 2: ASCII printable runs if UTF-16LE yielded very little
+        // Pass 2: 8-bit CP1252 printable runs (including Bijoy extended bytes 0x80..0xFF) if UTF-16LE yielded very little
         if (segments.size < 4) {
-            val asciiBuf = StringBuilder()
+            val cp1252Buf = StringBuilder()
             for (b in bytes) {
                 val c = b.toInt() and 0xFF
-                if (c in 32..126 || c == 10 || c == 13 || c == 9) {
-                    asciiBuf.append(c.toChar())
+                if (c in 32..126 || c == 10 || c == 13 || c == 9 || c >= 0x80) {
+                    cp1252Buf.append(BijoyUnicodeConverter.decodeCp1252Byte(c))
                 } else {
-                    flushBinaryTextRun(asciiBuf, segments)
+                    flushBinaryTextRun(cp1252Buf, segments)
                 }
             }
-            flushBinaryTextRun(asciiBuf, segments)
+            flushBinaryTextRun(cp1252Buf, segments)
         }
 
         return segments
@@ -865,6 +1234,16 @@ object DocumentParser {
                     line.startsWith("Microsoft ", ignoreCase = true) ||
                     line.contains("SummaryInformation") ||
                     line.all { !it.isLetterOrDigit() }
+            }
+            .map { line ->
+                if (BijoyUnicodeConverter.looksLikeBijoyAnsi(line) ||
+                    (binaryMentionsBijoy && !BijoyUnicodeConverter.containsUnicodeBengali(line) &&
+                        line.any { it.code > 127 })
+                ) {
+                    BijoyUnicodeConverter.convertToUnicode(line)
+                } else {
+                    line
+                }
             }
             .take(500)
     }
