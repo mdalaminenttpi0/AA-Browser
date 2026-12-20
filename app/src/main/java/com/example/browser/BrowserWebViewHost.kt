@@ -2868,7 +2868,12 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
 
             function ensureDsp() {
                 if (dsp) return dsp;
-                var ctx = new AC();
+                var ctx;
+                try {
+                    ctx = new AC({ latencyHint: 'playback' });
+                } catch (_) {
+                    ctx = new AC();
+                }
 
                 var inputNode = ctx.createGain();
                 var preGain = ctx.createGain();
@@ -2876,7 +2881,7 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
 
                 var bassShelf = ctx.createBiquadFilter();
                 bassShelf.type = 'lowshelf';
-                bassShelf.frequency.value = 78;
+                bassShelf.frequency.value = 75;
 
                 inputNode.connect(preGain);
                 preGain.connect(bassShelf);
@@ -2886,7 +2891,7 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
                 for (var i = 0; i < 20; i++) {
                     var f = ctx.createBiquadFilter();
                     f.type = 'peaking';
-                    f.Q.value = 1.45;
+                    f.Q.value = 2.35;
                     f.frequency.value = 1000;
                     f.gain.value = 0;
                     head.connect(f);
@@ -2894,7 +2899,7 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
                     eqFilters.push(f);
                 }
 
-                // Phase-clean Mid-Side Stereo Widener (no comb-filtering Haas delays!)
+                // Pure zero-phase-shift linear Mid-Side matrix (crystal clear vocals + wide stereo)
                 var splitter = ctx.createChannelSplitter(2);
                 head.connect(splitter);
 
@@ -2908,51 +2913,35 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
 
                 var sideL = ctx.createGain(); sideL.gain.value = 0.5;
                 var sideR = ctx.createGain(); sideR.gain.value = -0.5;
-                var sideRaw = ctx.createGain(); sideRaw.gain.value = 1.0;
+                var sideBus = ctx.createGain(); sideBus.gain.value = 1.0;
                 splitter.connect(sideL, 0);
                 splitter.connect(sideR, 1);
-                sideL.connect(sideRaw);
-                sideR.connect(sideRaw);
-
-                // Keep bass below 135Hz tight in mono center; widen mids & air cleanly above 135Hz
-                var sideBassPass = ctx.createBiquadFilter();
-                sideBassPass.type = 'lowpass';
-                sideBassPass.frequency.value = 135;
-                var sideWidthPass = ctx.createBiquadFilter();
-                sideWidthPass.type = 'highpass';
-                sideWidthPass.frequency.value = 135;
-                sideRaw.connect(sideBassPass);
-                sideRaw.connect(sideWidthPass);
+                sideL.connect(sideBus);
+                sideR.connect(sideBus);
 
                 var midToL = ctx.createGain(); midToL.gain.value = 1.0;
                 var midToR = ctx.createGain(); midToR.gain.value = 1.0;
-                var sideBaseToL = ctx.createGain(); sideBaseToL.gain.value = 1.0;
-                var sideBaseToR = ctx.createGain(); sideBaseToR.gain.value = -1.0;
                 var sideWideToL = ctx.createGain(); sideWideToL.gain.value = 1.0;
                 var sideWideToR = ctx.createGain(); sideWideToR.gain.value = -1.0;
 
                 midBus.connect(midToL);
                 midBus.connect(midToR);
-                sideBassPass.connect(sideBaseToL);
-                sideBassPass.connect(sideBaseToR);
-                sideWidthPass.connect(sideWideToL);
-                sideWidthPass.connect(sideWideToR);
+                sideBus.connect(sideWideToL);
+                sideBus.connect(sideWideToR);
 
                 var leftStage = ctx.createGain(); leftStage.gain.value = 1.0;
                 var rightStage = ctx.createGain(); rightStage.gain.value = 1.0;
                 midToL.connect(leftStage);
-                sideBaseToL.connect(leftStage);
                 sideWideToL.connect(leftStage);
 
                 midToR.connect(rightStage);
-                sideBaseToR.connect(rightStage);
                 sideWideToR.connect(rightStage);
 
                 var merger = ctx.createChannelMerger(2);
                 leftStage.connect(merger, 0, 0);
                 rightStage.connect(merger, 0, 1);
 
-                // Dry + Warm Damped Convolver + Loudness + Transparent Soft Limiter
+                // Dry + Warm Damped Convolver + Loudness + Transparent Brickwall Safety Limiter
                 var dryGain = ctx.createGain(); dryGain.gain.value = 1.0;
                 var wetGain = ctx.createGain(); wetGain.gain.value = 0.0;
                 var convolver = ctx.createConvolver();
@@ -2965,11 +2954,11 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
                 wetGain.connect(postGain);
 
                 var limiter = ctx.createDynamicsCompressor();
-                limiter.threshold.value = -1.5;
-                limiter.knee.value = 10.0;
-                limiter.ratio.value = 3.5;
-                limiter.attack.value = 0.005;
-                limiter.release.value = 0.12;
+                limiter.threshold.value = -0.5;
+                limiter.knee.value = 0.5;
+                limiter.ratio.value = 12.0;
+                limiter.attack.value = 0.001;
+                limiter.release.value = 0.05;
 
                 postGain.connect(limiter);
                 limiter.connect(ctx.destination);
@@ -3016,7 +3005,7 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
                 }
 
                 var activeBands = Math.min(20, c.bandCount || 16);
-                var qVal = activeBands <= 8 ? 1.05 : (activeBands <= 16 ? 1.40 : 1.80);
+                var qVal = activeBands <= 8 ? 1.25 : (activeBands <= 16 ? 2.35 : 2.85);
                 var freqs = c.freqs || [];
                 var gains = c.gains || [];
                 var maxPosDb = 0.0;
@@ -3034,7 +3023,7 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
                 }
 
                 var subScale = (typeof c.subGain === 'number') ? c.subGain : 1.0;
-                var bassDb = (c.bassBoost || 0) * 8.5 * Math.min(1.25, Math.max(0.18, subScale));
+                var bassDb = (c.bassBoost || 0) * 7.5 * Math.min(1.25, Math.max(0.18, subScale));
                 dsp.bassShelf.gain.setTargetAtTime(bassDb, now, t);
 
                 // Automatic input headroom trim prevents 0 dBFS clipping & crackle on high EQ boosts
@@ -3042,9 +3031,10 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
                 var trimDb = totalPeak > 2.0 ? -Math.min(6.0, (totalPeak - 2.0) * 0.42) : 0.0;
                 dsp.preGain.gain.setTargetAtTime(Math.pow(10, trimDb / 20.0), now, t);
 
-                var width = (typeof c.stereoWidth === 'number') ? Math.min(1.65, Math.max(0.85, c.stereoWidth)) : (1.0 + (c.virtualizer3D || 0) * 0.60);
+                var rawWidth = (typeof c.stereoWidth === 'number') ? c.stereoWidth : (1.0 + (c.virtualizer3D || 0) * 0.45);
+                var width = Math.min(1.42, Math.max(0.90, 1.0 + (rawWidth - 1.0) * 0.65));
                 var center = (typeof c.centerGain === 'number') ? c.centerGain : 1.0;
-                dsp.midBus.gain.setTargetAtTime(0.72 + 0.28 * center, now, t);
+                dsp.midBus.gain.setTargetAtTime(0.88 + 0.12 * center, now, t);
                 dsp.sideWideToL.gain.setTargetAtTime(width, now, t);
                 dsp.sideWideToR.gain.setTargetAtTime(-width, now, t);
 
@@ -3061,18 +3051,18 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
                         if (imp) dsp.convolver.buffer = imp;
                         dsp.lastRoom = room;
                     }
-                    var wet = 0.09;
-                    if (room === 'SMALL_ROOM') wet = 0.06;
-                    else if (room === 'MEDIUM_ROOM') wet = 0.09;
-                    else if (room === 'LARGE_ROOM') wet = 0.12;
-                    else if (room === 'MEDIUM_HALL') wet = 0.14;
-                    else if (room === 'LARGE_HALL') wet = 0.16;
-                    else if (room === 'PLATE') wet = 0.11;
+                    var wet = 0.08;
+                    if (room === 'SMALL_ROOM') wet = 0.05;
+                    else if (room === 'MEDIUM_ROOM') wet = 0.08;
+                    else if (room === 'LARGE_ROOM') wet = 0.10;
+                    else if (room === 'MEDIUM_HALL') wet = 0.12;
+                    else if (room === 'LARGE_HALL') wet = 0.14;
+                    else if (room === 'PLATE') wet = 0.09;
                     dsp.wetGain.gain.setTargetAtTime(wet, now, t);
                     dsp.dryGain.gain.setTargetAtTime(0.96, now, t);
                 }
 
-                var loud = 1.0 + (c.loudnessGain || 0) * 0.42;
+                var loud = 1.0 + (c.loudnessGain || 0) * 0.30;
                 dsp.postGain.gain.setTargetAtTime(loud, now, t);
             }
 

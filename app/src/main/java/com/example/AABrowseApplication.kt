@@ -46,6 +46,7 @@ class AABrowseApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         appScope.launch {
+            preferencesRepository.migrateLegacyAudioClarityDefaultsIfNeeded()
             preferencesRepository.settingsFlow
                 .map { it.audioEffectConfig }
                 .distinctUntilChanged()

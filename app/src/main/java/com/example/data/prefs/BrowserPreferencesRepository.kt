@@ -189,6 +189,7 @@ class BrowserPreferencesRepository(private val context: Context) {
         val EQ_SPEAKER_MASK = intPreferencesKey("eq_speaker_mask")
         val EQ_CUSTOM_PRESETS = stringPreferencesKey("eq_custom_presets")
         val EQ_DSP_ENGINE = stringPreferencesKey("eq_dsp_engine")
+        val EQ_CLARITY_MIGRATED_V2 = booleanPreferencesKey("eq_clarity_migrated_v2")
     }
 
     val settingsFlow: Flow<BrowserSettings> = context.browserDataStore.data.map { prefs ->
@@ -259,9 +260,16 @@ class BrowserPreferencesRepository(private val context: Context) {
         val presetId = prefs[Keys.EQ_PRESET_ID] ?: defaultPreset.id
         val bands20 = prefs[Keys.EQ_BANDS_20_CSV]?.let { AudioDspMath.decodeBandsCsv(it) }
             ?: defaultPreset.bands20Db
-        val reverb = prefs[Keys.EQ_REVERB_ROOM]?.let {
+        val rawReverb = prefs[Keys.EQ_REVERB_ROOM]?.let {
             runCatching { ReverbRoom.valueOf(it) }.getOrNull()
         } ?: defaultPreset.reverbRoom
+        val needsLegacyCinemaClarityFix = prefs[Keys.EQ_CLARITY_MIGRATED_V2] != true &&
+            presetId == "3d_cinema" &&
+            rawReverb == ReverbRoom.LARGE_ROOM
+        val reverb = if (needsLegacyCinemaClarityFix) ReverbRoom.NONE else rawReverb
+        val rawVirtualizer = clampEffectUnit(prefs[Keys.EQ_VIRTUALIZER_3D] ?: defaultPreset.virtualizer3D)
+        val rawBass = clampEffectUnit(prefs[Keys.EQ_BASS_BOOST] ?: defaultPreset.bassBoost)
+        val rawLoudness = clampEffectUnit(prefs[Keys.EQ_LOUDNESS_GAIN] ?: defaultPreset.loudnessGain)
         val dspEngine = prefs[Keys.EQ_DSP_ENGINE]?.let {
             runCatching { EqDspEngine.valueOf(it) }.getOrNull()
         } ?: EqDspEngine.AUTO
@@ -270,14 +278,39 @@ class BrowserPreferencesRepository(private val context: Context) {
             bandCount = bandCount,
             presetId = presetId,
             bands20Db = bands20,
-            bassBoost = clampEffectUnit(prefs[Keys.EQ_BASS_BOOST] ?: defaultPreset.bassBoost),
-            virtualizer3D = clampEffectUnit(prefs[Keys.EQ_VIRTUALIZER_3D] ?: defaultPreset.virtualizer3D),
-            loudnessGain = clampEffectUnit(prefs[Keys.EQ_LOUDNESS_GAIN] ?: defaultPreset.loudnessGain),
+            bassBoost = if (needsLegacyCinemaClarityFix && rawBass > defaultPreset.bassBoost) defaultPreset.bassBoost else rawBass,
+            virtualizer3D = if (needsLegacyCinemaClarityFix && rawVirtualizer > defaultPreset.virtualizer3D) defaultPreset.virtualizer3D else rawVirtualizer,
+            loudnessGain = if (needsLegacyCinemaClarityFix && rawLoudness > defaultPreset.loudnessGain) defaultPreset.loudnessGain else rawLoudness,
             reverbRoom = reverb,
             speakerMask = (prefs[Keys.EQ_SPEAKER_MASK] ?: DEFAULT_SPEAKER_MASK) and 0xFF,
             customPresets = customPresets,
             dspEngine = dspEngine
         )
+    }
+
+    suspend fun migrateLegacyAudioClarityDefaultsIfNeeded() {
+        context.browserDataStore.edit { prefs ->
+            if (prefs[Keys.EQ_CLARITY_MIGRATED_V2] == true) return@edit
+            val presetId = prefs[Keys.EQ_PRESET_ID] ?: "3d_cinema"
+            val rawReverb = prefs[Keys.EQ_REVERB_ROOM]
+            if (presetId == "3d_cinema" && rawReverb == ReverbRoom.LARGE_ROOM.name) {
+                val defaultPreset = BUILT_IN_EQ_PRESETS.first { it.id == "3d_cinema" }
+                prefs[Keys.EQ_REVERB_ROOM] = ReverbRoom.NONE.name
+                val virt = prefs[Keys.EQ_VIRTUALIZER_3D]
+                if (virt != null && virt > defaultPreset.virtualizer3D) {
+                    prefs[Keys.EQ_VIRTUALIZER_3D] = defaultPreset.virtualizer3D
+                }
+                val bass = prefs[Keys.EQ_BASS_BOOST]
+                if (bass != null && bass > defaultPreset.bassBoost) {
+                    prefs[Keys.EQ_BASS_BOOST] = defaultPreset.bassBoost
+                }
+                val loud = prefs[Keys.EQ_LOUDNESS_GAIN]
+                if (loud != null && loud > defaultPreset.loudnessGain) {
+                    prefs[Keys.EQ_LOUDNESS_GAIN] = defaultPreset.loudnessGain
+                }
+            }
+            prefs[Keys.EQ_CLARITY_MIGRATED_V2] = true
+        }
     }
 
     suspend fun setThemeMode(mode: ThemeMode) {
@@ -512,6 +545,7 @@ class BrowserPreferencesRepository(private val context: Context) {
             prefs[Keys.EQ_SPEAKER_MASK] = next.speakerMask and 0xFF
             prefs[Keys.EQ_CUSTOM_PRESETS] = AudioDspMath.encodeUserPresets(next.customPresets)
             prefs[Keys.EQ_DSP_ENGINE] = next.dspEngine.name
+            prefs[Keys.EQ_CLARITY_MIGRATED_V2] = true
         }
     }
 
@@ -562,6 +596,7 @@ class BrowserPreferencesRepository(private val context: Context) {
             it[Keys.EQ_SPEAKER_MASK] = eq.speakerMask and 0xFF
             it[Keys.EQ_CUSTOM_PRESETS] = AudioDspMath.encodeUserPresets(eq.customPresets)
             it[Keys.EQ_DSP_ENGINE] = eq.dspEngine.name
+            it[Keys.EQ_CLARITY_MIGRATED_V2] = true
         }
     }
 }

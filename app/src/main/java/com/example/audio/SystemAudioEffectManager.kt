@@ -398,6 +398,8 @@ class SystemAudioEffectManager(context: Context) {
                 releaseDynamicsProcessing()
             }
 
+            var usingDynamicsProcessing = false
+
             // 1. Multi-band per-channel DynamicsProcessing (Android 9+)
             if (tryDynamics) {
                 val dpSuccess = runCatching {
@@ -409,6 +411,7 @@ class SystemAudioEffectManager(context: Context) {
 
                 if (dpSuccess) {
                     eqAttached = true
+                    usingDynamicsProcessing = true
                     bandsCount = config.bandCount.count
                     backend = "Studio ${bandsCount}-Band 3D DSP"
                     releaseFallbackEqualizer()
@@ -435,9 +438,10 @@ class SystemAudioEffectManager(context: Context) {
                 }
             }
 
-            // 3. Hardware BassBoost (skip when strength <= 0 unless previously created)
+            // 3. Hardware BassBoost: when DynamicsProcessing is active, bass shelf is already folded
+            // cleanly in phase-linear FFT so we avoid OEM libbundlewrapper low-mid mud.
             val bassOk = runCatching {
-                val strength = profile.effectiveBassStrength
+                val strength = if (usingDynamicsProcessing) 0 else profile.effectiveBassStrength
                 val existing = bassBoost
                 if (strength <= 0) {
                     existing?.enabled = false
@@ -451,21 +455,17 @@ class SystemAudioEffectManager(context: Context) {
                 }
             }.getOrDefault(false)
 
-            // 4. Hardware 3D Virtualizer (gentle cap on speakers to avoid comb/hollow artifacts)
+            // 4. Hardware 3D Virtualizer: binaural on headphones only; phone speakers stay 100% comb-free
             val virtOk = runCatching {
                 val rawStrength = profile.effectiveVirtualizerStrength
-                val strength = if (headphonesConnected) rawStrength else (rawStrength * 0.50f).toInt()
+                val strength = if (headphonesConnected) (rawStrength * 0.65f).toInt() else 0
                 val existing = virtualizer
                 if (strength <= 0) {
                     existing?.enabled = false
                     false
                 } else {
                     val v = existing ?: Virtualizer(EFFECT_PRIORITY, sessionId).also { virtualizer = it }
-                    val targetMode = if (headphonesConnected) {
-                        Virtualizer.VIRTUALIZATION_MODE_BINAURAL
-                    } else {
-                        Virtualizer.VIRTUALIZATION_MODE_TRANSAURAL
-                    }
+                    val targetMode = Virtualizer.VIRTUALIZATION_MODE_BINAURAL
                     if (lastVirtMode != targetMode) {
                         runCatching {
                             if (v.canVirtualize(AudioFormat.CHANNEL_OUT_STEREO, targetMode)) {
@@ -483,9 +483,10 @@ class SystemAudioEffectManager(context: Context) {
                 }
             }.getOrDefault(false)
 
-            // 5. System Loudness Enhancer (safely capped to prevent digital clipping noise)
+            // 5. System Loudness Enhancer (gentle headroom-safe cap to avoid noise-floor pumping)
             val loudOk = runCatching {
-                val gainMb = profile.effectiveLoudnessMb.coerceIn(0, 650)
+                val rawGainMb = (profile.effectiveLoudnessMb * 0.58f).toInt().coerceIn(0, 400)
+                val gainMb = if (rawGainMb < 60) 0 else rawGainMb
                 val existing = loudnessEnhancer
                 if (gainMb <= 0) {
                     existing?.enabled = false
@@ -522,9 +523,20 @@ class SystemAudioEffectManager(context: Context) {
             return result
         }
 
-        private fun computeHeadroomTrimDb(profile: SpatialDspProfile): Float {
-            val maxL = profile.leftChannelGainsDb.maxOrNull() ?: 0f
-            val maxR = profile.rightChannelGainsDb.maxOrNull() ?: 0f
+        private fun bassShelfDbFor(hz: Int, bassBoostPeakDb: Float): Float {
+            if (bassBoostPeakDb <= 0.01f) return 0f
+            val slope = when {
+                hz <= 65 -> 1.0f
+                hz <= 105 -> 0.70f
+                hz <= 150 -> 0.35f
+                else -> 0f
+            }
+            return bassBoostPeakDb * slope
+        }
+
+        private fun computeHeadroomTrimDb(leftGains: List<Float>, rightGains: List<Float>): Float {
+            val maxL = leftGains.maxOrNull() ?: 0f
+            val maxR = rightGains.maxOrNull() ?: 0f
             val peakDb = maxOf(maxL, maxR)
             return if (peakDb > 2.0f) {
                 -((peakDb - 2.0f) * 0.45f).coerceIn(0f, 5.5f)
@@ -571,8 +583,18 @@ class SystemAudioEffectManager(context: Context) {
             profile: SpatialDspProfile
         ): DynamicsProcessing {
             val targetBands = mode.count
-            val cutoffs = computeUpperCutoffsHz(mode.frequenciesHz)
-            val trimDb = computeHeadroomTrimDb(profile)
+            val freqs = mode.frequenciesHz
+            val cutoffs = computeUpperCutoffsHz(freqs)
+            val bassBoostPeakDb = (profile.effectiveBassStrength / 1000f) * 5.5f
+            val leftBands = List(targetBands) { i ->
+                val hz = freqs.getOrElse(i) { 1000 }
+                clampEqDb(profile.leftChannelGainsDb.getOrElse(i) { 0f } + bassShelfDbFor(hz, bassBoostPeakDb))
+            }
+            val rightBands = List(targetBands) { i ->
+                val hz = freqs.getOrElse(i) { 1000 }
+                clampEqDb(profile.rightChannelGainsDb.getOrElse(i) { 0f } + bassShelfDbFor(hz, bassBoostPeakDb))
+            }
+            val trimDb = computeHeadroomTrimDb(leftBands, rightBands)
             val cfg = DynamicsProcessing.Config.Builder(
                 variant,
                 2,
@@ -588,14 +610,8 @@ class SystemAudioEffectManager(context: Context) {
                 val rightEq = DynamicsProcessing.Eq(true, true, targetBands)
                 for (i in 0 until targetBands) {
                     val cf = cutoffs[i]
-                    leftEq.setBand(
-                        i,
-                        DynamicsProcessing.EqBand(true, cf, profile.leftChannelGainsDb.getOrElse(i) { 0f })
-                    )
-                    rightEq.setBand(
-                        i,
-                        DynamicsProcessing.EqBand(true, cf, profile.rightChannelGainsDb.getOrElse(i) { 0f })
-                    )
+                    leftEq.setBand(i, DynamicsProcessing.EqBand(true, cf, leftBands[i]))
+                    rightEq.setBand(i, DynamicsProcessing.EqBand(true, cf, rightBands[i]))
                 }
                 setInputGainByChannelIndex(0, profile.leftInputGainDb + trimDb)
                 setInputGainByChannelIndex(1, profile.rightInputGainDb + trimDb)
@@ -606,10 +622,10 @@ class SystemAudioEffectManager(context: Context) {
                         true,
                         true,
                         0,
-                        3.0f,
-                        90.0f,
-                        4.0f,
-                        -1.5f,
+                        1.5f,
+                        60.0f,
+                        6.0f,
+                        -1.0f,
                         0.0f
                     )
                 )
@@ -623,8 +639,18 @@ class SystemAudioEffectManager(context: Context) {
             profile: SpatialDspProfile
         ): Boolean {
             val targetBands = mode.count
-            val cutoffs = computeUpperCutoffsHz(mode.frequenciesHz)
-            val trimDb = computeHeadroomTrimDb(profile)
+            val freqs = mode.frequenciesHz
+            val cutoffs = computeUpperCutoffsHz(freqs)
+            val bassBoostPeakDb = (profile.effectiveBassStrength / 1000f) * 5.5f
+            val leftBands = List(targetBands) { i ->
+                val hz = freqs.getOrElse(i) { 1000 }
+                clampEqDb(profile.leftChannelGainsDb.getOrElse(i) { 0f } + bassShelfDbFor(hz, bassBoostPeakDb))
+            }
+            val rightBands = List(targetBands) { i ->
+                val hz = freqs.getOrElse(i) { 1000 }
+                clampEqDb(profile.rightChannelGainsDb.getOrElse(i) { 0f } + bassShelfDbFor(hz, bassBoostPeakDb))
+            }
+            val trimDb = computeHeadroomTrimDb(leftBands, rightBands)
             dp.setInputGainbyChannel(0, profile.leftInputGainDb + trimDb)
             dp.setInputGainbyChannel(1, profile.rightInputGainDb + trimDb)
             for (i in 0 until targetBands) {
@@ -632,12 +658,12 @@ class SystemAudioEffectManager(context: Context) {
                 dp.setPostEqBandByChannelIndex(
                     0,
                     i,
-                    DynamicsProcessing.EqBand(true, cf, profile.leftChannelGainsDb.getOrElse(i) { 0f })
+                    DynamicsProcessing.EqBand(true, cf, leftBands[i])
                 )
                 dp.setPostEqBandByChannelIndex(
                     1,
                     i,
-                    DynamicsProcessing.EqBand(true, cf, profile.rightChannelGainsDb.getOrElse(i) { 0f })
+                    DynamicsProcessing.EqBand(true, cf, rightBands[i])
                 )
             }
             return dp.enableSafely()
