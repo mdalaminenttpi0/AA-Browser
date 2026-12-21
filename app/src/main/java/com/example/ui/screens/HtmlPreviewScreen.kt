@@ -989,6 +989,15 @@ private fun HtmlWebViewPane(
                     return !target.startsWith("about:", ignoreCase = true) &&
                         !target.startsWith("data:", ignoreCase = true)
                 }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: android.webkit.RenderProcessGoneDetail?
+                ): Boolean {
+                    latestOnWebViewAvailable(null)
+                    view?.let { com.example.browser.safeDestroyWebView(it, rendererAlreadyGone = true) }
+                    return true
+                }
             }
             webChromeClient = object : WebChromeClient() {
                 override fun onReceivedTitle(view: WebView?, title: String?) {
@@ -1022,12 +1031,7 @@ private fun HtmlWebViewPane(
         latestOnWebViewAvailable(webView)
         onDispose {
             latestOnWebViewAvailable(null)
-            (webView.parent as? ViewGroup)?.removeView(webView)
-            webView.stopLoading()
-            webView.onPause()
-            webView.loadUrl("about:blank")
-            webView.removeAllViews()
-            webView.destroy()
+            com.example.browser.safeDestroyWebView(webView, rendererAlreadyGone = false)
         }
     }
 

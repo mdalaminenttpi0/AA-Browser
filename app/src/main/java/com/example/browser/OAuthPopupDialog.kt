@@ -56,19 +56,17 @@ internal class AuthPopupSession(
     var progress by mutableIntStateOf(15)
     var canGoBack by mutableStateOf(false)
     private var disposed = false
+    private var rendererGone = false
+
+    fun markRendererGone() {
+        rendererGone = true
+    }
 
     fun disposeSafely() {
         if (disposed) return
         disposed = true
         runCatching { CookieManager.getInstance().flush() }
-        runCatching {
-            (webView.parent as? ViewGroup)?.removeView(webView)
-            webView.stopLoading()
-            webView.onPause()
-            webView.loadUrl("about:blank")
-            webView.removeAllViews()
-            webView.destroy()
-        }
+        safeDestroyWebView(webView, rendererAlreadyGone = rendererGone)
     }
 }
 

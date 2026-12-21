@@ -8,6 +8,8 @@ import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.Message
 import android.print.PrintAttributes
 import android.print.PrintManager
@@ -102,12 +104,35 @@ internal data class AppliedWebConfig(
     val isGoogleAuthMode: Boolean = false
 )
 
+private val mainTeardownHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
+
+internal fun safeDestroyWebView(wv: WebView, rendererAlreadyGone: Boolean = false) {
+    (wv as? BackgroundPlayWebView)?.let {
+        it.isDestroyedSafely = true
+        it.keepAliveInBackground = false
+    }
+    runCatching { (wv.parent as? ViewGroup)?.removeView(wv) }
+    runCatching { wv.webChromeClient = null }
+    if (!rendererAlreadyGone) {
+        runCatching { wv.stopLoading() }
+        runCatching { wv.onPause() }
+    }
+    runCatching { wv.removeAllViews() }
+    // Defer destroy() until the current WebViewClient/IPC callback stack finishes unwinding
+    mainTeardownHandler.post {
+        runCatching { wv.destroy() }
+    }
+}
+
 private class BackgroundPlayWebView(context: Context) : WebView(context) {
+    @Volatile
+    var isDestroyedSafely: Boolean = false
+
     var keepAliveInBackground: Boolean = false
         set(value) {
             if (field == value) return
             field = value
-            if (isAttachedToWindow) {
+            if (isAttachedToWindow && !isDestroyedSafely) {
                 if (value) {
                     super.onWindowVisibilityChanged(VISIBLE)
                     super.onVisibilityChanged(this, VISIBLE)
@@ -120,7 +145,7 @@ private class BackgroundPlayWebView(context: Context) : WebView(context) {
         }
 
     override fun onWindowVisibilityChanged(visibility: Int) {
-        if (keepAliveInBackground) {
+        if (keepAliveInBackground && !isDestroyedSafely) {
             super.onWindowVisibilityChanged(VISIBLE)
         } else {
             super.onWindowVisibilityChanged(visibility)
@@ -128,7 +153,7 @@ private class BackgroundPlayWebView(context: Context) : WebView(context) {
     }
 
     override fun dispatchWindowVisibilityChanged(visibility: Int) {
-        if (keepAliveInBackground) {
+        if (keepAliveInBackground && !isDestroyedSafely) {
             super.dispatchWindowVisibilityChanged(VISIBLE)
         } else {
             super.dispatchWindowVisibilityChanged(visibility)
@@ -136,7 +161,7 @@ private class BackgroundPlayWebView(context: Context) : WebView(context) {
     }
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
-        if (keepAliveInBackground) {
+        if (keepAliveInBackground && !isDestroyedSafely) {
             super.onVisibilityChanged(changedView, VISIBLE)
         } else {
             super.onVisibilityChanged(changedView, visibility)
@@ -144,7 +169,7 @@ private class BackgroundPlayWebView(context: Context) : WebView(context) {
     }
 
     override fun onScreenStateChanged(screenState: Int) {
-        if (keepAliveInBackground && screenState != SCREEN_STATE_ON) {
+        if (keepAliveInBackground && !isDestroyedSafely && screenState != SCREEN_STATE_ON) {
             super.onScreenStateChanged(SCREEN_STATE_ON)
         } else {
             super.onScreenStateChanged(screenState)
@@ -246,7 +271,7 @@ class WebViewPool {
 
         val maxLive = when {
             isLowRamDevice(context) -> if (backgroundPlay) 2 else 1
-            backgroundPlay -> 5
+            backgroundPlay -> 3
             else -> DEFAULT_MAX_LIVE_WEBVIEWS
         }
         evictOldestIfNeeded(keepTabId = tab.id, maxLive = maxLive)
@@ -326,15 +351,27 @@ class WebViewPool {
     }
 
     private fun teardownWebView(wv: WebView, rendererAlreadyGone: Boolean) {
-        (wv as? BackgroundPlayWebView)?.keepAliveInBackground = false
-        (wv.parent as? ViewGroup)?.removeView(wv)
-        if (!rendererAlreadyGone) {
-            wv.stopLoading()
-            wv.onPause()
-            wv.loadUrl("about:blank")
+        safeDestroyWebView(wv, rendererAlreadyGone = rendererAlreadyGone)
+    }
+
+    fun trimInactiveTabs(keepTabId: String? = null) {
+        val protectedIds = buildSet {
+            if (!keepTabId.isNullOrBlank()) add(keepTabId)
+            lastMediaTabId?.let { if (it.isNotBlank()) add(it) }
+            lastUsedOrder.lastOrNull()?.let { add(it) }
         }
-        wv.removeAllViews()
-        wv.destroy()
+        val toEvict = views.keys.filter { it !in protectedIds }
+        toEvict.forEach { candidateId ->
+            val wv = views.remove(candidateId) ?: return@forEach
+            appliedConfigs.remove(candidateId)
+            activeStateTrack.remove(candidateId)
+            val bundle = Bundle()
+            runCatching { wv.saveState(bundle) }
+            if (!bundle.isEmpty) {
+                savedStates[candidateId] = bundle
+            }
+            teardownWebView(wv, rendererAlreadyGone = false)
+        }
     }
 
     private fun markUsed(tabId: String) {
@@ -344,15 +381,19 @@ class WebViewPool {
 
     fun prepareForBackground(backgroundPlay: Boolean) {
         isAppInBackground = true
-        views.values.forEach { wv ->
-            (wv as? BackgroundPlayWebView)?.keepAliveInBackground = backgroundPlay
-            if (backgroundPlay) {
+        val mediaId = lastMediaTabId
+        views.forEach { (id, wv) ->
+            val isMediaTarget = backgroundPlay && (id == mediaId || (mediaId == null && views.size == 1))
+            (wv as? BackgroundPlayWebView)?.keepAliveInBackground = isMediaTarget
+            if (isMediaTarget) {
                 wv.onResume()
                 wv.resumeTimers()
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                 }
                 wv.evaluateJavascript(buildBackgroundPlayJs(enabled = true, inBackground = true), null)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
             }
         }
     }
@@ -361,9 +402,11 @@ class WebViewPool {
         isAppInBackground = true
         activeStateTrack.clear()
         lastBackgroundPlayApplied = null
-        views.values.forEach { wv ->
-            (wv as? BackgroundPlayWebView)?.keepAliveInBackground = backgroundPlay
-            if (backgroundPlay) {
+        val mediaId = lastMediaTabId
+        views.forEach { (id, wv) ->
+            val isMediaTarget = backgroundPlay && (id == mediaId || (mediaId == null && views.size == 1))
+            (wv as? BackgroundPlayWebView)?.keepAliveInBackground = isMediaTarget
+            if (isMediaTarget) {
                 wv.keepScreenOn = false
                 wv.onResume()
                 wv.resumeTimers()
@@ -373,7 +416,8 @@ class WebViewPool {
                 wv.evaluateJavascript(buildBackgroundPlayJs(enabled = true, inBackground = true), null)
                 listOf(150L, 500L).forEach { delayMs ->
                     wv.postDelayed({
-                        if (isAppInBackground && (wv as? BackgroundPlayWebView)?.keepAliveInBackground == true) {
+                        val bpView = wv as? BackgroundPlayWebView
+                        if (isAppInBackground && bpView?.isDestroyedSafely != true && bpView?.keepAliveInBackground == true) {
                             wv.onResume()
                             wv.resumeTimers()
                             wv.evaluateJavascript("window.__aaResumeBgMedia && window.__aaResumeBgMedia();", null)
@@ -384,9 +428,11 @@ class WebViewPool {
                 wv.keepScreenOn = false
                 wv.evaluateJavascript("window.__aaInBg = false;", null)
                 wv.onPause()
-                wv.pauseTimers()
+                if (!backgroundPlay || mediaId == null) {
+                    wv.pauseTimers()
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, false)
+                    wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
                 }
             }
         }
@@ -542,7 +588,8 @@ class WebViewPool {
                     null
                 )
                 wv.postDelayed({
-                    if ((wv as? BackgroundPlayWebView)?.keepAliveInBackground == true) {
+                    val bpView = wv as? BackgroundPlayWebView
+                    if (bpView?.isDestroyedSafely != true && bpView?.keepAliveInBackground == true) {
                         wv.onResume()
                         wv.resumeTimers()
                         wv.evaluateJavascript(
@@ -558,9 +605,11 @@ class WebViewPool {
     private fun updateActiveStates(activeTabId: String, backgroundPlay: Boolean) {
         val bgChanged = lastBackgroundPlayApplied != backgroundPlay
         lastBackgroundPlayApplied = backgroundPlay
+        val mediaId = lastMediaTabId
         views.forEach { (id, wv) ->
-            (wv as? BackgroundPlayWebView)?.keepAliveInBackground = backgroundPlay
-            val shouldBeActive = (id == activeTabId || backgroundPlay)
+            val isMediaAlive = backgroundPlay && id == mediaId
+            val shouldBeActive = (id == activeTabId || isMediaAlive)
+            (wv as? BackgroundPlayWebView)?.keepAliveInBackground = isMediaAlive
             if (!bgChanged && activeStateTrack[id] == shouldBeActive) return@forEach
             activeStateTrack[id] = shouldBeActive
             if (shouldBeActive) {
@@ -573,7 +622,7 @@ class WebViewPool {
                 wv.keepScreenOn = false
                 wv.onPause()
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, false)
+                    wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
                 }
             }
         }
@@ -1476,10 +1525,16 @@ fun BrowserWebViewHost(
                             view: WebView?,
                             detail: RenderProcessGoneDetail?
                         ): Boolean {
+                            if (view != null && pool.get(tab.id) !== view) {
+                                safeDestroyWebView(view, rendererAlreadyGone = true)
+                                return true
+                            }
                             appAudioManager?.setWebAudioDspActive(tab.id, false)
-                            onMediaPlayingChanged(tab.id, false)
                             pool.destroy(tab.id, rendererAlreadyGone = true)
-                            onRenderProcessCrashed(tab.id)
+                            wv.post {
+                                onMediaPlayingChanged(tab.id, false)
+                                onRenderProcessCrashed(tab.id)
+                            }
                             return true
                         }
                     }
@@ -1557,10 +1612,7 @@ fun BrowserWebViewHost(
                             val cleanupRunnable = Runnable {
                                 if (!handled) {
                                     handled = true
-                                    runCatching {
-                                        tempWebView.stopLoading()
-                                        tempWebView.destroy()
-                                    }
+                                    safeDestroyWebView(tempWebView)
                                 }
                             }
                             parentView.postDelayed(cleanupRunnable, 3000L)
@@ -1598,10 +1650,7 @@ fun BrowserWebViewHost(
                                         return false
                                     }
 
-                                    runCatching {
-                                        tempWebView.stopLoading()
-                                        tempWebView.destroy()
-                                    }
+                                    safeDestroyWebView(tempWebView)
                                     if (HiddenLinkGuard.isHttpOrHttps(popupUrl)) {
                                         val tappedMain = recentTap?.mainUrl?.takeIf {
                                             HiddenLinkGuard.isHttpOrHttps(it)
@@ -1630,6 +1679,17 @@ fun BrowserWebViewHost(
 
                                 override fun onPageStarted(v: WebView?, url: String?, favicon: Bitmap?) {
                                     interceptPopup(url, fromOverrideLoading = false)
+                                }
+
+                                @RequiresApi(Build.VERSION_CODES.O)
+                                override fun onRenderProcessGone(
+                                    v: WebView?,
+                                    detail: RenderProcessGoneDetail?
+                                ): Boolean {
+                                    handled = true
+                                    parentView.removeCallbacks(cleanupRunnable)
+                                    safeDestroyWebView(v ?: tempWebView, rendererAlreadyGone = true)
+                                    return true
                                 }
                             }
                             transport.webView = tempWebView
@@ -1992,6 +2052,16 @@ private fun configureOAuthPopupWebView(
         ) {
             callback?.backToSafety(true)
         }
+
+        @RequiresApi(Build.VERSION_CODES.O)
+        override fun onRenderProcessGone(
+            view: WebView?,
+            detail: RenderProcessGoneDetail?
+        ): Boolean {
+            session.markRendererGone()
+            popupWebView.post { onClose() }
+            return true
+        }
     }
 
     popupWebView.webChromeClient = object : WebChromeClient() {
@@ -2055,9 +2125,10 @@ private fun suppressRequestedWithHeaderIfSupported(ws: WebSettings) {
 
 @androidx.annotation.OptIn(WebSettingsCompat.ExperimentalBackForwardCache::class)
 private fun enableBackForwardCacheIfSupported(ws: WebSettings) {
+    // Experimental BFCache pins full DOM/JS heaps in renderer memory and can trigger code -1 kills
     if (WebViewFeature.isFeatureSupported(WebViewFeature.BACK_FORWARD_CACHE)) {
         runCatching {
-            WebSettingsCompat.setBackForwardCacheEnabled(ws, true)
+            WebSettingsCompat.setBackForwardCacheEnabled(ws, false)
         }
     }
 }

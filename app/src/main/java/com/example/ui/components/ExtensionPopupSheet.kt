@@ -200,15 +200,21 @@ fun ExtensionPopupSheet(
                                         null
                                     )
                                 }
+
+                                override fun onRenderProcessGone(
+                                    view: WebView?,
+                                    detail: android.webkit.RenderProcessGoneDetail?
+                                ): Boolean {
+                                    view?.let { com.example.browser.safeDestroyWebView(it, rendererAlreadyGone = true) }
+                                    onDismiss()
+                                    return true
+                                }
                             }
                             loadUrl(entryUrl)
                         }
                     },
                     onRelease = { wv ->
-                        wv.stopLoading()
-                        wv.loadUrl("about:blank")
-                        wv.removeAllViews()
-                        wv.destroy()
+                        com.example.browser.safeDestroyWebView(wv, rendererAlreadyGone = false)
                     }
                 )
             }

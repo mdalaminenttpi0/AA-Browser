@@ -104,4 +104,15 @@ class AABrowseApplication : Application() {
             preferencesRepository.updateAudioEffectConfig { config }
         }
     }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+            level == android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+        ) {
+            mainHandler.post {
+                activeWebViewPool?.trimInactiveTabs(keepTabId = activeMediaTabId)
+            }
+        }
+    }
 }
