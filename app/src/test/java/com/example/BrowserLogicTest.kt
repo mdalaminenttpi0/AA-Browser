@@ -967,6 +967,9 @@ class BrowserLogicTest {
             targetDurationMs = com.example.ui.components.LAUNCH_INTRO_DURATION_MS
         )
         assertEquals(1.0, scaleFor2s, 0.001)
+        assertTrue(com.example.ui.components.isPreferredSoftwareCodecName("c2.android.avc.decoder"))
+        assertTrue(com.example.ui.components.isPreferredSoftwareCodecName("OMX.google.h264.decoder"))
+        assertFalse(com.example.ui.components.isPreferredSoftwareCodecName("c2.goldfish.h264.decoder"))
     }
 
     @Test
@@ -1676,6 +1679,11 @@ class BrowserLogicTest {
         assertTrue(policy.isGoogleAuthUrl("https://accounts.youtube.com/accounts/SetSID"))
         assertTrue(policy.isGoogleAuthUrl("https://myaccount.google.com/"))
         assertFalse(policy.isGoogleAuthUrl("https://www.google.com/search?q=android"))
+        assertFalse(policy.isGoogleAuthUrl("https://mail.google.com/mail/u/0/"))
+        assertTrue(policy.usesRealGoogleWebProfile("https://accounts.google.com/v3/signin/identifier"))
+        assertTrue(policy.usesRealGoogleWebProfile("https://mail.google.com/mail/u/0/"))
+        assertTrue(policy.usesRealGoogleWebProfile("https://gmail.com/"))
+        assertFalse(policy.usesRealGoogleWebProfile("https://www.google.com/search?q=android"))
         assertTrue(policy.isTrustedAuthUrl("https://github.com/login/oauth/authorize?client_id=1"))
         assertTrue(policy.isTrustedAuthUrl("https://login.microsoftonline.com/common/oauth2/v2.0/authorize"))
 

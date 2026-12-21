@@ -9,8 +9,10 @@ import android.media.AudioTrack
 import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.os.Build
 import androidx.annotation.RawRes
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -106,6 +108,61 @@ internal fun computeIntroTimeScale(
     return (targetUs.toDouble() / trackDurationUs.toDouble()).coerceIn(0.2, 1.0)
 }
 
+internal fun isPreferredSoftwareCodecName(codecName: String): Boolean {
+    val lower = codecName.trim().lowercase()
+    return lower.startsWith("c2.android.") || lower.startsWith("omx.google.")
+}
+
+private fun findSoftwareDecoderName(mime: String): String? {
+    val infos = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }
+        .getOrNull() ?: return null
+    var fallbackSoftwareName: String? = null
+    for (info in infos) {
+        if (info.isEncoder) continue
+        if (!info.supportedTypes.any { it.equals(mime, ignoreCase = true) }) continue
+        val isSoftware = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            info.isSoftwareOnly
+        } else {
+            isPreferredSoftwareCodecName(info.name)
+        }
+        if (isSoftware) {
+            if (isPreferredSoftwareCodecName(info.name)) return info.name
+            if (fallbackSoftwareName == null) fallbackSoftwareName = info.name
+        }
+    }
+    return fallbackSoftwareName
+}
+
+private fun createAndConfigureDecoder(
+    mime: String,
+    configureBlock: (MediaCodec) -> Unit
+): MediaCodec {
+    val softwareName = findSoftwareDecoderName(mime)
+    if (softwareName != null) {
+        var swCodec: MediaCodec? = null
+        val created = runCatching {
+            MediaCodec.createByCodecName(softwareName).also {
+                swCodec = it
+                configureBlock(it)
+                it.start()
+            }
+        }.getOrNull()
+        if (created != null) {
+            return created
+        }
+        runCatching { swCodec?.release() }
+    }
+    val fallback = MediaCodec.createDecoderByType(mime)
+    try {
+        configureBlock(fallback)
+        fallback.start()
+        return fallback
+    } catch (t: Throwable) {
+        runCatching { fallback.release() }
+        throw t
+    }
+}
+
 /**
  * Software-buffer MediaCodec decoder that converts raw H.264/AAC launch video frames into
  * transparent ARGB [ImageBitmap] frames and PCM audio without using TextureView, SurfaceTexture,
@@ -196,19 +253,18 @@ internal class TransparentVideoPlayer(
             }
             var timeScale = computeIntroTimeScale(trackDurationUs, targetDurationMs)
 
-            codec = MediaCodec.createDecoderByType(mime).apply {
+            codec = createAndConfigureDecoder(mime) { decoder ->
                 val configured = runCatching {
                     videoFormat.setInteger(
                         MediaFormat.KEY_COLOR_FORMAT,
                         MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
                     )
-                    configure(videoFormat, null, null, 0)
+                    decoder.configure(videoFormat, null, null, 0)
                 }.isSuccess
                 if (!configured) {
                     val freshFormat = extractor.getTrackFormat(videoTrackIndex)
-                    configure(freshFormat, null, null, 0)
+                    decoder.configure(freshFormat, null, null, 0)
                 }
-                start()
             }
 
             val bufferInfo = MediaCodec.BufferInfo()
@@ -268,6 +324,7 @@ internal class TransparentVideoPlayer(
                         if (firstPtsUs < 0L) {
                             firstPtsUs = bufferInfo.presentationTimeUs
                             startWallNs = System.nanoTime()
+                            pausedTotalNs = 0L
                             val setupElapsedMs = ((startWallNs - sessionStartNs) / 1_000_000L)
                                 .coerceIn(0L, targetDurationMs / 2)
                             val remainingBudgetMs = (targetDurationMs - setupElapsedMs).coerceAtLeast(1_200L)
@@ -525,9 +582,8 @@ internal class TransparentVideoPlayer(
                     play()
                 }
 
-            codec = MediaCodec.createDecoderByType(mime).apply {
-                configure(audioFormat, null, null, 0)
-                start()
+            codec = createAndConfigureDecoder(mime) { decoder ->
+                decoder.configure(audioFormat, null, null, 0)
             }
 
             val info = MediaCodec.BufferInfo()

@@ -68,6 +68,19 @@ object WebSecurityPolicy {
         return isGoogleAuthHost(host)
     }
 
+    fun isGoogleMailHost(host: String?): Boolean {
+        val clean = host?.trim()?.lowercase(Locale.ROOT)?.removePrefix("www.") ?: return false
+        return clean == "gmail.com" ||
+            clean == "mail.google.com" ||
+            clean == "inbox.google.com"
+    }
+
+    fun usesRealGoogleWebProfile(url: String?): Boolean {
+        if (!isRemoteWebOrigin(url)) return false
+        val host = HiddenLinkGuard.extractHost(url) ?: return false
+        return isGoogleAuthHost(host) || isGoogleMailHost(host)
+    }
+
     fun isTrustedAuthUrl(url: String?): Boolean {
         if (!isRemoteWebOrigin(url)) return false
         if (isGoogleAuthUrl(url)) return true

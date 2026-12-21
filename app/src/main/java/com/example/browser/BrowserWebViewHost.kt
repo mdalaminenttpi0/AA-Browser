@@ -196,6 +196,7 @@ class WebViewPool {
     private val activeStateTrack = mutableMapOf<String, Boolean>()
     private val tapSnapshots = ConcurrentHashMap<String, TapTargetSnapshot>()
     private val bypassedDirectLoads = ConcurrentHashMap<String, Pair<String, Long>>()
+    private val recentInitialLoads = ConcurrentHashMap<String, Pair<String, Long>>()
     private val extBridgeTokens = ConcurrentHashMap<String, String>()
     private val autoHttpsUpgrades = ConcurrentHashMap<String, String>()
     private var lastBackgroundPlayApplied: Boolean? = null
@@ -265,6 +266,21 @@ class WebViewPool {
         }
     }
 
+    internal fun consumeDuplicateInitialLoad(tabId: String, url: String): Boolean {
+        val entry = recentInitialLoads[tabId] ?: return false
+        val (storedUrl, atMs) = entry
+        if (System.currentTimeMillis() - atMs > 800L) {
+            recentInitialLoads.remove(tabId, entry)
+            return false
+        }
+        return if (url.isNotBlank() && HiddenLinkGuard.urlsLooselyMatch(storedUrl, url)) {
+            recentInitialLoads.remove(tabId, entry)
+            true
+        } else {
+            false
+        }
+    }
+
     fun getOrCreate(
         context: Context,
         tab: BrowserTab,
@@ -305,6 +321,7 @@ class WebViewPool {
             webView.restoreState(savedBundle)
         } else if (!tab.isHome) {
             markDirectLoadUrl(tab.id, tab.url)
+            recentInitialLoads[tab.id] = tab.url to System.currentTimeMillis()
             webView.loadUrl(tab.url)
         }
         return webView
@@ -329,6 +346,7 @@ class WebViewPool {
         activeStateTrack.remove(tabId)
         tapSnapshots.remove(tabId)
         bypassedDirectLoads.remove(tabId)
+        recentInitialLoads.remove(tabId)
         extBridgeTokens.remove(tabId)
         autoHttpsUpgrades.remove(tabId)
         views.remove(tabId)?.let { wv ->
@@ -350,6 +368,7 @@ class WebViewPool {
         activeStateTrack.clear()
         tapSnapshots.clear()
         bypassedDirectLoads.clear()
+        recentInitialLoads.clear()
         extBridgeTokens.clear()
         autoHttpsUpgrades.clear()
         lastBackgroundPlayApplied = null
@@ -1417,7 +1436,9 @@ fun BrowserWebViewHost(
                                     }
                                 }
 
-                                if (desktopActiveModeForUrl(safeUrl, latestTab, latestSiteSettings)) {
+                                if (!WebSecurityPolicy.usesRealGoogleWebProfile(safeUrl) &&
+                                    desktopActiveModeForUrl(safeUrl, latestTab, latestSiteSettings)
+                                ) {
                                     view?.evaluateJavascript(DESKTOP_MODE_JS, null)
                                 }
                                 if (latestTab.isMuted) {
@@ -1856,10 +1877,9 @@ private fun applyWebSettingsIfChanged(
     val effectiveJs = siteOverride?.jsEnabled ?: settings.javaScriptEnabled
     val effectiveDesktop = siteOverride?.desktopMode ?: isDesktopMode
     val forceDark = isDarkTheme && settings.forceDarkWebContent
-    val isLocalDoc = WebSecurityPolicy.isLocalDocumentUrl(currentUrl) ||
-        WebSecurityPolicy.isLocalDocumentUrl(webView.url)
-    val isGoogleAuth = WebSecurityPolicy.isGoogleAuthUrl(currentUrl) ||
-        WebSecurityPolicy.isGoogleAuthUrl(webView.url)
+    val resolvedUrl = currentUrl.ifBlank { webView.url.orEmpty() }
+    val isLocalDoc = WebSecurityPolicy.isLocalDocumentUrl(resolvedUrl)
+    val isGoogleAuth = WebSecurityPolicy.usesRealGoogleWebProfile(resolvedUrl)
     val desired = AppliedWebConfig(
         javaScriptEnabled = effectiveJs,
         isIncognito = isIncognito,
@@ -2101,7 +2121,7 @@ private fun syncAuthProfileBeforeLoad(
     targetUrl: String
 ) {
     val prev = pool.getAppliedConfig(tabId) ?: return
-    val isGoogleAuth = WebSecurityPolicy.isGoogleAuthUrl(targetUrl)
+    val isGoogleAuth = WebSecurityPolicy.usesRealGoogleWebProfile(targetUrl)
     val isLocalDoc = WebSecurityPolicy.isLocalDocumentUrl(targetUrl)
     if (prev.isGoogleAuthMode == isGoogleAuth && prev.isLocalDoc == isLocalDoc) return
 
@@ -2231,13 +2251,17 @@ fun executeWebViewCommand(
     when (cmd) {
         is WebViewCommand.LoadUrl -> pool.get(cmd.tabId)?.let {
             syncAuthProfileBeforeLoad(pool, it, cmd.tabId, cmd.url)
-            pool.markDirectLoadUrl(cmd.tabId, cmd.url)
-            it.loadUrl(cmd.url)
+            if (!pool.consumeDuplicateInitialLoad(cmd.tabId, cmd.url)) {
+                pool.markDirectLoadUrl(cmd.tabId, cmd.url)
+                it.loadUrl(cmd.url)
+            }
         }
         is WebViewCommand.LoadUrlBypassHiddenGuard -> pool.get(cmd.tabId)?.let {
             syncAuthProfileBeforeLoad(pool, it, cmd.tabId, cmd.url)
-            pool.markDirectLoadUrl(cmd.tabId, cmd.url)
-            it.loadUrl(cmd.url)
+            if (!pool.consumeDuplicateInitialLoad(cmd.tabId, cmd.url)) {
+                pool.markDirectLoadUrl(cmd.tabId, cmd.url)
+                it.loadUrl(cmd.url)
+            }
         }
         is WebViewCommand.GoBack -> pool.get(cmd.tabId)?.let { if (it.canGoBack()) it.goBack() }
         is WebViewCommand.GoForward -> pool.get(cmd.tabId)?.let { if (it.canGoForward()) it.goForward() }
@@ -2332,7 +2356,7 @@ fun executeWebViewCommand(
         is WebViewCommand.ApplyDesktopModeAndReload -> {
             pool.get(cmd.tabId)?.let { wv ->
                 val effectiveUrl = cmd.targetUrl.ifBlank { wv.url.orEmpty() }
-                val isGoogleAuth = WebSecurityPolicy.isGoogleAuthUrl(effectiveUrl)
+                val isGoogleAuth = WebSecurityPolicy.usesRealGoogleWebProfile(effectiveUrl)
                 applyUserAgentAndHints(
                     context = wv.context,
                     ws = wv.settings,
@@ -2347,6 +2371,11 @@ fun executeWebViewCommand(
                             isGoogleAuthMode = isGoogleAuth
                         )
                     )
+                }
+                if (cmd.targetUrl.isNotBlank() &&
+                    pool.consumeDuplicateInitialLoad(cmd.tabId, cmd.targetUrl)
+                ) {
+                    return@let
                 }
                 val currentUrl = wv.url.orEmpty()
                 if (cmd.targetUrl.isNotBlank() &&
