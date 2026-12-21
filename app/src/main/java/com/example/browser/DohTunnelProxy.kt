@@ -44,14 +44,15 @@ object DohTunnelProxy {
         val rewrittenRequestLine: String
     )
 
-    private const val CONNECT_TIMEOUT_MS = 6500
+    private const val CONNECT_TIMEOUT_MS = 2800
+    private const val RELAY_IDLE_TIMEOUT_MS = 60_000
     private const val MAX_HEADER_BYTES = 64 * 1024
 
     private val lock = Any()
     private val proxyApplied = AtomicBoolean(false)
 
     @Volatile
-    private var currentProvider: DnsProvider = DnsProvider.CLOUDFLARE
+    private var currentProvider: DnsProvider = DnsProvider.SYSTEM
 
     @Volatile
     private var currentCustomUrl: String = ""
@@ -77,69 +78,76 @@ object DohTunnelProxy {
 
     @SuppressLint("RequiresFeature")
     fun syncWithWebView(provider: DnsProvider, customUrl: String) {
-        currentProvider = provider
-        currentCustomUrl = customUrl
-        DohHttpTransport.updateActiveConfig(provider, customUrl)
+        synchronized(lock) {
+            currentProvider = provider
+            currentCustomUrl = customUrl
+            DohHttpTransport.updateActiveConfig(provider, customUrl)
 
-        val needProxy = (provider != DnsProvider.SYSTEM) || DohHttpTransport.hasAnyFallbackHost()
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-            proxyApplied.set(false)
-            return
-        }
-
-        if (!needProxy) {
-            if (proxyApplied.getAndSet(false)) {
-                appliedPort = -1
-                runCatching {
-                    ProxyController.getInstance().clearProxyOverride(directExecutor) {}
-                }
-            }
-            return
-        }
-
-        val port = ensureStarted()
-        if (port <= 0) {
-            proxyApplied.set(false)
-            return
-        }
-
-        if (!proxyApplied.get() || appliedPort != port) {
-            val config = ProxyConfig.Builder()
-                .addProxyRule("127.0.0.1:$port")
-                .addBypassRule("localhost")
-                .addBypassRule("127.0.0.1")
-                .addBypassRule("[::1]")
-                .build()
-            runCatching {
-                ProxyController.getInstance().setProxyOverride(config, directExecutor) {}
-                appliedPort = port
-                proxyApplied.set(true)
-            }.onFailure {
+            val needProxy = (provider != DnsProvider.SYSTEM) || DohHttpTransport.hasAnyFallbackHost()
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
                 proxyApplied.set(false)
+                appliedPort = -1
+                return
+            }
+
+            if (!needProxy) {
+                if (proxyApplied.getAndSet(false)) {
+                    appliedPort = -1
+                    runCatching {
+                        ProxyController.getInstance().clearProxyOverride(directExecutor) {}
+                    }
+                }
+                return
+            }
+
+            val port = ensureStartedLocked()
+            if (port <= 0) {
+                proxyApplied.set(false)
+                appliedPort = -1
+                return
+            }
+
+            if (!proxyApplied.get() || appliedPort != port) {
+                val config = ProxyConfig.Builder()
+                    .addProxyRule("127.0.0.1:$port")
+                    .addBypassRule("localhost")
+                    .addBypassRule("127.0.0.1")
+                    .addBypassRule("[::1]")
+                    .build()
+                runCatching {
+                    ProxyController.getInstance().setProxyOverride(config, directExecutor) {}
+                    appliedPort = port
+                    proxyApplied.set(true)
+                }.onFailure {
+                    proxyApplied.set(false)
+                    appliedPort = -1
+                }
             }
         }
     }
 
-    private fun ensureStarted(): Int {
-        synchronized(lock) {
-            val existing = serverSocket
-            if (existing != null && !existing.isClosed && listenPort > 0) {
-                return listenPort
-            }
-            return runCatching {
-                val ss = ServerSocket(0, 128, InetAddress.getByName("127.0.0.1"))
-                serverSocket = ss
-                listenPort = ss.localPort
-                val acceptThread = Thread({
-                    while (!ss.isClosed) {
-                        val client = runCatching { ss.accept() }.getOrNull() ?: break
-                        workerPool.execute { handleClient(client) }
-                    }
-                }, "AA-DohTunnelAccept").apply { isDaemon = true }
-                acceptThread.start()
-                listenPort
-            }.getOrDefault(-1)
+    private fun ensureStartedLocked(): Int {
+        val existing = serverSocket
+        if (existing != null && !existing.isClosed && listenPort > 0) {
+            return listenPort
         }
+        return runCatching {
+            val ss = ServerSocket(0, 128, InetAddress.getByName("127.0.0.1"))
+            serverSocket = ss
+            listenPort = ss.localPort
+            val acceptThread = Thread({
+                while (!ss.isClosed) {
+                    try {
+                        val client = ss.accept()
+                        workerPool.execute { handleClient(client) }
+                    } catch (_: Exception) {
+                        if (ss.isClosed) break
+                    }
+                }
+            }, "AA-DohTunnelAccept").apply { isDaemon = true }
+            acceptThread.start()
+            listenPort
+        }.getOrDefault(-1)
     }
 
     private fun handleClient(client: Socket) {
@@ -162,8 +170,7 @@ object DohTunnelProxy {
                     sendBadGateway(output, "400 Bad Request")
                     return
                 }
-                val addresses = resolveTargetAddresses(target.host)
-                upstream = connectFirstReachable(addresses, target.port)
+                upstream = resolveAndConnect(target.host, target.port)
                 if (upstream == null) {
                     sendBadGateway(output, "502 Bad Gateway")
                     return
@@ -172,8 +179,8 @@ object DohTunnelProxy {
                 output.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.US_ASCII))
                 output.flush()
 
-                client.soTimeout = 0
-                upstream.soTimeout = 0
+                client.soTimeout = RELAY_IDLE_TIMEOUT_MS
+                upstream.soTimeout = RELAY_IDLE_TIMEOUT_MS
                 relayBidirectional(client, upstream)
             } else {
                 val hostHeader = lines.drop(1)
@@ -184,29 +191,19 @@ object DohTunnelProxy {
                     sendBadGateway(output, "400 Bad Request")
                     return
                 }
-                val addresses = resolveTargetAddresses(parsed.host)
-                upstream = connectFirstReachable(addresses, parsed.port)
+                upstream = resolveAndConnect(parsed.host, parsed.port)
                 if (upstream == null) {
                     sendBadGateway(output, "502 Bad Gateway")
                     return
                 }
                 upstream.tcpNoDelay = true
-                val rebuilt = buildString {
-                    append(parsed.rewrittenRequestLine).append("\r\n")
-                    for (i in 1 until lines.size) {
-                        val line = lines[i]
-                        if (line.isEmpty()) continue
-                        if (line.startsWith("Proxy-Connection:", ignoreCase = true)) continue
-                        append(line).append("\r\n")
-                    }
-                    append("\r\n")
-                }
+                val rebuilt = buildPlainHttpForwardRequest(parsed.rewrittenRequestLine, lines.drop(1))
                 val upstreamOut = upstream.getOutputStream()
                 upstreamOut.write(rebuilt.toByteArray(Charsets.ISO_8859_1))
                 upstreamOut.flush()
 
-                client.soTimeout = 0
-                upstream.soTimeout = 0
+                client.soTimeout = RELAY_IDLE_TIMEOUT_MS
+                upstream.soTimeout = RELAY_IDLE_TIMEOUT_MS
                 relayBidirectional(client, upstream)
             }
         } catch (_: Exception) {
@@ -217,24 +214,58 @@ object DohTunnelProxy {
         }
     }
 
-    private fun resolveTargetAddresses(host: String): List<InetAddress> {
+    internal fun buildPlainHttpForwardRequest(
+        rewrittenRequestLine: String,
+        headerLines: List<String>
+    ): String = buildString {
+        append(rewrittenRequestLine).append("\r\n")
+        for (line in headerLines) {
+            if (line.isEmpty()) continue
+            val lower = line.lowercase(Locale.ROOT)
+            if (lower.startsWith("proxy-connection:") ||
+                lower.startsWith("connection:") ||
+                lower.startsWith("keep-alive:") ||
+                lower.startsWith("proxy-authorization:") ||
+                lower.startsWith("proxy-authenticate:")
+            ) {
+                continue
+            }
+            append(line).append("\r\n")
+        }
+        append("Connection: close\r\n")
+        append("\r\n")
+    }
+
+    private fun resolveAndConnect(host: String, port: Int): Socket? {
         val provider = currentProvider
-        if (provider == DnsProvider.SYSTEM && !DohHttpTransport.isFallbackEnabledForHost(host)) {
+        val preferSystem = provider == DnsProvider.SYSTEM && !DohHttpTransport.isFallbackEnabledForHost(host)
+
+        if (preferSystem) {
             val sys = runCatching {
                 Dns.SYSTEM.lookup(host).sortedByDescending { it is Inet4Address }
             }.getOrDefault(emptyList())
-            if (sys.isNotEmpty()) return sys
+            connectFirstReachable(sys, port)?.let { return it }
         }
+
         val effectiveProvider = if (provider == DnsProvider.SYSTEM) DnsProvider.CLOUDFLARE else provider
-        return runCatching {
+        val dohAddresses = runCatching {
             DohHttpTransport.resolveAddresses(host, effectiveProvider, currentCustomUrl)
         }.getOrDefault(emptyList())
+        connectFirstReachable(dohAddresses, port)?.let { return it }
+
+        // If DoH-returned IPs are unreachable on this mobile carrier (e.g. IPv6-only NAT64), retry with system DNS
+        if (!preferSystem) {
+            val sysFallback = runCatching { Dns.SYSTEM.lookup(host) }.getOrDefault(emptyList())
+            val remaining = sysFallback.filter { addr -> dohAddresses.none { it == addr } }
+            connectFirstReachable(remaining, port)?.let { return it }
+        }
+        return null
     }
 
     private fun connectFirstReachable(addresses: List<InetAddress>, port: Int): Socket? {
         if (addresses.isEmpty()) return null
         val ordered = (addresses.filterIsInstance<Inet4Address>() + addresses.filterNot { it is Inet4Address })
-            .take(6)
+            .take(4)
         for (addr in ordered) {
             val sock = Socket()
             try {

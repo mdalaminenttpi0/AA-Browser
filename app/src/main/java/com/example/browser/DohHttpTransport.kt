@@ -10,6 +10,7 @@ import okhttp3.Request
 import java.io.ByteArrayInputStream
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.Proxy
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -28,17 +29,19 @@ object DohHttpTransport {
     private val sessionFallbackHosts = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile
-    private var activeProvider: DnsProvider = DnsProvider.CLOUDFLARE
+    private var activeProvider: DnsProvider = DnsProvider.SYSTEM
 
     @Volatile
     private var activeCustomUrl: String = ""
 
     private val bootstrapClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
             .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
-            .connectTimeout(3500, TimeUnit.MILLISECONDS)
-            .readTimeout(3500, TimeUnit.MILLISECONDS)
-            .retryOnConnectionFailure(true)
+            .connectTimeout(1800, TimeUnit.MILLISECONDS)
+            .readTimeout(2000, TimeUnit.MILLISECONDS)
+            .callTimeout(2500, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
             .build()
     }
 
@@ -50,11 +53,12 @@ object DohHttpTransport {
 
     private val webClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
             .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS, ConnectionSpec.CLEARTEXT))
             .dns(customDns)
-            .connectTimeout(18, TimeUnit.SECONDS)
-            .readTimeout(28, TimeUnit.SECONDS)
-            .writeTimeout(18, TimeUnit.SECONDS)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(24, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
             .followRedirects(false)
             .followSslRedirects(false)
             .retryOnConnectionFailure(true)
@@ -127,8 +131,14 @@ object DohHttpTransport {
         if (dnsProvider == DnsProvider.SYSTEM) return false
         // Preserve Chromium native TLS fingerprint for Cloudflare Turnstile widget unless explicitly retried
         if (cleanHost == "challenges.cloudflare.com") return false
-        // Preserve native Chromium cookies, redirects, and TLS fingerprint for Google Sign-In / OAuth
-        if (WebSecurityPolicy.isGoogleAuthAssetHost(cleanHost)) return false
+        // Preserve native Chromium cookies, redirects, and TLS fingerprint for Google Sign-In / Gmail / OAuth
+        if (WebSecurityPolicy.isGoogleAuthAssetHost(cleanHost) ||
+            cleanHost == "gmail.com" ||
+            cleanHost == "mail.google.com" ||
+            cleanHost == "inbox.google.com"
+        ) {
+            return false
+        }
         return true
     }
 
@@ -171,50 +181,66 @@ object DohHttpTransport {
             }
 
             val response = webClient.newCall(reqBuilder.build()).execute()
-            val finalUrl = response.request.url.toString()
+            try {
+                val finalUrl = response.request.url.toString()
 
-            val setCookies = response.headers("Set-Cookie")
-            if (setCookies.isNotEmpty()) {
-                runCatching {
-                    val cm = CookieManager.getInstance()
-                    setCookies.forEach { cookie ->
-                        cm.setCookie(finalUrl, cookie)
+                val setCookies = response.headers("Set-Cookie")
+                if (setCookies.isNotEmpty()) {
+                    runCatching {
+                        val cm = CookieManager.getInstance()
+                        setCookies.forEach { cookie ->
+                            cm.setCookie(finalUrl, cookie)
+                        }
                     }
                 }
-            }
 
-            val code = response.code
-            if (code !in 100..599) {
-                response.close()
-                return null
-            }
-
-            val contentTypeHeader = response.header("Content-Type")
-            val (mimeType, charset) = parseContentTypeAndCharset(contentTypeHeader)
-            val reason = response.message.ifBlank { defaultReasonPhrase(code) }
-
-            val cleanHeaders = linkedMapOf<String, String>()
-            for (i in 0 until response.headers.size) {
-                val name = response.headers.name(i)
-                val lower = name.lowercase(Locale.ROOT)
-                if (lower != "content-encoding" &&
-                    lower != "content-length" &&
-                    lower != "transfer-encoding" &&
-                    lower != "set-cookie"
-                ) {
-                    cleanHeaders[name] = response.headers.value(i)
+                val code = response.code
+                if (code !in 100..599) {
+                    response.close()
+                    return@runCatching null
                 }
-            }
 
-            val bodyStream = response.body?.byteStream() ?: ByteArrayInputStream(ByteArray(0))
-            WebResourceResponse(
-                mimeType,
-                charset,
-                code,
-                reason,
-                cleanHeaders,
-                bodyStream
-            )
+                val contentTypeHeader = response.header("Content-Type")
+                val (mimeType, charset) = parseContentTypeAndCharset(contentTypeHeader)
+                val reason = response.message.ifBlank { defaultReasonPhrase(code) }
+
+                val cleanHeaders = linkedMapOf<String, String>()
+                for (i in 0 until response.headers.size) {
+                    val name = response.headers.name(i)
+                    val lower = name.lowercase(Locale.ROOT)
+                    if (lower != "content-encoding" &&
+                        lower != "content-length" &&
+                        lower != "transfer-encoding" &&
+                        lower != "set-cookie"
+                    ) {
+                        cleanHeaders[name] = response.headers.value(i)
+                    }
+                }
+
+                val body = response.body
+                if (body == null) {
+                    response.close()
+                    return@runCatching WebResourceResponse(
+                        mimeType,
+                        charset,
+                        code,
+                        reason,
+                        cleanHeaders,
+                        ByteArrayInputStream(ByteArray(0))
+                    )
+                }
+                WebResourceResponse(
+                    mimeType,
+                    charset,
+                    code,
+                    reason,
+                    cleanHeaders,
+                    body.byteStream()
+                )
+            } catch (t: Throwable) {
+                runCatching { response.close() }
+                throw t
+            }
         }.getOrNull()
     }
 
@@ -240,7 +266,13 @@ object DohHttpTransport {
 
         val endpoints = buildDohEndpoints(provider, customUrl)
         for (endpoint in endpoints) {
-            val resolvedIps = queryDohEndpoint(endpoint, cleanHost)
+            val ipv4 = queryDohEndpoint(endpoint, cleanHost, recordType = "A")
+            val resolvedIps = if (ipv4.isNotEmpty()) {
+                ipv4
+            } else {
+                // Support IPv6-only mobile carriers / AAAA-only hosts when A returns empty
+                queryDohEndpoint(endpoint, cleanHost, recordType = "AAAA")
+            }
             if (resolvedIps.isNotEmpty()) {
                 val inetList = resolvedIps.mapNotNull { ip ->
                     runCatching { InetAddress.getByName(ip) }.getOrNull()
@@ -266,19 +298,24 @@ object DohHttpTransport {
                     add("https://1.1.1.1/dns-query")
                     add("https://1.0.0.1/dns-query")
                     add("https://8.8.8.8/resolve")
+                    add("https://cloudflare-dns.com/dns-query")
+                    add("https://dns.google/resolve")
                 }
                 DnsProvider.GOOGLE -> {
                     add("https://8.8.8.8/resolve")
                     add("https://8.8.4.4/resolve")
                     add("https://1.1.1.1/dns-query")
+                    add("https://dns.google/resolve")
                 }
                 DnsProvider.ADGUARD -> {
                     add(DnsProvider.ADGUARD.dohEndpoint)
                     add("https://1.1.1.1/dns-query")
+                    add("https://dns.google/resolve")
                 }
                 DnsProvider.QUAD9 -> {
                     add(DnsProvider.QUAD9.dohEndpoint)
                     add("https://1.1.1.1/dns-query")
+                    add("https://dns.google/resolve")
                 }
                 DnsProvider.CUSTOM -> {
                     val trimmed = customUrl.trim()
@@ -287,20 +324,26 @@ object DohHttpTransport {
                     }
                     add("https://1.1.1.1/dns-query")
                     add("https://8.8.8.8/resolve")
+                    add("https://dns.google/resolve")
                 }
                 DnsProvider.SYSTEM -> {
                     add("https://1.1.1.1/dns-query")
                     add("https://8.8.8.8/resolve")
+                    add("https://dns.google/resolve")
                 }
             }
         }
     }
 
-    private fun queryDohEndpoint(baseEndpoint: String, hostname: String): List<String> {
+    private fun queryDohEndpoint(
+        baseEndpoint: String,
+        hostname: String,
+        recordType: String = "A"
+    ): List<String> {
         return runCatching {
             val sep = if (baseEndpoint.contains("?")) "&" else "?"
             val encodedHost = URLEncoder.encode(hostname, "UTF-8")
-            val queryUrl = "${baseEndpoint}${sep}name=$encodedHost&type=A"
+            val queryUrl = "${baseEndpoint}${sep}name=$encodedHost&type=$recordType"
             val req = Request.Builder()
                 .url(queryUrl)
                 .header("Accept", "application/dns-json")

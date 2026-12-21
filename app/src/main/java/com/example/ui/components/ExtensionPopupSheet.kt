@@ -206,7 +206,7 @@ fun ExtensionPopupSheet(
                                     detail: android.webkit.RenderProcessGoneDetail?
                                 ): Boolean {
                                     view?.let { com.example.browser.safeDestroyWebView(it, rendererAlreadyGone = true) }
-                                    onDismiss()
+                                    android.os.Handler(android.os.Looper.getMainLooper()).post { onDismiss() }
                                     return true
                                 }
                             }

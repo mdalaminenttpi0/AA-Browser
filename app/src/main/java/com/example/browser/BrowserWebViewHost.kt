@@ -105,22 +105,33 @@ internal data class AppliedWebConfig(
 )
 
 private val mainTeardownHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
+private val teardownStartedWebViews = java.util.Collections.synchronizedMap(
+    java.util.WeakHashMap<WebView, Boolean>()
+)
 
 internal fun safeDestroyWebView(wv: WebView, rendererAlreadyGone: Boolean = false) {
+    if (teardownStartedWebViews.put(wv, true) == true) return
     (wv as? BackgroundPlayWebView)?.let {
         it.isDestroyedSafely = true
         it.keepAliveInBackground = false
     }
-    runCatching { (wv.parent as? ViewGroup)?.removeView(wv) }
-    runCatching { wv.webChromeClient = null }
-    if (!rendererAlreadyGone) {
-        runCatching { wv.stopLoading() }
-        runCatching { wv.onPause() }
+    val performTeardown = {
+        runCatching { (wv.parent as? ViewGroup)?.removeView(wv) }
+        runCatching { wv.webChromeClient = null }
+        if (!rendererAlreadyGone) {
+            runCatching { wv.stopLoading() }
+            runCatching { wv.onPause() }
+        }
+        runCatching { wv.removeAllViews() }
+        // Defer destroy() until the current WebViewClient/IPC callback stack finishes unwinding
+        mainTeardownHandler.post {
+            runCatching { wv.destroy() }
+        }
     }
-    runCatching { wv.removeAllViews() }
-    // Defer destroy() until the current WebViewClient/IPC callback stack finishes unwinding
-    mainTeardownHandler.post {
-        runCatching { wv.destroy() }
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+        performTeardown()
+    } else {
+        mainTeardownHandler.post { performTeardown() }
     }
 }
 
@@ -2059,7 +2070,7 @@ private fun configureOAuthPopupWebView(
             detail: RenderProcessGoneDetail?
         ): Boolean {
             session.markRendererGone()
-            popupWebView.post { onClose() }
+            mainTeardownHandler.post { onClose() }
             return true
         }
     }
@@ -2078,7 +2089,7 @@ private fun configureOAuthPopupWebView(
 
         override fun onCloseWindow(window: WebView?) {
             runCatching { CookieManager.getInstance().flush() }
-            popupWebView.post { onClose() }
+            mainTeardownHandler.post { onClose() }
         }
     }
 }

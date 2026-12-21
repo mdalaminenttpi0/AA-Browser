@@ -1008,7 +1008,22 @@ class BrowserLogicTest {
         assertEquals(8080, rewritten.port)
         assertEquals("GET /movies/view?id=9 HTTP/1.1", rewritten.rewrittenRequestLine)
 
-        assertEquals(com.example.data.prefs.DnsProvider.CLOUDFLARE, BrowserSettings().dnsProvider)
+        val forwarded = com.example.browser.DohTunnelProxy.buildPlainHttpForwardRequest(
+            rewrittenRequestLine = rewritten.rewrittenRequestLine,
+            headerLines = listOf(
+                "Host: example.org:8080",
+                "Proxy-Connection: keep-alive",
+                "Connection: keep-alive",
+                "User-Agent: TestAgent"
+            )
+        )
+        assertTrue(forwarded.startsWith("GET /movies/view?id=9 HTTP/1.1\r\n"))
+        assertFalse(forwarded.contains("Proxy-Connection:", ignoreCase = true))
+        assertFalse(forwarded.contains("keep-alive", ignoreCase = true))
+        assertTrue(forwarded.contains("Connection: close\r\n"))
+        assertTrue(forwarded.contains("User-Agent: TestAgent\r\n"))
+
+        assertEquals(com.example.data.prefs.DnsProvider.SYSTEM, BrowserSettings().dnsProvider)
     }
 
     @Test
@@ -1691,6 +1706,33 @@ class BrowserLogicTest {
                 method = "GET",
                 hasRangeHeader = false,
                 fallbackHosts = emptySet()
+            )
+        )
+        assertFalse(
+            com.example.browser.DohHttpTransport.shouldUseDohForRequest(
+                dnsProvider = com.example.data.prefs.DnsProvider.CLOUDFLARE,
+                host = "gmail.com",
+                method = "GET",
+                hasRangeHeader = false,
+                fallbackHosts = emptySet()
+            )
+        )
+        assertFalse(
+            com.example.browser.DohHttpTransport.shouldUseDohForRequest(
+                dnsProvider = com.example.data.prefs.DnsProvider.CLOUDFLARE,
+                host = "mail.google.com",
+                method = "GET",
+                hasRangeHeader = false,
+                fallbackHosts = emptySet()
+            )
+        )
+        assertTrue(
+            com.example.browser.DohHttpTransport.shouldUseDohForRequest(
+                dnsProvider = com.example.data.prefs.DnsProvider.SYSTEM,
+                host = "trickbd.com",
+                method = "GET",
+                hasRangeHeader = false,
+                fallbackHosts = setOf("trickbd.com")
             )
         )
 

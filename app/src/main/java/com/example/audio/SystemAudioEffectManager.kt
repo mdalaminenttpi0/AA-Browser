@@ -17,6 +17,7 @@ import android.media.audiofx.Virtualizer
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -357,7 +358,9 @@ class SystemAudioEffectManager(context: Context) {
             if (isCurrentlyBypassed) return
             isCurrentlyBypassed = true
             lastAppliedKey = null
-            runCatching { dynamicsProcessing?.enabled = false }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching { dynamicsProcessing?.enabled = false }
+            }
             runCatching { fallbackEqualizer?.enabled = false }
             runCatching { bassBoost?.enabled = false }
             runCatching { virtualizer?.enabled = false }
@@ -545,8 +548,8 @@ class SystemAudioEffectManager(context: Context) {
             }
         }
 
+        @RequiresApi(Build.VERSION_CODES.P)
         private fun applyDynamicsProcessing(mode: EqBandCount, profile: SpatialDspProfile): Boolean {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
             // FAVOR_FREQUENCY_RESOLUTION uses phase-linear overlap-add FFT without IIR wavelet phase bubbling
             val variantsToTry = listOf(
                 DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
@@ -577,6 +580,7 @@ class SystemAudioEffectManager(context: Context) {
             return false
         }
 
+        @RequiresApi(Build.VERSION_CODES.P)
         private fun createDynamicsProcessing(
             variant: Int,
             mode: EqBandCount,
@@ -633,6 +637,7 @@ class SystemAudioEffectManager(context: Context) {
             return DynamicsProcessing(EFFECT_PRIORITY, sessionId, cfg)
         }
 
+        @RequiresApi(Build.VERSION_CODES.P)
         private fun updateAndEnableDynamicsProcessing(
             dp: DynamicsProcessing,
             mode: EqBandCount,
@@ -727,9 +732,11 @@ class SystemAudioEffectManager(context: Context) {
         }
 
         private fun releaseDynamicsProcessing() {
-            runCatching {
-                dynamicsProcessing?.enabled = false
-                dynamicsProcessing?.release()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching {
+                    dynamicsProcessing?.enabled = false
+                    dynamicsProcessing?.release()
+                }
             }
             dynamicsProcessing = null
             dpBandCount = -1
