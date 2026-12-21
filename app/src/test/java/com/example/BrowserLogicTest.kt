@@ -303,6 +303,14 @@ class BrowserLogicTest {
             "https://m.youtube.com/watch?v=abc",
             com.example.browser.rewriteUrlForDesktopMode("https://m.youtube.com/watch?v=abc", desktopMode = false)
         )
+        assertEquals(
+            "https://mail.google.com/mail/u/0/",
+            com.example.browser.rewriteUrlForDesktopMode("https://mail.google.com/mail/mu/mp/123/#tl/priority", desktopMode = true)
+        )
+        assertEquals(
+            "https://mail.google.com/mail/mu/mp/123/",
+            com.example.browser.rewriteUrlForDesktopMode("https://mail.google.com/mail/mu/mp/123/", desktopMode = false)
+        )
     }
 
     @Test
@@ -1696,6 +1704,40 @@ class BrowserLogicTest {
         assertFalse(authUas.mobileUserAgent.contains("; wv"))
         assertFalse(authUas.mobileUserAgent.contains("Version/4.0"))
         assertTrue(authUas.mobileUserAgent.contains("Chrome/131.0.6778.200"))
+
+        // Gmail uses Desktop Linux UA with real WebView Chromium version when Desktop Mode is enabled,
+        // while Google Auth hosts still enforce Mobile Android UA even in Desktop Mode.
+        val gmailDesktopSelection = com.example.browser.resolveEffectiveUserAgent(
+            defaultUa = realWebViewUa,
+            isDesktopMode = true,
+            forceMobileAuthProfile = policy.isGoogleAuthUrl("https://mail.google.com/mail/u/0/"),
+            useRealChromeProfile = policy.usesRealGoogleWebProfile("https://mail.google.com/mail/u/0/")
+        )
+        assertTrue(gmailDesktopSelection.useDesktopUa)
+        assertEquals(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.200 Safari/537.36",
+            gmailDesktopSelection.targetUserAgent
+        )
+
+        val gmailMobileSelection = com.example.browser.resolveEffectiveUserAgent(
+            defaultUa = realWebViewUa,
+            isDesktopMode = false,
+            forceMobileAuthProfile = policy.isGoogleAuthUrl("https://mail.google.com/mail/u/0/"),
+            useRealChromeProfile = policy.usesRealGoogleWebProfile("https://mail.google.com/mail/u/0/")
+        )
+        assertFalse(gmailMobileSelection.useDesktopUa)
+        assertTrue(gmailMobileSelection.targetUserAgent.contains("Android"))
+        assertTrue(gmailMobileSelection.targetUserAgent.contains("Chrome/131.0.6778.200"))
+
+        val authDesktopSelection = com.example.browser.resolveEffectiveUserAgent(
+            defaultUa = realWebViewUa,
+            isDesktopMode = true,
+            forceMobileAuthProfile = policy.isGoogleAuthUrl("https://accounts.google.com/v3/signin/identifier"),
+            useRealChromeProfile = policy.usesRealGoogleWebProfile("https://accounts.google.com/v3/signin/identifier")
+        )
+        assertFalse(authDesktopSelection.useDesktopUa)
+        assertTrue(authDesktopSelection.targetUserAgent.contains("Android"))
+        assertTrue(authDesktopSelection.targetUserAgent.contains("Chrome/131.0.6778.200"))
 
         // DoH HTTP interception skips Google Auth & static asset hosts unless explicitly retried
         assertFalse(

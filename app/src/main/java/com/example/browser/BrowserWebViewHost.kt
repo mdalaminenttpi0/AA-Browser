@@ -101,7 +101,8 @@ internal data class AppliedWebConfig(
     val strictMixedContent: Boolean,
     val blockThirdPartyCookies: Boolean,
     val isLocalDoc: Boolean,
-    val isGoogleAuthMode: Boolean = false
+    val isGoogleAuthMode: Boolean = false,
+    val useRealChromeProfile: Boolean = false
 )
 
 private val mainTeardownHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
@@ -1436,9 +1437,7 @@ fun BrowserWebViewHost(
                                     }
                                 }
 
-                                if (!WebSecurityPolicy.usesRealGoogleWebProfile(safeUrl) &&
-                                    desktopActiveModeForUrl(safeUrl, latestTab, latestSiteSettings)
-                                ) {
+                                if (desktopActiveModeForUrl(safeUrl, latestTab, latestSiteSettings)) {
                                     view?.evaluateJavascript(DESKTOP_MODE_JS, null)
                                 }
                                 if (latestTab.isMuted) {
@@ -1879,7 +1878,8 @@ private fun applyWebSettingsIfChanged(
     val forceDark = isDarkTheme && settings.forceDarkWebContent
     val resolvedUrl = currentUrl.ifBlank { webView.url.orEmpty() }
     val isLocalDoc = WebSecurityPolicy.isLocalDocumentUrl(resolvedUrl)
-    val isGoogleAuth = WebSecurityPolicy.usesRealGoogleWebProfile(resolvedUrl)
+    val isGoogleAuth = WebSecurityPolicy.isGoogleAuthUrl(resolvedUrl)
+    val useRealChrome = WebSecurityPolicy.usesRealGoogleWebProfile(resolvedUrl)
     val desired = AppliedWebConfig(
         javaScriptEnabled = effectiveJs,
         isIncognito = isIncognito,
@@ -1890,7 +1890,8 @@ private fun applyWebSettingsIfChanged(
         strictMixedContent = settings.strictMixedContent,
         blockThirdPartyCookies = settings.blockThirdPartyCookies,
         isLocalDoc = isLocalDoc,
-        isGoogleAuthMode = isGoogleAuth
+        isGoogleAuthMode = isGoogleAuth,
+        useRealChromeProfile = useRealChrome
     )
     if (pool.hasAppliedConfig(tabId, desired)) return
 
@@ -1932,7 +1933,7 @@ private fun applyWebSettingsIfChanged(
         cm.setAcceptCookie(true)
         cm.setAcceptThirdPartyCookies(
             webView,
-            !desired.blockThirdPartyCookies || desired.isGoogleAuthMode
+            !desired.blockThirdPartyCookies || desired.isGoogleAuthMode || desired.useRealChromeProfile
         )
     }
 
@@ -1954,7 +1955,8 @@ private fun applyWebSettingsIfChanged(
         context = webView.context,
         ws = ws,
         isDesktopMode = desired.isDesktopMode,
-        useGoogleAuthProfile = desired.isGoogleAuthMode
+        forceMobileAuthProfile = desired.isGoogleAuthMode,
+        useRealChromeProfile = desired.useRealChromeProfile
     )
 
     if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
@@ -2018,7 +2020,8 @@ private fun configureOAuthPopupWebView(
         context = popupWebView.context,
         ws = ws,
         isDesktopMode = false,
-        useGoogleAuthProfile = WebSecurityPolicy.isGoogleAuthUrl(session.currentUrl)
+        forceMobileAuthProfile = WebSecurityPolicy.isGoogleAuthUrl(session.currentUrl),
+        useRealChromeProfile = WebSecurityPolicy.usesRealGoogleWebProfile(session.currentUrl)
     )
 
     popupWebView.webViewClient = object : WebViewClient() {
@@ -2038,7 +2041,8 @@ private fun configureOAuthPopupWebView(
                     context = popupWebView.context,
                     ws = popupWebView.settings,
                     isDesktopMode = false,
-                    useGoogleAuthProfile = WebSecurityPolicy.isGoogleAuthUrl(targetStr)
+                    forceMobileAuthProfile = WebSecurityPolicy.isGoogleAuthUrl(targetStr),
+                    useRealChromeProfile = WebSecurityPolicy.usesRealGoogleWebProfile(targetStr)
                 )
             }
             return false
@@ -2053,7 +2057,8 @@ private fun configureOAuthPopupWebView(
                 context = popupWebView.context,
                 ws = popupWebView.settings,
                 isDesktopMode = false,
-                useGoogleAuthProfile = WebSecurityPolicy.isGoogleAuthUrl(safeUrl)
+                forceMobileAuthProfile = WebSecurityPolicy.isGoogleAuthUrl(safeUrl),
+                useRealChromeProfile = WebSecurityPolicy.usesRealGoogleWebProfile(safeUrl)
             )
         }
 
@@ -2121,27 +2126,36 @@ private fun syncAuthProfileBeforeLoad(
     targetUrl: String
 ) {
     val prev = pool.getAppliedConfig(tabId) ?: return
-    val isGoogleAuth = WebSecurityPolicy.usesRealGoogleWebProfile(targetUrl)
+    val isGoogleAuth = WebSecurityPolicy.isGoogleAuthUrl(targetUrl)
+    val useRealChrome = WebSecurityPolicy.usesRealGoogleWebProfile(targetUrl)
     val isLocalDoc = WebSecurityPolicy.isLocalDocumentUrl(targetUrl)
-    if (prev.isGoogleAuthMode == isGoogleAuth && prev.isLocalDoc == isLocalDoc) return
+    if (prev.isGoogleAuthMode == isGoogleAuth &&
+        prev.useRealChromeProfile == useRealChrome &&
+        prev.isLocalDoc == isLocalDoc
+    ) return
 
     webView.settings.allowFileAccess = isLocalDoc
     webView.settings.allowContentAccess = isLocalDoc
     runCatching {
         CookieManager.getInstance().setAcceptThirdPartyCookies(
             webView,
-            !prev.blockThirdPartyCookies || isGoogleAuth
+            !prev.blockThirdPartyCookies || isGoogleAuth || useRealChrome
         )
     }
     applyUserAgentAndHints(
         context = webView.context,
         ws = webView.settings,
         isDesktopMode = prev.isDesktopMode,
-        useGoogleAuthProfile = isGoogleAuth
+        forceMobileAuthProfile = isGoogleAuth,
+        useRealChromeProfile = useRealChrome
     )
     pool.setAppliedConfig(
         tabId,
-        prev.copy(isGoogleAuthMode = isGoogleAuth, isLocalDoc = isLocalDoc)
+        prev.copy(
+            isGoogleAuthMode = isGoogleAuth,
+            useRealChromeProfile = useRealChrome,
+            isLocalDoc = isLocalDoc
+        )
     )
 }
 
@@ -2164,25 +2178,49 @@ private fun enableBackForwardCacheIfSupported(ws: WebSettings) {
     }
 }
 
-private fun applyUserAgentAndHints(
-    context: Context,
-    ws: WebSettings,
+internal data class EffectiveUserAgentSelection(
+    val userAgents: BrowserUserAgents,
+    val useDesktopUa: Boolean,
+    val targetUserAgent: String
+)
+
+internal fun resolveEffectiveUserAgent(
+    defaultUa: String,
     isDesktopMode: Boolean,
-    useGoogleAuthProfile: Boolean = false
-) {
-    val defaultUa = runCatching { WebSettings.getDefaultUserAgent(context) }.getOrNull().orEmpty()
-    val uas = if (useGoogleAuthProfile) {
+    forceMobileAuthProfile: Boolean,
+    useRealChromeProfile: Boolean
+): EffectiveUserAgentSelection {
+    val uas = if (useRealChromeProfile || forceMobileAuthProfile) {
         buildGoogleAuthUserAgents(defaultUa)
     } else {
         buildBrowserUserAgents(defaultUa)
     }
-    val targetUa = if (isDesktopMode && !useGoogleAuthProfile) {
-        uas.desktopUserAgent
-    } else {
-        uas.mobileUserAgent
-    }
-    if (ws.userAgentString != targetUa) {
-        ws.userAgentString = targetUa
+    val useDesktopUa = isDesktopMode && !forceMobileAuthProfile
+    val targetUa = if (useDesktopUa) uas.desktopUserAgent else uas.mobileUserAgent
+    return EffectiveUserAgentSelection(
+        userAgents = uas,
+        useDesktopUa = useDesktopUa,
+        targetUserAgent = targetUa
+    )
+}
+
+private fun applyUserAgentAndHints(
+    context: Context,
+    ws: WebSettings,
+    isDesktopMode: Boolean,
+    forceMobileAuthProfile: Boolean = false,
+    useRealChromeProfile: Boolean = false
+) {
+    val defaultUa = runCatching { WebSettings.getDefaultUserAgent(context) }.getOrNull().orEmpty()
+    val selection = resolveEffectiveUserAgent(
+        defaultUa = defaultUa,
+        isDesktopMode = isDesktopMode,
+        forceMobileAuthProfile = forceMobileAuthProfile,
+        useRealChromeProfile = useRealChromeProfile
+    )
+    val uas = selection.userAgents
+    if (ws.userAgentString != selection.targetUserAgent) {
+        ws.userAgentString = selection.targetUserAgent
     }
     ws.useWideViewPort = true
     ws.loadWithOverviewMode = true
@@ -2206,7 +2244,7 @@ private fun applyUserAgentAndHints(
                     .setFullVersion("24.0.0.0")
                     .build()
             )
-            val meta = if (isDesktopMode && !useGoogleAuthProfile) {
+            val meta = if (selection.useDesktopUa) {
                 UserAgentMetadata.Builder()
                     .setBrandVersionList(brands)
                     .setFullVersion(uas.chromeVersion)
@@ -2356,23 +2394,29 @@ fun executeWebViewCommand(
         is WebViewCommand.ApplyDesktopModeAndReload -> {
             pool.get(cmd.tabId)?.let { wv ->
                 val effectiveUrl = cmd.targetUrl.ifBlank { wv.url.orEmpty() }
-                val isGoogleAuth = WebSecurityPolicy.usesRealGoogleWebProfile(effectiveUrl)
+                val isGoogleAuth = WebSecurityPolicy.isGoogleAuthUrl(effectiveUrl)
+                val useRealChrome = WebSecurityPolicy.usesRealGoogleWebProfile(effectiveUrl)
+                val prevConfig = pool.getAppliedConfig(cmd.tabId)
+                val desktopChanged = prevConfig?.isDesktopMode != cmd.desktopMode
                 applyUserAgentAndHints(
                     context = wv.context,
                     ws = wv.settings,
                     isDesktopMode = cmd.desktopMode,
-                    useGoogleAuthProfile = isGoogleAuth
+                    forceMobileAuthProfile = isGoogleAuth,
+                    useRealChromeProfile = useRealChrome
                 )
-                pool.getAppliedConfig(cmd.tabId)?.let { prev ->
+                prevConfig?.let { prev ->
                     pool.setAppliedConfig(
                         cmd.tabId,
                         prev.copy(
                             isDesktopMode = cmd.desktopMode,
-                            isGoogleAuthMode = isGoogleAuth
+                            isGoogleAuthMode = isGoogleAuth,
+                            useRealChromeProfile = useRealChrome
                         )
                     )
                 }
-                if (cmd.targetUrl.isNotBlank() &&
+                if (!desktopChanged &&
+                    cmd.targetUrl.isNotBlank() &&
                     pool.consumeDuplicateInitialLoad(cmd.tabId, cmd.targetUrl)
                 ) {
                     return@let

@@ -201,6 +201,12 @@ fun rewriteUrlForDesktopMode(url: String, desktopMode: Boolean): String {
     val oldHost = parsed.host ?: return url
     val host = oldHost.lowercase()
 
+    if ((host == "mail.google.com" || host == "gmail.com" || host == "www.gmail.com") &&
+        parsed.path?.startsWith("/mail/mu") == true
+    ) {
+        return "https://mail.google.com/mail/u/0/"
+    }
+
     val newHost = when {
         host == "m.youtube.com" -> "www.youtube.com"
         host == "m.facebook.com" || host == "mbasic.facebook.com" || host == "touch.facebook.com" -> "www.facebook.com"
