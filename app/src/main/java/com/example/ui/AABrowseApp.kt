@@ -1103,6 +1103,7 @@ fun AABrowseApp(
                                                 onReceivedTitle = viewModel::onReceivedTitle,
                                                 onReceivedIcon = viewModel::onReceivedIcon,
                                                 onNavigationChanged = viewModel::onNavigationStateChanged,
+                                                onVisitedHistoryUpdated = viewModel::onVisitedHistoryUpdated,
                                                 onRequestBlocked = viewModel::onRequestBlocked,
                                                 onResourceCaptured = viewModel::onResourceCaptured,
                                                 onBulkMediaDiscovered = viewModel::onBulkMediaDiscovered,
@@ -1111,6 +1112,9 @@ fun AABrowseApp(
                                                 },
                                                 onInstallCrxUrl = { crxUrl ->
                                                     viewModel.installExtensionFromCrxUrl(crxUrl)
+                                                },
+                                                onInstallChromeStoreExtension = { extId ->
+                                                    viewModel.installExtensionFromChromeStore(extId)
                                                 },
                                                 onOpenUrlInNewTab = { url ->
                                                     viewModel.openUrlInNewTab(url, incognito = false)

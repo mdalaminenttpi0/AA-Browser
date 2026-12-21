@@ -73,7 +73,7 @@ data class BrowserTab(
     val canGoBack: Boolean = false,
     val canGoForward: Boolean = false,
     val isIncognito: Boolean = false,
-    val isDesktopMode: Boolean = true,
+    val isDesktopMode: Boolean = false,
     val blockedCount: Int = 0,
     val blockedLogs: List<BlockedRequestLog> = emptyList(),
     val capturedResources: List<CapturedResource> = emptyList(),

@@ -2,9 +2,14 @@ package com.example.extensions
 
 import android.content.Context
 import android.net.Uri
+import com.example.browser.DohHttpTransport
 import com.example.data.local.ExtensionEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionSpec
+import okhttp3.Dns
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -12,10 +17,12 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
-import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.Proxy
 import java.net.URL
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 
 data class FeaturedChromeExtension(
@@ -66,7 +73,32 @@ val FEATURED_CHROME_EXTENSIONS = listOf(
 
 object ChromeExtensionManager {
 
-    private val EXT_ID_REGEX = Regex("""\b([a-p]{32})\b""")
+    private const val CWS_STABLE_CHROME_VERSION = "134.0.6998.165"
+    private const val CWS_FALLBACK_CHROME_VERSION = "131.0.6778.200"
+    private const val CWS_USER_AGENT =
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$CWS_STABLE_CHROME_VERSION Safari/537.36"
+
+    private val EXT_ID_REGEX = Regex("""(?:^|[^a-p0-9])([a-p]{32})(?:[^a-p0-9]|$)""")
+    private val CODEBASE_URL_REGEX = Regex("""codebase\s*=\s*["'](https://[^"']+)["']""", RegexOption.IGNORE_CASE)
+
+    private val downloadClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
+            .dns(object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> {
+                    val resolved = runCatching { DohHttpTransport.resolveAddresses(hostname) }.getOrNull()
+                    return if (!resolved.isNullOrEmpty()) resolved else Dns.SYSTEM.lookup(hostname)
+                }
+            })
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .callTimeout(60, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
 
     fun extractChromeExtensionId(input: String): String? {
         val trimmed = input.trim().lowercase(Locale.ROOT)
@@ -79,6 +111,23 @@ object ChromeExtensionManager {
         return lower.contains("chromewebstore.google.com") || lower.contains("chrome.google.com/webstore")
     }
 
+    internal fun buildChromeWebStoreCandidateUrls(extId: String): List<String> {
+        val cleanId = extId.trim().lowercase(Locale.ROOT)
+        return listOf(
+            "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=$CWS_STABLE_CHROME_VERSION&acceptformat=crx2,crx3&x=id%3D${cleanId}%26installsource%3Dondemand%26uc",
+            "https://clients2.google.com/service/update2/crx?response=redirect&os=linux&arch=x86-64&os_arch=x86-64&nacl_arch=x86-64&prod=chromecrx&prodchannel=stable&prodversion=$CWS_STABLE_CHROME_VERSION&acceptformat=crx2,crx3&x=id%3D${cleanId}%26installsource%3Dondemand%26uc",
+            "https://clients2.google.com/service/update2/crx?response=redirect&os=win&arch=x64&os_arch=x86-64&nacl_arch=x86-64&prod=chromecrx&prodchannel=stable&prodversion=$CWS_FALLBACK_CHROME_VERSION&acceptformat=crx2,crx3&x=id%3D${cleanId}%26uc",
+            "https://clients2.google.com/service/update2/crx?response=redirect&os=linux&arch=x86-64&os_arch=x86-64&nacl_arch=x86-64&prod=chromiumcrx&prodchannel=stable&prodversion=$CWS_FALLBACK_CHROME_VERSION&acceptformat=crx2,crx3&x=id%3D${cleanId}%26uc"
+        )
+    }
+
+    internal fun extractCodebaseFromUpdateXml(xmlBody: String): String? {
+        return CODEBASE_URL_REGEX.find(xmlBody)?.groupValues?.getOrNull(1)
+            ?.replace("&amp;", "&")
+            ?.trim()
+            ?.takeIf { it.startsWith("https://", ignoreCase = true) }
+    }
+
     suspend fun installFromChromeWebStore(
         context: Context,
         idOrUrl: String
@@ -88,15 +137,44 @@ object ChromeExtensionManager {
                 ?: throw IllegalArgumentException("Invalid Chrome Web Store link or 32-char Extension ID")
 
             val tempFile = File(context.cacheDir, "cws_${extId}.crx")
-            val crVersion = com.example.browser.WebSecurityPolicy.TARGET_CHROMIUM_VERSION
-            val primaryUrl =
-                "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=$crVersion&acceptformat=crx2,crx3&x=id%3D${extId}%26uc"
-            val fallbackUrl =
-                "https://clients2.google.com/service/update2/crx?response=redirect&os=linux&arch=x86-64&os_arch=x86-64&nacl_arch=x86-64&prod=chromiumcrx&prodchannel=stable&prodversion=$crVersion&acceptformat=crx2,crx3&x=id%3D${extId}%26uc"
+            val candidates = buildChromeWebStoreCandidateUrls(extId)
+            var lastError: Throwable? = null
+            var downloaded = false
 
-            val downloaded = runCatching { downloadWithRedirects(primaryUrl, tempFile) }
-                .recoverCatching { downloadWithRedirects(fallbackUrl, tempFile) }
-            downloaded.getOrThrow()
+            for (url in candidates) {
+                val attempt = runCatching {
+                    downloadWithRedirects(url, tempFile)
+                    detectZipOffset(tempFile)
+                }
+                if (attempt.isSuccess) {
+                    downloaded = true
+                    break
+                }
+                tempFile.delete()
+                lastError = attempt.exceptionOrNull()
+            }
+
+            if (!downloaded) {
+                val xmlUrl =
+                    "https://clients2.google.com/service/update2/crx?prodversion=$CWS_STABLE_CHROME_VERSION&acceptformat=crx2,crx3&x=id%3D${extId}%26uc"
+                val xmlAttempt = runCatching {
+                    val xml = fetchTextWithRedirects(xmlUrl)
+                    val codebaseUrl = extractCodebaseFromUpdateXml(xml)
+                        ?: throw IllegalStateException("Chrome Web Store did not provide a downloadable package")
+                    downloadWithRedirects(codebaseUrl, tempFile)
+                    detectZipOffset(tempFile)
+                }
+                if (xmlAttempt.isSuccess) {
+                    downloaded = true
+                } else {
+                    tempFile.delete()
+                    lastError = xmlAttempt.exceptionOrNull() ?: lastError
+                }
+            }
+
+            if (!downloaded) {
+                throw (lastError ?: IllegalStateException("Unable to download extension from Chrome Web Store"))
+            }
 
             val entity = unpackAndParsePackage(
                 context = context,
@@ -153,6 +231,45 @@ object ChromeExtensionManager {
         runCatching { File(installDir).deleteRecursively() }
     }
 
+    private fun fetchTextWithRedirects(startUrl: String): String {
+        var currentUrl = startUrl.trim()
+        var redirects = 0
+        while (redirects < 8) {
+            val parsedUrl = URL(currentUrl)
+            if (!parsedUrl.protocol.equals("https", ignoreCase = true) ||
+                com.example.browser.WebSecurityPolicy.isPrivateOrLocalHost(parsedUrl.host)
+            ) {
+                throw IllegalStateException("Extension metadata must load over public HTTPS")
+            }
+            val request = Request.Builder()
+                .url(currentUrl)
+                .header("User-Agent", CWS_USER_AGENT)
+                .header("Accept", "application/xml,text/xml,*/*")
+                .build()
+            downloadClient.newCall(request).execute().use { response ->
+                val code = response.code
+                if (code in 300..399) {
+                    val loc = response.header("Location")
+                        ?: throw IllegalStateException("Empty redirect from Chrome Web Store")
+                    val nextUrl = URL(parsedUrl, loc)
+                    if (!nextUrl.protocol.equals("https", ignoreCase = true) ||
+                        com.example.browser.WebSecurityPolicy.isPrivateOrLocalHost(nextUrl.host)
+                    ) {
+                        throw IllegalStateException("Unsafe redirect blocked while fetching extension metadata")
+                    }
+                    currentUrl = nextUrl.toString()
+                    redirects++
+                    return@use
+                }
+                if (code == 204 || code !in 200..299) {
+                    throw IllegalStateException("Chrome Web Store returned HTTP $code")
+                }
+                return response.body?.string().orEmpty()
+            }
+        }
+        throw IllegalStateException("Too many redirects from Chrome Web Store")
+    }
+
     private fun downloadWithRedirects(startUrl: String, targetFile: File) {
         var currentUrl = startUrl.trim()
         var redirects = 0
@@ -163,51 +280,52 @@ object ChromeExtensionManager {
             ) {
                 throw IllegalStateException("Extension packages must load over public HTTPS")
             }
-            val conn = (parsedUrl.openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                connectTimeout = 20_000
-                readTimeout = 45_000
-                setRequestProperty(
-                    "User-Agent",
-                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${com.example.browser.WebSecurityPolicy.TARGET_CHROMIUM_VERSION} Safari/537.36"
-                )
-            }
-            val code = conn.responseCode
-            if (code in 300..399) {
-                val loc = conn.getHeaderField("Location")
-                conn.disconnect()
-                if (loc.isNullOrBlank()) throw IllegalStateException("Empty redirect from Chrome Web Store")
-                val nextUrl = URL(parsedUrl, loc)
-                if (!nextUrl.protocol.equals("https", ignoreCase = true) ||
-                    com.example.browser.WebSecurityPolicy.isPrivateOrLocalHost(nextUrl.host)
-                ) {
-                    throw IllegalStateException("Unsafe redirect blocked while downloading extension")
+            val request = Request.Builder()
+                .url(currentUrl)
+                .header("User-Agent", CWS_USER_AGENT)
+                .header("Accept", "application/x-chrome-extension,application/octet-stream,*/*")
+                .build()
+            downloadClient.newCall(request).execute().use { response ->
+                val code = response.code
+                if (code in 300..399) {
+                    val loc = response.header("Location")
+                        ?: throw IllegalStateException("Empty redirect from Chrome Web Store")
+                    val nextUrl = URL(parsedUrl, loc)
+                    if (!nextUrl.protocol.equals("https", ignoreCase = true) ||
+                        com.example.browser.WebSecurityPolicy.isPrivateOrLocalHost(nextUrl.host)
+                    ) {
+                        throw IllegalStateException("Unsafe redirect blocked while downloading extension")
+                    }
+                    currentUrl = nextUrl.toString()
+                    redirects++
+                    return@use
                 }
-                currentUrl = nextUrl.toString()
-                redirects++
-                continue
-            }
-            if (code !in 200..299) {
-                conn.disconnect()
-                throw IllegalStateException("Chrome Web Store returned HTTP $code")
-            }
-            conn.inputStream.use { input ->
-                FileOutputStream(targetFile).use { output ->
-                    val buf = ByteArray(16 * 1024)
-                    var total = 0L
-                    while (true) {
-                        val read = input.read(buf)
-                        if (read == -1) break
-                        total += read
-                        if (total > 80L * 1024L * 1024L) {
-                            throw IllegalStateException("Extension package exceeds 80 MB limit")
+                if (code == 204 || code !in 200..299) {
+                    throw IllegalStateException("Chrome Web Store returned HTTP $code")
+                }
+                val body = response.body
+                    ?: throw IllegalStateException("Empty extension package response from Chrome Web Store")
+                body.byteStream().use { input ->
+                    FileOutputStream(targetFile).use { output ->
+                        val buf = ByteArray(16 * 1024)
+                        var total = 0L
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read == -1) break
+                            total += read
+                            if (total > 80L * 1024L * 1024L) {
+                                throw IllegalStateException("Extension package exceeds 80 MB limit")
+                            }
+                            output.write(buf, 0, read)
                         }
-                        output.write(buf, 0, read)
                     }
                 }
+                if (targetFile.length() < 32L) {
+                    targetFile.delete()
+                    throw IllegalStateException("Chrome Web Store returned an empty package")
+                }
+                return
             }
-            conn.disconnect()
-            return
         }
         throw IllegalStateException("Too many redirects from Chrome Web Store")
     }
@@ -263,12 +381,18 @@ object ChromeExtensionManager {
         if (csArr != null) {
             for (i in 0 until csArr.length()) {
                 val item = csArr.optJSONObject(i) ?: continue
+                val rawRunAt = item.optString("run_at", "document_idle").lowercase(Locale.ROOT)
+                val normalizedRunAt = if (rawRunAt in setOf("document_start", "document_end", "document_idle")) {
+                    rawRunAt
+                } else {
+                    "document_idle"
+                }
                 val normalized = JSONObject()
                     .put("matches", item.optJSONArray("matches") ?: JSONArray())
                     .put("excludeMatches", item.optJSONArray("exclude_matches") ?: JSONArray())
                     .put("js", item.optJSONArray("js") ?: JSONArray())
                     .put("css", item.optJSONArray("css") ?: JSONArray())
-                    .put("runAt", item.optString("run_at", "document_idle"))
+                    .put("runAt", normalizedRunAt)
                     .put("allFrames", item.optBoolean("all_frames", false))
                 parsedScripts.put(normalized)
             }

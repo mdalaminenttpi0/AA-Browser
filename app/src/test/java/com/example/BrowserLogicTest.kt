@@ -128,10 +128,25 @@ class BrowserLogicTest {
     fun extensionExtractId_handlesStoreUrlsAndRawIds() {
         val url = "https://chromewebstore.google.com/detail/dark-reader/eimadpbcbfnmbkopoojfekhnkhdbieeh"
         assertEquals("eimadpbcbfnmbkopoojfekhnkhdbieeh", ChromeExtensionManager.extractChromeExtensionId(url))
+        assertEquals(
+            "ddkjiahejlhfcafbddmgiahcphecmpfh",
+            ChromeExtensionManager.extractChromeExtensionId("https://chromewebstore.google.com/detail/ublock-origin-lite/ddkjiahejlhfcafbddmgiahcphecmpfh?hl=en")
+        )
         assertEquals("eimadpbcbfnmbkopoojfekhnkhdbieeh", ChromeExtensionManager.extractChromeExtensionId("EIMADPBCBFNMBKOPOOJFEKHNKHDBIEEH"))
         assertNull(ChromeExtensionManager.extractChromeExtensionId("https://example.com/not-an-extension"))
         assertTrue(ChromeExtensionManager.isChromeWebStoreUrl(url))
         assertFalse(ChromeExtensionManager.isChromeWebStoreUrl("https://github.com"))
+
+        val candidates = ChromeExtensionManager.buildChromeWebStoreCandidateUrls("eimadpbcbfnmbkopoojfekhnkhdbieeh")
+        assertTrue(candidates.size >= 3)
+        assertTrue(candidates.all { it.startsWith("https://clients2.google.com/service/update2/crx") })
+        assertTrue(candidates.none { it.contains("prodversion=158.") })
+
+        val xml = """<gupdate><app appid="eimadpbcbfnmbkopoojfekhnkhdbieeh"><updatecheck codebase="https://clients2.googleusercontent.com/crx/blobs/abc123&amp;v=1" status="ok"/></app></gupdate>"""
+        assertEquals(
+            "https://clients2.googleusercontent.com/crx/blobs/abc123&v=1",
+            ChromeExtensionManager.extractCodebaseFromUpdateXml(xml)
+        )
     }
 
     @Test
@@ -215,8 +230,8 @@ class BrowserLogicTest {
         assertTrue(defaults.showNavForward)
         assertTrue(defaults.showNavHome)
         assertTrue(defaults.showNavDownload)
-        assertTrue(defaults.desktopModeDefault)
-        assertTrue(com.example.browser.BrowserTab().isDesktopMode)
+        assertFalse(defaults.desktopModeDefault)
+        assertFalse(com.example.browser.BrowserTab().isDesktopMode)
         assertEquals(BrowserIconEffect.NORMAL, defaults.iconEffect)
         assertTrue(
             BrowserIconEffect.entries.containsAll(

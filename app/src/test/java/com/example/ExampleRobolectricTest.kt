@@ -76,4 +76,75 @@ class ExampleRobolectricTest {
     assertTrue(entity.fileName.endsWith(".pdf"))
     assertEquals("application/pdf", entity.mimeType)
   }
+
+  @Test
+  fun `extension engine shares lexical scope, serves CORS assets, and bootstraps CSP-safe popups`() {
+    val extDir = java.nio.file.Files.createTempDirectory("aa_ext_robolectric").toFile()
+    try {
+      java.io.File(extDir, "manifest.json").writeText("""{"name":"TestExt","version":"1.0","manifest_version":3}""")
+      java.io.File(extDir, "lib.js").writeText("const sharedHelper = () => 42;")
+      java.io.File(extDir, "content.js").writeText("console.log(sharedHelper());")
+      java.io.File(extDir, "style.css").writeText("body { background: url('chrome-extension://__MSG_@@extension_id__/bg.png'); }")
+      java.io.File(extDir, "data.json").writeText("""{"ok":true}""")
+      java.io.File(extDir, "popup.html").writeText("""<html><head><title>Pop</title></head><body>Hi</body></html>""")
+
+      val extEntity = com.example.data.local.ExtensionEntity(
+        id = "abcdefghijklmnopabcdefghijklmnop",
+        name = "TestExt",
+        version = "1.0",
+        installDir = extDir.absolutePath,
+        popupPath = "popup.html",
+        contentScriptsJson = """[{"matches":["https://example.com/*"],"excludeMatches":[],"js":["lib.js","content.js"],"css":["style.css"],"runAt":"document_idle","allFrames":false}]"""
+      )
+
+      val payload = com.example.extensions.ChromeExtensionEngine.buildInjectionPayloadForPage(
+        ext = extEntity,
+        pageUrl = "https://example.com/page",
+        targetRunAt = "document_idle",
+        bridgeToken = "tok-1"
+      )
+      org.junit.Assert.assertNotNull(payload)
+      assertEquals(1, Regex("""\(function\(chrome,\s*browser\)\s*\{""").findAll(payload!!).count())
+      assertTrue(payload.contains("window.__aaExtInjected"))
+      org.junit.Assert.assertFalse(payload.contains("__MSG_@@extension_id__"))
+      assertTrue(payload.replace("\\/", "/").contains("chrome-extension://abcdefghijklmnopabcdefghijklmnop/bg.png"))
+
+      val jsonAsset = com.example.extensions.ChromeExtensionEngine.interceptExtensionAssetRequest(
+        ext = extEntity,
+        requestUrl = "${com.example.extensions.ChromeExtensionEngine.extensionVirtualBaseUrl(extEntity.id)}data.json",
+        bridgeToken = "tok-1"
+      )
+      org.junit.Assert.assertNotNull(jsonAsset)
+      assertEquals("*", jsonAsset!!.responseHeaders["Access-Control-Allow-Origin"])
+
+      val chromeExtSchemeAsset = com.example.extensions.ChromeExtensionEngine.interceptExtensionAssetRequest(
+        ext = extEntity,
+        requestUrl = "chrome-extension://${extEntity.id}/data.json",
+        bridgeToken = "tok-1"
+      )
+      org.junit.Assert.assertNotNull(chromeExtSchemeAsset)
+      assertEquals(200, chromeExtSchemeAsset!!.statusCode)
+
+      val popupHtmlResp = com.example.extensions.ChromeExtensionEngine.interceptExtensionAssetRequest(
+        ext = extEntity,
+        requestUrl = "${com.example.extensions.ChromeExtensionEngine.extensionVirtualBaseUrl(extEntity.id)}popup.html",
+        bridgeToken = "tok-1"
+      )
+      org.junit.Assert.assertNotNull(popupHtmlResp)
+      val popupHtmlText = popupHtmlResp!!.data.bufferedReader().readText()
+      assertTrue(popupHtmlText.contains("""<script src="/__aa_ext_bootstrap.js"></script>"""))
+
+      val bootstrapResp = com.example.extensions.ChromeExtensionEngine.interceptExtensionAssetRequest(
+        ext = extEntity,
+        requestUrl = "${com.example.extensions.ChromeExtensionEngine.extensionVirtualBaseUrl(extEntity.id)}__aa_ext_bootstrap.js",
+        bridgeToken = "tok-1"
+      )
+      org.junit.Assert.assertNotNull(bootstrapResp)
+      val bootstrapJs = bootstrapResp!!.data.bufferedReader().readText()
+      assertTrue(bootstrapJs.contains("window.chrome = window.__aaExtChrome"))
+      assertTrue(bootstrapJs.contains("if (typeof keys === 'function')"))
+    } finally {
+      extDir.deleteRecursively()
+    }
+  }
 }

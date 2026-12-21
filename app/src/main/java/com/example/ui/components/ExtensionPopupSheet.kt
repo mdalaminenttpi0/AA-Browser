@@ -130,6 +130,8 @@ fun ExtensionPopupSheet(
                             )
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
+                            settings.useWideViewPort = true
+                            settings.loadWithOverviewMode = true
                             settings.allowFileAccess = false
                             settings.allowContentAccess = false
                             @Suppress("DEPRECATION")
@@ -138,6 +140,10 @@ fun ExtensionPopupSheet(
                             settings.allowUniversalAccessFromFileURLs = false
                             settings.setGeolocationEnabled(false)
                             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                            runCatching {
+                                android.webkit.CookieManager.getInstance().setAcceptCookie(true)
+                                android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                            }
 
                             val bridge = ExtensionJsBridge(
                                 context = context.applicationContext,
@@ -169,7 +175,9 @@ fun ExtensionPopupSheet(
                                 ): Boolean {
                                     val uri = request?.url ?: return true
                                     val host = uri.host.orEmpty()
-                                    if (host.equals(ChromeExtensionEngine.extensionVirtualHost(extension.id), ignoreCase = true)) {
+                                    val isExtAsset = host.equals(ChromeExtensionEngine.extensionVirtualHost(extension.id), ignoreCase = true) ||
+                                        (uri.scheme.equals("chrome-extension", ignoreCase = true) && host.equals(extension.id, ignoreCase = true))
+                                    if (isExtAsset) {
                                         return false
                                     }
                                     val target = uri.toString()
@@ -180,22 +188,28 @@ fun ExtensionPopupSheet(
                                 }
 
                                 override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                                    val extIdQ = org.json.JSONObject.quote(extension.id)
                                     view?.evaluateJavascript(
                                         """
-                                        $polyfillJs;
-                                        window.chrome = window.__aaExtChrome[${org.json.JSONObject.quote(extension.id)}];
-                                        window.browser = window.chrome;
+                                        if (!window.chrome || !window.chrome.runtime) {
+                                            $polyfillJs;
+                                            window.chrome = window.__aaExtChrome[$extIdQ];
+                                            window.browser = window.chrome;
+                                        }
                                         """.trimIndent(),
                                         null
                                     )
                                 }
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
+                                    val extIdQ = org.json.JSONObject.quote(extension.id)
                                     view?.evaluateJavascript(
                                         """
-                                        $polyfillJs;
-                                        window.chrome = window.__aaExtChrome[${org.json.JSONObject.quote(extension.id)}];
-                                        window.browser = window.chrome;
+                                        if (!window.chrome || !window.chrome.runtime) {
+                                            $polyfillJs;
+                                            window.chrome = window.__aaExtChrome[$extIdQ];
+                                            window.browser = window.chrome;
+                                        }
                                         """.trimIndent(),
                                         null
                                     )

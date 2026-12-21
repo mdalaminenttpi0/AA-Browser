@@ -816,7 +816,8 @@ private class AABrowseJsBridge(
     private val onMediaProgressCallback: (tabId: String, isPlaying: Boolean, positionMs: Long, durationMs: Long) -> Unit,
     private val onWebAudioDspActiveCallback: (tabId: String, active: Boolean) -> Unit,
     private val onTapTargetCapturedCallback: (tabId: String, mainUrl: String?, isTrap: Boolean) -> Unit,
-    private val onHiddenLinkDetectedCallback: (tabId: String, hiddenUrl: String, mainUrl: String?) -> Unit
+    private val onHiddenLinkDetectedCallback: (tabId: String, hiddenUrl: String, mainUrl: String?) -> Unit,
+    private val onChromeWebStoreInstallCallback: (tabId: String) -> Unit
 ) {
     @JavascriptInterface
     fun onElementSelected(host: String, selector: String) {
@@ -863,6 +864,11 @@ private class AABrowseJsBridge(
             onHiddenLinkDetectedCallback(tabId, hiddenUrl.trim(), cleanMain)
         }
     }
+
+    @JavascriptInterface
+    fun onChromeWebStoreInstallRequested() {
+        onChromeWebStoreInstallCallback(tabId)
+    }
 }
 
 @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
@@ -885,11 +891,13 @@ fun BrowserWebViewHost(
     onReceivedTitle: (String, String) -> Unit,
     onReceivedIcon: (String, Bitmap?) -> Unit,
     onNavigationChanged: (String, Boolean, Boolean) -> Unit,
+    onVisitedHistoryUpdated: (String, String, Boolean, Boolean) -> Unit = { _, _, _, _ -> },
     onRequestBlocked: (String, BlockedRequestLog) -> Unit,
     onResourceCaptured: (String, CapturedResource) -> Unit,
     onBulkMediaDiscovered: (String, List<CapturedResource>) -> Unit,
     onDownloadRequested: (url: String, userAgent: String?, contentDisposition: String?, mimeType: String?) -> Unit,
     onInstallCrxUrl: (String) -> Unit,
+    onInstallChromeStoreExtension: (String) -> Unit = {},
     onOpenUrlInNewTab: (String) -> Unit,
     onHiddenLinkRequested: (tabId: String, hiddenUrl: String, mainUrl: String?) -> Unit = { _, _, _ -> },
     onPageLoadError: (tabId: String, error: WebLoadError) -> Unit = { _, _ -> },
@@ -925,6 +933,8 @@ fun BrowserWebViewHost(
     val latestOnOpenUrlInNewTab by rememberUpdatedState(onOpenUrlInNewTab)
     val latestOnHiddenLinkRequested by rememberUpdatedState(onHiddenLinkRequested)
     val latestOnPageLoadError by rememberUpdatedState(onPageLoadError)
+    val latestOnInstallChromeStoreExtension by rememberUpdatedState(onInstallChromeStoreExtension)
+    val latestOnVisitedHistoryUpdated by rememberUpdatedState(onVisitedHistoryUpdated)
 
     var pullFraction by remember(activeTab.id) { mutableFloatStateOf(0f) }
     var pullRefreshing by remember(activeTab.id) { mutableStateOf(false) }
@@ -1037,6 +1047,17 @@ fun BrowserWebViewHost(
                                 wv.post {
                                     latestOnHiddenLinkRequested(tId, hiddenUrl, mainUrl)
                                 }
+                            },
+                            onChromeWebStoreInstallCallback = { _ ->
+                                wv.post {
+                                    val curUrl = wv.url.orEmpty()
+                                    if (ChromeExtensionManager.isChromeWebStoreUrl(curUrl)) {
+                                        val extId = ChromeExtensionManager.extractChromeExtensionId(curUrl)
+                                        if (extId != null) {
+                                            latestOnInstallChromeStoreExtension(extId)
+                                        }
+                                    }
+                                }
                             }
                         ),
                         "AABrowseBridge"
@@ -1108,12 +1129,17 @@ fun BrowserWebViewHost(
                         ): WebResourceResponse? {
                             val reqUrl = request?.url?.toString() ?: return null
 
-                            // Serve virtual extension asset URLs (chrome.runtime.getURL)
+                            // Serve virtual extension asset URLs (chrome.runtime.getURL & chrome-extension://)
                             latestExtensions.firstOrNull { ext ->
-                                ext.enabled && request.url?.host.equals(
-                                    ChromeExtensionEngine.extensionVirtualHost(ext.id),
-                                    ignoreCase = true
-                                )
+                                ext.enabled && (
+                                    request.url?.host.equals(
+                                        ChromeExtensionEngine.extensionVirtualHost(ext.id),
+                                        ignoreCase = true
+                                    ) || (
+                                        request.url?.scheme.equals("chrome-extension", ignoreCase = true) &&
+                                            request.url?.host.equals(ext.id, ignoreCase = true)
+                                        )
+                                    )
                             }?.let { ext ->
                                 return ChromeExtensionEngine.interceptExtensionAssetRequest(
                                     ext = ext,
@@ -1454,6 +1480,9 @@ fun BrowserWebViewHost(
                                     view?.evaluateJavascript(HIDDEN_LINK_GUARD_JS, null)
                                     view?.evaluateJavascript(LOGIN_WATCHER_JS, null)
                                     view?.evaluateJavascript(MEDIA_PLAYBACK_WATCHER_JS, null)
+                                    if (ChromeExtensionManager.isChromeWebStoreUrl(safeUrl)) {
+                                        view?.evaluateJavascript(CHROME_WEB_STORE_HELPER_JS, null)
+                                    }
                                     if (pageHost != null && (pageHost == "youtube.com" || pageHost.endsWith(".youtube.com") || pageHost == "youtu.be")) {
                                         view?.evaluateJavascript(YOUTUBE_COMPAT_JS, null)
                                     }
@@ -1469,6 +1498,44 @@ fun BrowserWebViewHost(
                                 view?.canGoBack() == true,
                                 view?.canGoForward() == true
                             )
+                        }
+
+                        override fun doUpdateVisitedHistory(
+                            view: WebView?,
+                            url: String?,
+                            isReload: Boolean
+                        ) {
+                            super.doUpdateVisitedHistory(view, url, isReload)
+                            val safeUrl = url ?: return
+                            if (safeUrl == "about:blank" || safeUrl.startsWith("chrome-error://")) return
+                            latestOnVisitedHistoryUpdated(
+                                tab.id,
+                                safeUrl,
+                                view?.canGoBack() == true,
+                                view?.canGoForward() == true
+                            )
+                            if (!isReload &&
+                                !isCloudflareVerificationUrl(safeUrl) &&
+                                !WebSecurityPolicy.isGoogleAuthUrl(safeUrl)
+                            ) {
+                                if (ChromeExtensionManager.isChromeWebStoreUrl(safeUrl)) {
+                                    view?.evaluateJavascript(CHROME_WEB_STORE_HELPER_JS, null)
+                                }
+                                val extToken = pool.getExtensionBridgeToken(tab.id)
+                                latestExtensions.filter { it.enabled }.forEach { ext ->
+                                    listOf("document_end", "document_idle").forEach { phase ->
+                                        val js = ChromeExtensionEngine.buildInjectionPayloadForPage(
+                                            ext = ext,
+                                            pageUrl = safeUrl,
+                                            targetRunAt = phase,
+                                            bridgeToken = extToken
+                                        )
+                                        if (!js.isNullOrBlank()) {
+                                            view?.evaluateJavascript(js, null)
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         override fun onReceivedError(
@@ -2507,6 +2574,31 @@ internal fun isCloudflareVerificationUrl(url: String): Boolean {
         lower.contains("/cdn-cgi/") ||
         lower.contains("__cf_chl_")
 }
+
+private val CHROME_WEB_STORE_HELPER_JS = """
+    (function() {
+        try {
+            if (!/chromewebstore\.google\.com|chrome\.google\.com/i.test(location.hostname)) return;
+            if (window.__aaCwsHelperHooked) return;
+            window.__aaCwsHelperHooked = true;
+            document.addEventListener('click', function(e) {
+                try {
+                    if (!/\/detail\//i.test(location.pathname)) return;
+                    var btn = e.target && e.target.closest ? e.target.closest('button, [role="button"]') : null;
+                    if (!btn) return;
+                    var label = ((btn.innerText || btn.textContent || '') + ' ' + (btn.getAttribute('aria-label') || '')).toLowerCase();
+                    if (label.indexOf('add to chrome') !== -1 || label.indexOf('use in chrome') !== -1 || label.indexOf('install') !== -1) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (window.AABrowseBridge && window.AABrowseBridge.onChromeWebStoreInstallRequested) {
+                            window.AABrowseBridge.onChromeWebStoreInstallRequested();
+                        }
+                    }
+                } catch (_) {}
+            }, true);
+        } catch (_) {}
+    })();
+""".trimIndent()
 
 private val DESKTOP_MODE_JS = """
     (function() {

@@ -351,6 +351,10 @@ object ChromeExtensionEngine {
                 function makeStorageArea(areaName) {
                     return {
                         get: function(keys, cb) {
+                            if (typeof keys === 'function') {
+                                cb = keys;
+                                keys = null;
+                            }
                             var out = {};
                             try {
                                 if (window.AABrowseExtBridge && bridgeToken) {
@@ -390,6 +394,10 @@ object ChromeExtensionEngine {
                                 }
                             } catch (e) {}
                             return resolvePromiseOrCallback(undefined, cb);
+                        },
+                        getBytesInUse: function(keys, cb) {
+                            if (typeof keys === 'function') { cb = keys; }
+                            return resolvePromiseOrCallback(0, cb);
                         }
                     };
                 }
@@ -403,11 +411,23 @@ object ChromeExtensionEngine {
                             var clean = String(path || '').replace(/^\/+/, '');
                             return baseUrl + clean;
                         },
-                        sendMessage: function(message, optionsOrCb, maybeCb) {
-                            var cb = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb;
+                        getPlatformInfo: function(cb) {
+                            return resolvePromiseOrCallback({ os: 'android', arch: 'arm', nacl_arch: 'arm' }, cb);
+                        },
+                        openOptionsPage: function(cb) {
+                            return resolvePromiseOrCallback(undefined, cb);
+                        },
+                        sendMessage: function(extOrMsg, msgOrOpt, optOrCb, maybeCb) {
+                            var message = (typeof extOrMsg === 'string' && arguments.length > 1) ? msgOrOpt : extOrMsg;
+                            var cb = null;
+                            for (var i = arguments.length - 1; i >= 0; i--) {
+                                if (typeof arguments[i] === 'function') { cb = arguments[i]; break; }
+                            }
+                            var responded = false;
                             msgListeners.forEach(function(fn) {
                                 try {
                                     fn(message, { id: extId }, function(resp) {
+                                        responded = true;
                                         if (typeof cb === 'function') cb(resp);
                                     });
                                 } catch (e) {}
@@ -419,10 +439,11 @@ object ChromeExtensionEngine {
                             removeListener: function(fn) { msgListeners = msgListeners.filter(function(f){ return f !== fn; }); },
                             hasListener: function(fn) { return msgListeners.indexOf(fn) !== -1; }
                         },
-                        onInstalled: { addListener: function() {} },
-                        onConnect: { addListener: function() {} },
+                        onInstalled: { addListener: function() {}, removeListener: function() {} },
+                        onStartup: { addListener: function() {}, removeListener: function() {} },
+                        onConnect: { addListener: function() {}, removeListener: function() {} },
                         connect: function() {
-                            return { postMessage: function(){}, onMessage: { addListener: function(){} }, onDisconnect: { addListener: function(){} }, disconnect: function(){} };
+                            return { postMessage: function(){}, onMessage: { addListener: function(){}, removeListener: function(){} }, onDisconnect: { addListener: function(){}, removeListener: function(){} }, disconnect: function(){} };
                         }
                     },
                     extension: {
@@ -435,14 +456,18 @@ object ChromeExtensionEngine {
                         local: makeStorageArea('local'),
                         sync: makeStorageArea('sync'),
                         session: makeStorageArea('session'),
+                        managed: makeStorageArea('managed'),
                         onChanged: {
                             addListener: function(fn) { if (typeof fn === 'function') storageListeners.push(fn); },
-                            removeListener: function(fn) { storageListeners = storageListeners.filter(function(f){ return f !== fn; }); }
+                            removeListener: function(fn) { storageListeners = storageListeners.filter(function(f){ return f !== fn; }); },
+                            hasListener: function(fn) { return storageListeners.indexOf(fn) !== -1; }
                         }
                     },
                     i18n: {
                         getUILanguage: function() { return navigator.language || 'en'; },
+                        getAcceptLanguages: function(cb) { return resolvePromiseOrCallback([navigator.language || 'en'], cb); },
                         getMessage: function(name, subs) {
+                            if (name === '@@extension_id') return extId;
                             var msg = localesObj[name] || '';
                             if (!msg && window.AABrowseExtBridge && bridgeToken) {
                                 msg = window.AABrowseExtBridge.getI18nMessage(bridgeToken, installDir, name) || '';
@@ -457,7 +482,8 @@ object ChromeExtensionEngine {
                     },
                     tabs: {
                         query: function(queryInfo, cb) {
-                            var tab = { id: 1, index: 0, active: true, url: location.href, title: document.title };
+                            if (typeof queryInfo === 'function') cb = queryInfo;
+                            var tab = { id: 1, index: 0, windowId: 1, active: true, url: location.href, title: document.title };
                             try {
                                 if (window.AABrowseExtBridge && bridgeToken) {
                                     tab = JSON.parse(window.AABrowseExtBridge.getActiveTabJson(bridgeToken));
@@ -465,11 +491,23 @@ object ChromeExtensionEngine {
                             } catch (e) {}
                             return resolvePromiseOrCallback([tab], cb);
                         },
+                        get: function(tabId, cb) {
+                            var tab = { id: tabId || 1, index: 0, windowId: 1, active: true, url: location.href, title: document.title };
+                            try {
+                                if (window.AABrowseExtBridge && bridgeToken) {
+                                    tab = JSON.parse(window.AABrowseExtBridge.getActiveTabJson(bridgeToken));
+                                }
+                            } catch (e) {}
+                            return resolvePromiseOrCallback(tab, cb);
+                        },
+                        getCurrent: function(cb) {
+                            return chromeApi.tabs.get(1, cb);
+                        },
                         create: function(props, cb) {
                             if (props && props.url && window.AABrowseExtBridge && bridgeToken) {
                                 window.AABrowseExtBridge.openTab(bridgeToken, props.url);
                             }
-                            return resolvePromiseOrCallback({ id: 2, url: props ? props.url : '' }, cb);
+                            return resolvePromiseOrCallback({ id: 2, windowId: 1, url: props ? props.url : '' }, cb);
                         },
                         sendMessage: function(tabId, message, optionsOrCb, maybeCb) {
                             var cb = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb;
@@ -492,40 +530,115 @@ object ChromeExtensionEngine {
                             if (props && props.url && window.AABrowseExtBridge && bridgeToken) {
                                 window.AABrowseExtBridge.openTab(bridgeToken, props.url);
                             }
-                            return resolvePromiseOrCallback({ id: 1, url: props ? props.url : '' }, callback);
+                            return resolvePromiseOrCallback({ id: 1, windowId: 1, url: props ? props.url : '' }, callback);
                         },
-                        onUpdated: { addListener: function() {} },
-                        onActivated: { addListener: function() {} }
+                        onUpdated: { addListener: function() {}, removeListener: function() {} },
+                        onActivated: { addListener: function() {}, removeListener: function() {} },
+                        onRemoved: { addListener: function() {}, removeListener: function() {} }
+                    },
+                    windows: {
+                        getCurrent: function(opts, cb) {
+                            if (typeof opts === 'function') cb = opts;
+                            return resolvePromiseOrCallback({ id: 1, focused: true, type: 'normal' }, cb);
+                        },
+                        getLastFocused: function(opts, cb) {
+                            if (typeof opts === 'function') cb = opts;
+                            return resolvePromiseOrCallback({ id: 1, focused: true, type: 'normal' }, cb);
+                        },
+                        getAll: function(opts, cb) {
+                            if (typeof opts === 'function') cb = opts;
+                            return resolvePromiseOrCallback([{ id: 1, focused: true, type: 'normal' }], cb);
+                        }
+                    },
+                    scripting: {
+                        insertCSS: function(inj, cb) {
+                            try {
+                                if (inj && inj.css && typeof document !== 'undefined') {
+                                    var st = document.createElement('style');
+                                    st.textContent = String(inj.css);
+                                    (document.head || document.documentElement).appendChild(st);
+                                }
+                            } catch (e) {}
+                            return resolvePromiseOrCallback(undefined, cb);
+                        },
+                        removeCSS: function(inj, cb) { return resolvePromiseOrCallback(undefined, cb); },
+                        executeScript: function(inj, cb) { return resolvePromiseOrCallback([], cb); },
+                        registerContentScripts: function(s, cb) { return resolvePromiseOrCallback(undefined, cb); },
+                        getRegisteredContentScripts: function(f, cb) { return resolvePromiseOrCallback([], typeof f === 'function' ? f : cb); },
+                        unregisterContentScripts: function(f, cb) { return resolvePromiseOrCallback(undefined, typeof f === 'function' ? f : cb); }
+                    },
+                    management: {
+                        getSelf: function(cb) {
+                            return resolvePromiseOrCallback({
+                                id: extId,
+                                name: manifestObj.name || extId,
+                                version: manifestObj.version || '1.0',
+                                enabled: true,
+                                installType: 'normal',
+                                type: 'extension'
+                            }, cb);
+                        }
                     },
                     action: {
-                        setBadgeText: function() {},
-                        setBadgeBackgroundColor: function() {},
-                        setIcon: function() {}
+                        setBadgeText: function(d, cb) { return resolvePromiseOrCallback(undefined, cb); },
+                        setBadgeBackgroundColor: function(d, cb) { return resolvePromiseOrCallback(undefined, cb); },
+                        setTitle: function(d, cb) { return resolvePromiseOrCallback(undefined, cb); },
+                        setPopup: function(d, cb) { return resolvePromiseOrCallback(undefined, cb); },
+                        setIcon: function(d, cb) { return resolvePromiseOrCallback(undefined, cb); },
+                        onClicked: { addListener: function() {}, removeListener: function() {} }
                     },
                     browserAction: {
-                        setBadgeText: function() {},
-                        setBadgeBackgroundColor: function() {},
-                        setIcon: function() {}
+                        setBadgeText: function(d, cb) { return resolvePromiseOrCallback(undefined, cb); },
+                        setBadgeBackgroundColor: function(d, cb) { return resolvePromiseOrCallback(undefined, cb); },
+                        setTitle: function(d, cb) { return resolvePromiseOrCallback(undefined, cb); },
+                        setPopup: function(d, cb) { return resolvePromiseOrCallback(undefined, cb); },
+                        setIcon: function(d, cb) { return resolvePromiseOrCallback(undefined, cb); },
+                        onClicked: { addListener: function() {}, removeListener: function() {} }
                     },
                     permissions: {
                         contains: function(p, cb) { return resolvePromiseOrCallback(true, cb); },
-                        request: function(p, cb) { return resolvePromiseOrCallback(true, cb); }
+                        request: function(p, cb) { return resolvePromiseOrCallback(true, cb); },
+                        remove: function(p, cb) { return resolvePromiseOrCallback(true, cb); },
+                        getAll: function(cb) { return resolvePromiseOrCallback({ permissions: manifestObj.permissions || [], origins: ['<all_urls>'] }, cb); },
+                        onAdded: { addListener: function() {}, removeListener: function() {} },
+                        onRemoved: { addListener: function() {}, removeListener: function() {} }
+                    },
+                    alarms: {
+                        create: function() {},
+                        get: function(n, cb) { return resolvePromiseOrCallback(null, typeof n === 'function' ? n : cb); },
+                        getAll: function(cb) { return resolvePromiseOrCallback([], cb); },
+                        clear: function(n, cb) { return resolvePromiseOrCallback(true, typeof n === 'function' ? n : cb); },
+                        onAlarm: { addListener: function() {}, removeListener: function() {} }
+                    },
+                    contextMenus: {
+                        create: function() {},
+                        removeAll: function(cb) { return resolvePromiseOrCallback(undefined, cb); },
+                        onClicked: { addListener: function() {}, removeListener: function() {} }
+                    },
+                    declarativeNetRequest: {
+                        getDynamicRules: function(cb) { return resolvePromiseOrCallback([], cb); },
+                        updateDynamicRules: function(o, cb) { return resolvePromiseOrCallback(undefined, cb); },
+                        getEnabledRulesets: function(cb) { return resolvePromiseOrCallback([], cb); },
+                        updateEnabledRulesets: function(o, cb) { return resolvePromiseOrCallback(undefined, cb); }
                     }
                 };
 
                 $exposeWindowBlock
                 window.__aaExtMsgDispatchers = window.__aaExtMsgDispatchers || {};
-                window.__aaExtMsgDispatchers[extId] = function(msgJson) {
+                window.__aaExtMsgDispatchers[extId] = window.__aaExtMsgDispatchers[extId] || [];
+                window.__aaExtMsgDispatchers[extId].push(function(msgJson) {
                     try {
                         var parsed = JSON.parse(msgJson);
                         msgListeners.forEach(function(fn) {
                             try { fn(parsed, { id: extId }, function() {}); } catch (e) {}
                         });
                     } catch (e) {}
-                };
+                });
                 window.__aaExtDispatchMessage = function(targetId, msgJson) {
-                    var fn = window.__aaExtMsgDispatchers && window.__aaExtMsgDispatchers[targetId];
-                    if (fn) fn(msgJson);
+                    var list = window.__aaExtMsgDispatchers && window.__aaExtMsgDispatchers[targetId];
+                    if (Array.isArray(list)) {
+                        list.forEach(function(fn) { try { fn(msgJson); } catch(e) {} });
+                    }
                 };
                 return chromeApi;
             })()
@@ -539,8 +652,10 @@ object ChromeExtensionEngine {
         bridgeToken: String = ""
     ): String? {
         val scripts = parseContentScripts(ext.contentScriptsJson)
-        val matching = scripts.filter { cs ->
-            cs.runAt == targetRunAt && matchesUrl(pageUrl, cs.matches, cs.excludeMatches)
+        val matching = scripts.mapIndexedNotNull { idx, cs ->
+            if (cs.runAt == targetRunAt && matchesUrl(pageUrl, cs.matches, cs.excludeMatches)) {
+                idx to cs
+            } else null
         }
         if (matching.isEmpty()) return null
 
@@ -555,14 +670,20 @@ object ChromeExtensionEngine {
 
         val sb = StringBuilder()
         sb.append("(function() {\n")
+        sb.append("window.__aaExtInjected = window.__aaExtInjected || {};\n")
         sb.append("var __aaLocalChrome = ").append(polyfillExpr).append(";\n")
 
-        matching.forEachIndexed { idx, cs ->
+        matching.forEach { (idx, cs) ->
+            val entryKeyQuoted = JSONObject.quote("${ext.id}:$targetRunAt:$idx")
+            sb.append("if (window.__aaExtInjected[$entryKeyQuoted]) return;\n")
+            sb.append("window.__aaExtInjected[$entryKeyQuoted] = true;\n")
+
             cs.css.forEach { cssPath ->
                 val f = resolveSafeFile(installDir, cssPath)
                 if (f != null && f.exists()) {
-                    val cssText = runCatching { f.readText() }.getOrNull()
-                    if (!cssText.isNullOrBlank()) {
+                    val rawCssText = runCatching { f.readText() }.getOrNull()
+                    if (!rawCssText.isNullOrBlank()) {
+                        val cssText = rawCssText.replace("__MSG_@@extension_id__", ext.id)
                         val quotedCss = JSONObject.quote(cssText)
                         val styleId = JSONObject.quote("aa-ext-css-${ext.id}-$idx-${cssPath.hashCode()}")
                         sb.append(
@@ -583,25 +704,22 @@ object ChromeExtensionEngine {
                 }
             }
 
-            cs.js.forEach { jsPath ->
+            val jsChunks = cs.js.mapNotNull { jsPath ->
                 val f = resolveSafeFile(installDir, jsPath)
                 if (f != null && f.exists()) {
-                    val jsText = runCatching { f.readText() }.getOrNull()
-                    if (!jsText.isNullOrBlank()) {
-                        val extIdQuoted = JSONObject.quote(ext.id)
-                        sb.append(
-                            """
-                            (function(chrome, browser) {
-                                try {
-                                    $jsText
-                                } catch (__aaExtErr) {
-                                    console.warn('AA Extension [' + $extIdQuoted + '] error:', __aaExtErr);
-                                }
-                            })(__aaLocalChrome, __aaLocalChrome);
-                            """.trimIndent()
-                        ).append("\n")
-                    }
-                }
+                    runCatching { f.readText() }.getOrNull()?.takeIf { it.isNotBlank() }
+                } else null
+            }
+            if (jsChunks.isNotEmpty()) {
+                val extIdQuoted = JSONObject.quote(ext.id)
+                val combinedJs = jsChunks.joinToString("\n;\n")
+                sb.append("(function(chrome, browser) {\n")
+                sb.append("try {\n")
+                sb.append(combinedJs).append("\n")
+                sb.append("} catch (__aaExtErr) {\n")
+                sb.append("console.warn('AA Extension [' + $extIdQuoted + '] error:', __aaExtErr);\n")
+                sb.append("}\n")
+                sb.append("})(__aaLocalChrome, __aaLocalChrome);\n")
             }
         }
         sb.append("})();\n")
@@ -614,31 +732,55 @@ object ChromeExtensionEngine {
         bridgeToken: String = ""
     ): WebResourceResponse? {
         val parts = parseUrlParts(requestUrl) ?: return null
-        if (parts.host != extensionVirtualHost(ext.id)) return null
+        val isVirtualHost = parts.host == extensionVirtualHost(ext.id)
+        val isChromeExtensionScheme = parts.scheme == "chrome-extension" &&
+            parts.host == ext.id.lowercase(Locale.ROOT)
+        if (!isVirtualHost && !isChromeExtensionScheme) return null
 
         val relPath = parts.path.trimStart('/')
             .let { if (it.isEmpty()) ext.popupPath ?: "index.html" else it }
+
+        if (relPath == "__aa_ext_bootstrap.js") {
+            val polyfill = buildChromePolyfillScript(
+                ext = ext,
+                bridgeToken = bridgeToken,
+                exposeOnWindow = true
+            )
+            val extIdQ = jsonQuote(ext.id)
+            val bootstrapJs = "$polyfill;\nwindow.chrome = window.__aaExtChrome[$extIdQ];\nwindow.browser = window.chrome;\n"
+            val bootstrapHeaders = mapOf(
+                "Access-Control-Allow-Origin" to "*",
+                "X-Content-Type-Options" to "nosniff",
+                "Cache-Control" to "no-cache"
+            )
+            return WebResourceResponse(
+                "application/javascript",
+                "utf-8",
+                200,
+                "OK",
+                bootstrapHeaders,
+                ByteArrayInputStream(bootstrapJs.toByteArray(Charsets.UTF_8))
+            )
+        }
+
         val file = resolveSafeFile(File(ext.installDir), relPath) ?: return null
         if (!file.exists() || !file.isFile) {
             return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), ByteArrayInputStream(ByteArray(0)))
         }
 
         val mime = guessMimeType(file.name)
+        val isHtml = mime == "text/html"
         val headers = mapOf(
-            "Access-Control-Allow-Origin" to extensionVirtualBaseUrl(ext.id).trimEnd('/'),
+            "Access-Control-Allow-Origin" to if (isHtml) extensionVirtualBaseUrl(ext.id).trimEnd('/') else "*",
+            "Access-Control-Allow-Methods" to "GET, HEAD, OPTIONS",
+            "Access-Control-Allow-Headers" to "*",
             "X-Content-Type-Options" to "nosniff",
             "Cache-Control" to "no-cache"
         )
-        if (mime == "text/html") {
+        if (isHtml) {
             val rawHtml = runCatching { file.readText() }.getOrNull()
             if (rawHtml != null) {
-                val polyfill = buildChromePolyfillScript(
-                    ext = ext,
-                    bridgeToken = bridgeToken,
-                    exposeOnWindow = true
-                )
-                val extIdQ = jsonQuote(ext.id)
-                val bootstrapTag = "<script>\n$polyfill;\nwindow.chrome = window.__aaExtChrome[$extIdQ];\nwindow.browser = window.chrome;\n</script>"
+                val bootstrapTag = "<script src=\"/__aa_ext_bootstrap.js\"></script>"
                 val headMatch = Regex("(?i)<head[^>]*>").find(rawHtml)
                 val injectedHtml = if (headMatch != null) {
                     val idx = headMatch.range.last + 1

@@ -888,6 +888,18 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         updateTab(tabId) { it.copy(canGoBack = canGoBack, canGoForward = canGoForward) }
     }
 
+    fun onVisitedHistoryUpdated(tabId: String, url: String, canGoBack: Boolean, canGoForward: Boolean) {
+        if (url.isBlank() || url == "about:blank" || url.startsWith("chrome-error://")) return
+        updateTab(tabId) {
+            it.copy(
+                url = url,
+                canGoBack = canGoBack,
+                canGoForward = canGoForward,
+                lastAccessedAt = System.currentTimeMillis()
+            )
+        }
+    }
+
     fun onRequestBlocked(tabId: String, log: BlockedRequestLog) {
         updateTab(tabId) { tab ->
             val updatedLogs = (listOf(log) + tab.blockedLogs).take(40)
