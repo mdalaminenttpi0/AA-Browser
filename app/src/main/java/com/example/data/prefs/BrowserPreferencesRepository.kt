@@ -139,7 +139,7 @@ data class BrowserSettings(
     val speedDialSeeded: Boolean = false,
     val safeBrowsingEnabled: Boolean = true,
     val httpsFirstEnabled: Boolean = true,
-    val strictMixedContent: Boolean = true,
+    val strictMixedContent: Boolean = false,
     val blockThirdPartyCookies: Boolean = false,
     val audioEffectConfig: AudioEffectConfig = AudioEffectConfig(enabled = true)
 )
@@ -261,7 +261,7 @@ class BrowserPreferencesRepository(private val context: Context) {
             speedDialSeeded = prefs[Keys.SPEED_DIAL_SEEDED] ?: false,
             safeBrowsingEnabled = prefs[Keys.SAFE_BROWSING_ENABLED] ?: true,
             httpsFirstEnabled = prefs[Keys.HTTPS_FIRST_ENABLED] ?: true,
-            strictMixedContent = prefs[Keys.STRICT_MIXED_CONTENT] ?: true,
+            strictMixedContent = prefs[Keys.STRICT_MIXED_CONTENT] ?: false,
             blockThirdPartyCookies = prefs[Keys.BLOCK_THIRD_PARTY_COOKIES] ?: false,
             audioEffectConfig = readAudioEffectConfig(prefs)
         )
