@@ -2211,4 +2211,56 @@ class BrowserLogicTest {
             )
         )
     }
+
+    @Test
+    fun webViewPool_keepsMultipleTabsAliveEvenOnLowRam() {
+        assertEquals(6, com.example.browser.WebViewPool.computeMaxLiveWebViews(isLowRam = false, backgroundPlay = false))
+        assertEquals(8, com.example.browser.WebViewPool.computeMaxLiveWebViews(isLowRam = false, backgroundPlay = true))
+        assertEquals(3, com.example.browser.WebViewPool.computeMaxLiveWebViews(isLowRam = true, backgroundPlay = false))
+        assertEquals(4, com.example.browser.WebViewPool.computeMaxLiveWebViews(isLowRam = true, backgroundPlay = true))
+    }
+
+    @Test
+    @Suppress("DEPRECATION")
+    fun trimKeepCountForLevel_ignoresUiHiddenAndScalesWithPressure() {
+        assertNull(
+            com.example.AABrowseApplication.trimKeepCountForLevel(
+                android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+            )
+        )
+        assertNull(
+            com.example.AABrowseApplication.trimKeepCountForLevel(
+                android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE
+            )
+        )
+        assertNull(
+            com.example.AABrowseApplication.trimKeepCountForLevel(
+                android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+            )
+        )
+        assertEquals(
+            4,
+            com.example.AABrowseApplication.trimKeepCountForLevel(
+                android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+            )
+        )
+        assertEquals(
+            2,
+            com.example.AABrowseApplication.trimKeepCountForLevel(
+                android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE
+            )
+        )
+        assertEquals(
+            1,
+            com.example.AABrowseApplication.trimKeepCountForLevel(
+                android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+            )
+        )
+        assertEquals(
+            1,
+            com.example.AABrowseApplication.trimKeepCountForLevel(
+                android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+            )
+        )
+    }
 }

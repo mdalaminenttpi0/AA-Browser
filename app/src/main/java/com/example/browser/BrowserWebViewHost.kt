@@ -506,11 +506,10 @@ class WebViewPool {
             return existing
         }
 
-        val maxLive = when {
-            isLowRamDevice(context) -> if (backgroundPlay) 2 else 1
-            backgroundPlay -> 3
-            else -> DEFAULT_MAX_LIVE_WEBVIEWS
-        }
+        val maxLive = computeMaxLiveWebViews(
+            isLowRam = isLowRamDevice(context),
+            backgroundPlay = backgroundPlay
+        )
         evictOldestIfNeeded(keepTabId = tab.id, maxLive = maxLive)
 
         val webView = BackgroundPlayWebView(context).apply {
@@ -606,11 +605,11 @@ class WebViewPool {
         safeDestroyWebView(wv, rendererAlreadyGone = rendererAlreadyGone)
     }
 
-    fun trimInactiveTabs(keepTabId: String? = null) {
+    fun trimInactiveTabs(keepTabId: String? = null, keepRecentCount: Int = 3) {
         val protectedIds = buildSet {
             if (!keepTabId.isNullOrBlank()) add(keepTabId)
             lastMediaTabId?.let { if (it.isNotBlank()) add(it) }
-            lastUsedOrder.lastOrNull()?.let { add(it) }
+            lastUsedOrder.takeLast(keepRecentCount.coerceAtLeast(1)).forEach { add(it) }
         }
         val toEvict = views.keys.filter { it !in protectedIds }
         toEvict.forEach { candidateId ->
@@ -875,7 +874,7 @@ class WebViewPool {
                 wv.keepScreenOn = false
                 wv.onPause()
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+                    wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, false)
                 }
             }
         }
@@ -883,7 +882,9 @@ class WebViewPool {
 
     private fun evictOldestIfNeeded(keepTabId: String, maxLive: Int) {
         while (views.size >= maxLive) {
-            val candidateId = lastUsedOrder.firstOrNull { it != keepTabId && views.containsKey(it) }
+            val candidateId = lastUsedOrder.firstOrNull {
+                it != keepTabId && it != lastMediaTabId && views.containsKey(it)
+            } ?: lastUsedOrder.firstOrNull { it != keepTabId && views.containsKey(it) }
                 ?: break
             val wv = views.remove(candidateId) ?: break
             ExtensionRuntimeBus.unregisterTabWebView(candidateId)
@@ -897,7 +898,15 @@ class WebViewPool {
     }
 
     companion object {
-        private const val DEFAULT_MAX_LIVE_WEBVIEWS = 2
+        private const val DEFAULT_MAX_LIVE_WEBVIEWS = 6
+
+        internal fun computeMaxLiveWebViews(isLowRam: Boolean, backgroundPlay: Boolean): Int {
+            return when {
+                isLowRam -> if (backgroundPlay) 4 else 3
+                backgroundPlay -> 8
+                else -> DEFAULT_MAX_LIVE_WEBVIEWS
+            }
+        }
 
         private fun isLowRamDevice(context: Context): Boolean {
             val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager

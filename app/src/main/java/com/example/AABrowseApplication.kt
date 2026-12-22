@@ -107,11 +107,24 @@ class AABrowseApplication : Application() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
-            level == android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
-        ) {
-            mainHandler.post {
-                activeWebViewPool?.trimInactiveTabs(keepTabId = activeMediaTabId)
+        val keepRecentCount = trimKeepCountForLevel(level) ?: return
+        mainHandler.post {
+            activeWebViewPool?.trimInactiveTabs(
+                keepTabId = activeMediaTabId,
+                keepRecentCount = keepRecentCount
+            )
+        }
+    }
+
+    companion object {
+        @Suppress("DEPRECATION")
+        internal fun trimKeepCountForLevel(level: Int): Int? {
+            return when {
+                level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> 1
+                level >= android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE -> 2
+                level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> 4
+                level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> 1
+                else -> null
             }
         }
     }
