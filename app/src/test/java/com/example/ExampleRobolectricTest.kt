@@ -147,4 +147,66 @@ class ExampleRobolectricTest {
       extDir.deleteRecursively()
     }
   }
+
+  @Test
+  fun `extension runtime parses proxy bypass and background manifest`() {
+    val proxyJson = """
+      {
+        "value": {
+          "mode": "fixed_servers",
+          "rules": {
+            "singleProxy": {
+              "scheme": "socks5",
+              "host": "vpn.example.net",
+              "port": 1080
+            },
+            "bypassList": ["*.internal.corp", "<local>", "direct.example.com"]
+          }
+        }
+      }
+    """.trimIndent()
+    val parsedProxy = com.example.extensions.ExtensionRuntimeBus.parseProxyDetails("vpn_ext", "VPN Proxy", proxyJson)
+    org.junit.Assert.assertNotNull(parsedProxy)
+    assertTrue(parsedProxy!!.isActiveFixedProxy)
+    assertEquals("socks5", parsedProxy.scheme)
+    assertEquals("vpn.example.net", parsedProxy.host)
+    assertEquals(1080, parsedProxy.port)
+
+    assertTrue(com.example.browser.DohTunnelProxy.shouldBypassProxy("localhost", parsedProxy.bypassList))
+    assertTrue(com.example.browser.DohTunnelProxy.shouldBypassProxy("intranet", parsedProxy.bypassList))
+    assertTrue(com.example.browser.DohTunnelProxy.shouldBypassProxy("app.internal.corp", parsedProxy.bypassList))
+    assertTrue(com.example.browser.DohTunnelProxy.shouldBypassProxy("direct.example.com", parsedProxy.bypassList))
+    org.junit.Assert.assertFalse(com.example.browser.DohTunnelProxy.shouldBypassProxy("trickbd.com", parsedProxy.bypassList))
+
+    val tempDir = java.nio.file.Files.createTempDirectory("aa_ext_bg_test").toFile()
+    try {
+      java.io.File(tempDir, "manifest.json").writeText(
+        """
+          {
+            "manifest_version": 3,
+            "name": "Test BG",
+            "version": "1.0",
+            "background": {
+              "service_worker": "bg/worker.js",
+              "type": "module"
+            }
+          }
+        """.trimIndent()
+      )
+      val entity = com.example.data.local.ExtensionEntity(
+        id = "test_bg",
+        name = "Test BG",
+        version = "1.0",
+        description = "",
+        installDir = tempDir.absolutePath,
+        contentScriptsJson = "[]"
+      )
+      val bg = com.example.extensions.ChromeExtensionManager.parseBackgroundConfig(entity)
+      assertTrue(bg.hasBackground)
+      assertEquals("bg/worker.js", bg.serviceWorker)
+      assertTrue(bg.isModule)
+    } finally {
+      tempDir.deleteRecursively()
+    }
+  }
 }

@@ -71,7 +71,8 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.ExtensionEntity
 import com.example.extensions.ChromeExtensionEngine
-import com.example.extensions.FEATURED_CHROME_EXTENSIONS
+import com.example.extensions.ChromeExtensionManager
+import com.example.extensions.decodeSafeExtensionBitmap
 import com.example.ui.theme.JetBrainsMonoFontFamily
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -285,7 +286,7 @@ fun ExtensionsScreen(
                                 )
                                 Text("No Chrome extensions installed yet", style = MaterialTheme.typography.titleSmall)
                                 Text(
-                                    text = "Install any popular extension below from Google Chrome Web Store, or open the Chrome Store above.",
+                                    text = "Install any extension from Chrome Web Store above or pick a local .CRX / .ZIP package.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -293,7 +294,7 @@ fun ExtensionsScreen(
                         }
                     }
                 } else {
-                    items(extensions, key = { it.id }) { ext ->
+                    items(extensions, key = { "installed_${it.id}" }) { ext ->
                         InstalledExtensionCard(
                             ext = ext,
                             onToggle = { onToggleExtension(ext.id, it) },
@@ -301,96 +302,6 @@ fun ExtensionsScreen(
                             onOpenOptions = { onOpenPopup(ext, true) },
                             onDelete = { onDeleteExtension(ext) }
                         )
-                    }
-                }
-
-                // Popular Chrome Web Store Quick Install
-                item {
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "POPULAR FROM CHROME WEB STORE",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-
-                items(FEATURED_CHROME_EXTENSIONS, key = { it.id }) { item ->
-                    val alreadyInstalled = extensions.any { it.id == item.id }
-                    val isBusy = installingExtId == item.id
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.primaryContainer,
-                                modifier = Modifier.size(44.dp)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Extension,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onPrimaryContainer
-                                    )
-                                }
-                            }
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Text(
-                                        text = item.name,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Surface(
-                                        shape = RoundedCornerShape(6.dp),
-                                        color = MaterialTheme.colorScheme.surfaceVariant
-                                    ) {
-                                        Text(
-                                            text = item.category,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                        )
-                                    }
-                                }
-                                Text(
-                                    text = item.summary,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            if (isBusy) {
-                                CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.5.dp)
-                            } else {
-                                FilledTonalButton(
-                                    onClick = { onInstallByIdOrUrl(item.id) },
-                                    enabled = installingExtId == null && !alreadyInstalled,
-                                    shape = RoundedCornerShape(10.dp)
-                                ) {
-                                    if (!alreadyInstalled) {
-                                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                    }
-                                    Text(if (alreadyInstalled) "Added" else "Get")
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -447,10 +358,13 @@ private fun InstalledExtensionCard(
     onDelete: () -> Unit
 ) {
     val iconBitmap = remember(ext.iconPath) {
-        ext.iconPath?.let { path -> runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }.getOrNull() }
+        decodeSafeExtensionBitmap(ext.iconPath, targetPx = 96)
     }
     val scriptCount = remember(ext.contentScriptsJson) {
         ChromeExtensionEngine.parseContentScripts(ext.contentScriptsJson).size
+    }
+    val hasBackground = remember(ext.installDir) {
+        ChromeExtensionManager.parseBackgroundConfig(ext).hasBackground
     }
 
     Surface(
@@ -523,6 +437,7 @@ private fun InstalledExtensionCard(
                         )
                     }
                     val caps = buildList {
+                        if (hasBackground) add(if (ext.enabled) "Background Active" else "Background Service")
                         if (scriptCount > 0) add("$scriptCount script rule(s)")
                         if (ext.dnrRulesCount > 0) add("${ext.dnrRulesCount} net rules")
                         if (!ext.popupPath.isNullOrBlank()) add("Popup UI")

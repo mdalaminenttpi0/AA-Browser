@@ -37,7 +37,6 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ColorLens
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FormatSize
-import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Palette
@@ -197,7 +196,6 @@ fun ThemeStudioScreen(
     onSetSingleLineToolbar: (Boolean) -> Unit,
     onSetShowNavBack: (Boolean) -> Unit,
     onSetShowNavForward: (Boolean) -> Unit,
-    onSetShowNavHome: (Boolean) -> Unit,
     onSetShowNavDownload: (Boolean) -> Unit,
     onApplyPreset: (
         ThemeMode,
@@ -641,7 +639,7 @@ fun ThemeStudioScreen(
                             style = MaterialTheme.typography.titleSmall
                         )
                         Text(
-                            text = "Place Home, Back, Forward & Download with the address bar at Top or Bottom",
+                            text = "Place Back, Forward & Download with the address bar at Top or Bottom",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(top = 2.dp)
@@ -704,19 +702,13 @@ fun ThemeStudioScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             FilterChip(
-                                selected = settings.showNavHome,
-                                onClick = { onSetShowNavHome(!settings.showNavHome) },
-                                label = { Text("Home") },
-                                leadingIcon = { Icon(Icons.Rounded.Home, contentDescription = null) },
-                                modifier = Modifier.weight(1f)
-                            )
-                            FilterChip(
                                 selected = settings.showNavDownload,
                                 onClick = { onSetShowNavDownload(!settings.showNavDownload) },
                                 label = { Text("Download") },
                                 leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null) },
                                 modifier = Modifier.weight(1f)
                             )
+                            Spacer(modifier = Modifier.weight(1f))
                         }
                     }
                 }

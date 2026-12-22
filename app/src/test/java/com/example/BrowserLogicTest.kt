@@ -7,6 +7,7 @@ import com.example.browser.classifyResourceUrl
 import com.example.browser.computeOmniboxSuggestions
 import com.example.data.local.BookmarkEntity
 import com.example.data.local.CustomAdRuleEntity
+import com.example.data.local.ExtensionEntity
 import com.example.data.local.HistoryEntity
 import com.example.data.prefs.AnimationStyle
 import com.example.data.prefs.BrowserIconEffect
@@ -22,6 +23,9 @@ import com.example.data.prefs.clampWallpaperDim
 import com.example.data.prefs.clampWebTextZoom
 import com.example.extensions.ChromeExtensionEngine
 import com.example.extensions.ChromeExtensionManager
+import com.example.extensions.DnrActionType
+import com.example.extensions.DnrRuleSpec
+import com.example.extensions.ExtensionRuntimeBus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -228,7 +232,7 @@ class BrowserLogicTest {
         assertTrue(defaults.singleLineToolbar)
         assertTrue(defaults.showNavBack)
         assertTrue(defaults.showNavForward)
-        assertTrue(defaults.showNavHome)
+        assertFalse(defaults.showNavHome)
         assertTrue(defaults.showNavDownload)
         assertFalse(defaults.desktopModeDefault)
         assertFalse(com.example.browser.BrowserTab().isDesktopMode)
@@ -1849,5 +1853,83 @@ class BrowserLogicTest {
             nowMs = now
         )
         assertTrue(trapOauthResult.intercept)
+    }
+
+    @Test
+    fun extensionRuntime_dnrRulesAndPrioritiesWorkInAdBlockEngine() {
+        val blockTracker = DnrRuleSpec(
+            id = 1,
+            priority = 1,
+            actionType = DnrActionType.BLOCK,
+            urlFilter = "||tracker.example.org^",
+            extensionId = "ext_adguard",
+            extensionName = "AdGuard"
+        )
+        val allowSpecific = DnrRuleSpec(
+            id = 2,
+            priority = 10,
+            actionType = DnrActionType.ALLOW,
+            urlFilter = "||tracker.example.org/ok.js",
+            extensionId = "ext_adguard",
+            extensionName = "AdGuard"
+        )
+        val domainScopedBlock = DnrRuleSpec(
+            id = 3,
+            priority = 1,
+            actionType = DnrActionType.BLOCK,
+            requestDomains = setOf("telemetry.vendor.net"),
+            initiatorDomains = setOf("news.site"),
+            extensionId = "ext_adguard",
+            extensionName = "AdGuard"
+        )
+
+        val blockedReason = adBlockEngine.shouldBlock(
+            requestUrl = "https://sub.tracker.example.org/pixel.gif",
+            pageHost = "example.com",
+            adBlockEnabled = false, // extension DNR still works independently
+            allowlistedHosts = emptySet(),
+            extraDnrRules = listOf(blockTracker, allowSpecific)
+        )
+        assertNotNull(blockedReason)
+        assertTrue(blockedReason!!.contains("AdGuard"))
+
+        val allowedReason = adBlockEngine.shouldBlock(
+            requestUrl = "https://tracker.example.org/ok.js",
+            pageHost = "example.com",
+            adBlockEnabled = true,
+            allowlistedHosts = emptySet(),
+            extraDnrRules = listOf(blockTracker, allowSpecific)
+        )
+        assertNull(allowedReason)
+
+        assertNotNull(
+            adBlockEngine.shouldBlock(
+                requestUrl = "https://api.telemetry.vendor.net/ping",
+                pageHost = "news.site",
+                adBlockEnabled = false,
+                allowlistedHosts = emptySet(),
+                extraDnrRules = listOf(domainScopedBlock)
+            )
+        )
+        assertNull(
+            adBlockEngine.shouldBlock(
+                requestUrl = "https://api.telemetry.vendor.net/ping",
+                pageHost = "other.site",
+                adBlockEnabled = false,
+                allowlistedHosts = emptySet(),
+                extraDnrRules = listOf(domainScopedBlock)
+            )
+        )
+    }
+
+    @Test
+    fun webViewPool_guardsDesktopRedirectPingPongAndVisitedHistoryDuplicates() {
+        val pool = com.example.browser.WebViewPool()
+        assertTrue(pool.allowDesktopRewrite("t1", "https://mail.google.com/mail/u/0/"))
+        assertFalse(pool.allowDesktopRewrite("t1", "https://mail.google.com/mail/u/0/"))
+
+        assertTrue(pool.shouldInjectForVisitedHistory("t1", "https://trickbd.com/post#top"))
+        assertFalse(pool.shouldInjectForVisitedHistory("t1", "https://trickbd.com/post#bottom"))
+        assertTrue(pool.shouldInjectForVisitedHistory("t1", "https://trickbd.com/next"))
     }
 }

@@ -5,6 +5,7 @@ import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
 import com.example.data.prefs.DnsProvider
+import com.example.extensions.ExtensionProxySpec
 import okhttp3.Dns
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -58,6 +59,9 @@ object DohTunnelProxy {
     private var currentCustomUrl: String = ""
 
     @Volatile
+    private var activeExtensionProxy: ExtensionProxySpec? = null
+
+    @Volatile
     private var serverSocket: ServerSocket? = null
 
     @Volatile
@@ -76,6 +80,15 @@ object DohTunnelProxy {
 
     fun isProxyOverrideActive(): Boolean = proxyApplied.get()
 
+    fun setExtensionProxy(spec: ExtensionProxySpec?) {
+        synchronized(lock) {
+            activeExtensionProxy = spec
+            syncWithWebView(currentProvider, currentCustomUrl)
+        }
+    }
+
+    fun getActiveExtensionProxy(): ExtensionProxySpec? = activeExtensionProxy
+
     @SuppressLint("RequiresFeature")
     fun syncWithWebView(provider: DnsProvider, customUrl: String) {
         synchronized(lock) {
@@ -83,7 +96,10 @@ object DohTunnelProxy {
             currentCustomUrl = customUrl
             DohHttpTransport.updateActiveConfig(provider, customUrl)
 
-            val needProxy = (provider != DnsProvider.SYSTEM) || DohHttpTransport.hasAnyFallbackHost()
+            val extProxy = activeExtensionProxy
+            val needProxy = (provider != DnsProvider.SYSTEM) ||
+                DohHttpTransport.hasAnyFallbackHost() ||
+                (extProxy?.isActiveFixedProxy == true)
             if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
                 proxyApplied.set(false)
                 appliedPort = -1
@@ -237,6 +253,191 @@ object DohTunnelProxy {
     }
 
     private fun resolveAndConnect(host: String, port: Int): Socket? {
+        val extProxy = activeExtensionProxy
+        if (extProxy != null && extProxy.isActiveFixedProxy && !shouldBypassProxy(host, extProxy.bypassList)) {
+            connectViaExtensionProxy(extProxy, host, port)?.let { return it }
+        }
+        return resolveAndConnectDirect(host, port)
+    }
+
+    internal fun shouldBypassProxy(host: String, bypassList: List<String>): Boolean {
+        val clean = host.trim().lowercase(Locale.ROOT)
+        if (clean == "localhost" || clean == "127.0.0.1" || clean == "::1") return true
+        return bypassList.any { pattern ->
+            val p = pattern.trim().lowercase(Locale.ROOT)
+            when {
+                p.isEmpty() -> false
+                p == "<local>" -> !clean.contains('.')
+                p.startsWith("*.") -> clean.endsWith(p.removePrefix("*")) || clean == p.removePrefix("*.")
+                p.startsWith(".") -> clean.endsWith(p) || clean == p.removePrefix(".")
+                else -> clean == p
+            }
+        }
+    }
+
+    private fun connectViaExtensionProxy(
+        proxy: ExtensionProxySpec,
+        targetHost: String,
+        targetPort: Int
+    ): Socket? {
+        val proxySocket = resolveAndConnectDirect(proxy.host, proxy.port) ?: return null
+        return runCatching {
+            proxySocket.soTimeout = 10_000
+            proxySocket.tcpNoDelay = true
+            val finalSocket = if (proxy.scheme.equals("https", ignoreCase = true)) {
+                val sslFactory = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
+                (sslFactory.createSocket(proxySocket, proxy.host, proxy.port, true) as javax.net.ssl.SSLSocket).apply {
+                    startHandshake()
+                }
+            } else {
+                proxySocket
+            }
+
+            when (proxy.scheme.lowercase(Locale.ROOT)) {
+                "socks5" -> performSocks5Handshake(finalSocket, targetHost, targetPort, proxy.username, proxy.password)
+                "socks4" -> performSocks4aHandshake(finalSocket, targetHost, targetPort)
+                else -> performHttpConnectHandshake(finalSocket, targetHost, targetPort, proxy.username, proxy.password)
+            }
+            finalSocket
+        }.getOrElse {
+            runCatching { proxySocket.close() }
+            null
+        }
+    }
+
+    private fun performHttpConnectHandshake(
+        sock: Socket,
+        targetHost: String,
+        targetPort: Int,
+        username: String?,
+        password: String?
+    ) {
+        val out = sock.getOutputStream()
+        val authority = if (targetHost.contains(':')) "[$targetHost]:$targetPort" else "$targetHost:$targetPort"
+        val req = buildString {
+            append("CONNECT ").append(authority).append(" HTTP/1.1\r\n")
+            append("Host: ").append(authority).append("\r\n")
+            append("Proxy-Connection: keep-alive\r\n")
+            if (!username.isNullOrBlank()) {
+                val creds = "$username:${password.orEmpty()}".toByteArray(Charsets.UTF_8)
+                val b64 = android.util.Base64.encodeToString(creds, android.util.Base64.NO_WRAP)
+                append("Proxy-Authorization: Basic ").append(b64).append("\r\n")
+            }
+            append("\r\n")
+        }
+        out.write(req.toByteArray(Charsets.ISO_8859_1))
+        out.flush()
+        val respHeaders = readHttpHeaderBlock(sock.getInputStream())
+            ?: throw IllegalStateException("Upstream proxy closed during CONNECT")
+        val statusLine = String(respHeaders, Charsets.ISO_8859_1).lineSequence().firstOrNull().orEmpty()
+        val code = statusLine.split(Regex("""\s+""")).getOrNull(1)?.toIntOrNull() ?: 0
+        if (code !in 200..299) {
+            throw IllegalStateException("Upstream proxy CONNECT rejected: $statusLine")
+        }
+    }
+
+    private fun performSocks5Handshake(
+        sock: Socket,
+        targetHost: String,
+        targetPort: Int,
+        username: String?,
+        password: String?
+    ) {
+        val out = sock.getOutputStream()
+        val input = sock.getInputStream()
+        val hasAuth = !username.isNullOrBlank()
+        if (hasAuth) {
+            out.write(byteArrayOf(0x05, 0x02, 0x00, 0x02))
+        } else {
+            out.write(byteArrayOf(0x05, 0x01, 0x00))
+        }
+        out.flush()
+
+        val greeting = ByteArray(2)
+        readFully(input, greeting)
+        if (greeting[0].toInt() != 0x05) throw IllegalStateException("Invalid SOCKS5 version")
+        when (greeting[1].toInt() and 0xFF) {
+            0x00 -> {}
+            0x02 -> {
+                val uBytes = (username ?: "").toByteArray(Charsets.UTF_8)
+                val pBytes = (password ?: "").toByteArray(Charsets.UTF_8)
+                val authBuf = ByteArray(3 + uBytes.size + pBytes.size)
+                authBuf[0] = 0x01
+                authBuf[1] = uBytes.size.coerceAtMost(255).toByte()
+                System.arraycopy(uBytes, 0, authBuf, 2, authBuf[1].toInt() and 0xFF)
+                val pIdx = 2 + (authBuf[1].toInt() and 0xFF)
+                authBuf[pIdx] = pBytes.size.coerceAtMost(255).toByte()
+                System.arraycopy(pBytes, 0, authBuf, pIdx + 1, authBuf[pIdx].toInt() and 0xFF)
+                out.write(authBuf)
+                out.flush()
+                val authResp = ByteArray(2)
+                readFully(input, authResp)
+                if (authResp[1].toInt() != 0x00) throw IllegalStateException("SOCKS5 auth failed")
+            }
+            else -> throw IllegalStateException("SOCKS5 auth method unsupported")
+        }
+
+        val hostBytes = targetHost.toByteArray(Charsets.UTF_8)
+        val req = ByteArray(7 + hostBytes.size)
+        req[0] = 0x05
+        req[1] = 0x01 // CONNECT
+        req[2] = 0x00
+        req[3] = 0x03 // DOMAINNAME
+        req[4] = hostBytes.size.coerceAtMost(255).toByte()
+        System.arraycopy(hostBytes, 0, req, 5, req[4].toInt() and 0xFF)
+        val portOffset = 5 + (req[4].toInt() and 0xFF)
+        req[portOffset] = ((targetPort ushr 8) and 0xFF).toByte()
+        req[portOffset + 1] = (targetPort and 0xFF).toByte()
+        out.write(req)
+        out.flush()
+
+        val replyHead = ByteArray(4)
+        readFully(input, replyHead)
+        if (replyHead[0].toInt() != 0x05 || replyHead[1].toInt() != 0x00) {
+            throw IllegalStateException("SOCKS5 CONNECT failed: ${replyHead[1].toInt() and 0xFF}")
+        }
+        val extraLen = when (replyHead[3].toInt() and 0xFF) {
+            0x01 -> 4 + 2
+            0x04 -> 16 + 2
+            0x03 -> (input.read().coerceAtLeast(0)) + 2
+            else -> 0
+        }
+        if (extraLen > 0) readFully(input, ByteArray(extraLen))
+    }
+
+    private fun performSocks4aHandshake(sock: Socket, targetHost: String, targetPort: Int) {
+        val out = sock.getOutputStream()
+        val input = sock.getInputStream()
+        val hostBytes = targetHost.toByteArray(Charsets.UTF_8)
+        val req = ByteArray(9 + hostBytes.size + 1)
+        req[0] = 0x04
+        req[1] = 0x01 // CONNECT
+        req[2] = ((targetPort ushr 8) and 0xFF).toByte()
+        req[3] = (targetPort and 0xFF).toByte()
+        req[4] = 0x00; req[5] = 0x00; req[6] = 0x00; req[7] = 0x01 // 0.0.0.1 -> SOCKS4a domain
+        req[8] = 0x00 // empty user id
+        System.arraycopy(hostBytes, 0, req, 9, hostBytes.size)
+        req[9 + hostBytes.size] = 0x00
+        out.write(req)
+        out.flush()
+
+        val resp = ByteArray(8)
+        readFully(input, resp)
+        if ((resp[1].toInt() and 0xFF) != 0x5A) {
+            throw IllegalStateException("SOCKS4a CONNECT rejected")
+        }
+    }
+
+    private fun readFully(input: InputStream, buf: ByteArray) {
+        var off = 0
+        while (off < buf.size) {
+            val n = input.read(buf, off, buf.size - off)
+            if (n < 0) throw IllegalStateException("Unexpected EOF from proxy")
+            off += n
+        }
+    }
+
+    private fun resolveAndConnectDirect(host: String, port: Int): Socket? {
         val provider = currentProvider
         val preferSystem = provider == DnsProvider.SYSTEM && !DohHttpTransport.isFallbackEnabledForHost(host)
 

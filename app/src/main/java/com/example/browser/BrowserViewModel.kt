@@ -38,6 +38,7 @@ import com.example.data.local.SiteSettingEntity
 import com.example.data.local.TabEntity
 import com.example.data.local.UserscriptEntity
 import com.example.extensions.ChromeExtensionManager
+import com.example.extensions.ExtensionRuntimeBus
 import com.example.data.prefs.AnimationStyle
 import com.example.data.prefs.BrowserIconEffect
 import com.example.data.prefs.BrowserSettings
@@ -92,6 +93,7 @@ sealed interface WebViewCommand {
     data class SetBackgroundPlay(val activeTabId: String, val enabled: Boolean) : WebViewCommand
     data class AutofillLogin(val tabId: String, val username: String, val password: String) : WebViewCommand
     data class DispatchExtensionMessage(val tabId: String, val extId: String, val messageJson: String) : WebViewCommand
+    data class EvaluateExtensionJs(val tabId: String, val jsCode: String) : WebViewCommand
     data class ApplyDesktopModeAndReload(
         val tabId: String,
         val desktopMode: Boolean,
@@ -1486,6 +1488,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun setExtensionEnabled(id: String, enabled: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
+            if (!enabled) {
+                ExtensionRuntimeBus.deactivateExtension(app, id)
+            }
             repository.setExtensionEnabled(id, enabled)
             val tab = currentTab()
             if (!tab.isHome) _webViewCommands.tryEmit(WebViewCommand.Reload(tab.id))
@@ -1494,6 +1499,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun uninstallExtension(ext: ExtensionEntity) {
         viewModelScope.launch(Dispatchers.IO) {
+            ExtensionRuntimeBus.clearExtensionPersistentState(app, ext.id)
             ChromeExtensionManager.uninstallExtensionFiles(ext.installDir)
             repository.deleteExtension(ext.id)
             _snackbarMessages.tryEmit("Removed ${ext.name}")
@@ -1506,6 +1512,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             _webViewCommands.tryEmit(
                 WebViewCommand.DispatchExtensionMessage(tab.id, extId, messageJson)
             )
+        }
+    }
+
+    fun evaluateExtensionJs(tabId: String, jsCode: String) {
+        if (jsCode.isNotBlank()) {
+            _webViewCommands.tryEmit(WebViewCommand.EvaluateExtensionJs(tabId, jsCode))
         }
     }
 

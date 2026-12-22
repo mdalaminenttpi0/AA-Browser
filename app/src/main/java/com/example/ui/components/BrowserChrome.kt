@@ -6,6 +6,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -118,7 +119,9 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -130,6 +133,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -139,6 +143,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
@@ -158,6 +163,7 @@ import com.example.data.local.BookmarkEntity
 import com.example.data.local.ExtensionEntity
 import com.example.data.local.HistoryEntity
 import com.example.data.prefs.BrowserIconEffect
+import com.example.extensions.decodeSafeExtensionBitmap
 import com.example.data.prefs.BrowserSettings
 import com.example.data.prefs.SearchEngine
 import com.example.ui.theme.LocalBrowserColors
@@ -176,12 +182,12 @@ fun BrowserTopBar(
     singleLineToolbar: Boolean,
     showNavBack: Boolean,
     showNavForward: Boolean,
-    showNavHome: Boolean,
     showNavDownload: Boolean,
     adBlockEnabled: Boolean,
     isSiteAllowlisted: Boolean,
     isBookmarked: Boolean,
     activeDownloadCount: Int,
+    extensions: List<ExtensionEntity> = emptyList(),
     focusTrigger: Int,
     isOmniboxFocused: Boolean,
     omniboxText: String,
@@ -194,7 +200,7 @@ fun BrowserTopBar(
     onReloadOrStop: () -> Unit,
     onBack: () -> Unit,
     onForward: () -> Unit,
-    onHome: () -> Unit,
+    onExtensionActionClick: () -> Unit = {},
     onSelectTab: (String) -> Unit,
     onCloseTab: (String) -> Unit,
     onMoveTab: (tabId: String, targetIndex: Int) -> Unit = { _, _ -> },
@@ -464,7 +470,7 @@ fun BrowserTopBar(
                 val useInlineNav = isWideLayout || singleLineToolbar
                 val hideOuterButtonsForTyping = !isWideLayout && isFocused
 
-                // Compact Address / Search Pill Bar Row (with inline Back, Forward, Home, Downloads)
+                // Compact Address / Search Pill Bar Row (with inline Back, Forward, Extension, Downloads)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -499,18 +505,6 @@ fun BrowserTopBar(
                                 Icon(
                                     Icons.AutoMirrored.Rounded.ArrowForward,
                                     contentDescription = stringResource(R.string.cd_forward),
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
-                        if (showNavHome) {
-                            IconButton(
-                                onClick = onHome,
-                                modifier = Modifier.testTag("nav_home_button")
-                            ) {
-                                Icon(
-                                    Icons.Rounded.Home,
-                                    contentDescription = stringResource(R.string.cd_home),
                                     modifier = Modifier.size(20.dp)
                                 )
                             }
@@ -746,6 +740,12 @@ fun BrowserTopBar(
                             )
                         }
                     } else {
+                        if (extensions.isNotEmpty()) {
+                            AddressBarExtensionButton(
+                                extensions = extensions,
+                                onClick = onExtensionActionClick
+                            )
+                        }
                         if (useInlineNav && showNavDownload) {
                             DownloadsBadgeButton(
                                 activeCount = activeDownloadCount,
@@ -778,7 +778,7 @@ fun BrowserTopBar(
             }
 
             val useInlineNav = isWideLayout || singleLineToolbar
-            if (!useInlineNav && (showNavBack || showNavForward || showNavHome || showNavDownload)) {
+            if (!useInlineNav && (showNavBack || showNavForward || showNavDownload)) {
                 HorizontalDivider(
                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
                 )
@@ -810,17 +810,6 @@ fun BrowserTopBar(
                             Icon(
                                 Icons.AutoMirrored.Rounded.ArrowForward,
                                 contentDescription = stringResource(R.string.cd_forward)
-                            )
-                        }
-                    }
-                    if (showNavHome) {
-                        IconButton(
-                            onClick = onHome,
-                            modifier = Modifier.testTag("nav_home_button")
-                        ) {
-                            Icon(
-                                Icons.Rounded.Home,
-                                contentDescription = stringResource(R.string.cd_home)
                             )
                         }
                     }
@@ -985,7 +974,6 @@ fun BrowserBottomBar(
     activeDownloadCount: Int,
     onBack: () -> Unit,
     onForward: () -> Unit,
-    onHome: () -> Unit,
     onOpenTabSwitcher: () -> Unit,
     onOpenDownloads: () -> Unit,
     onOpenMenu: () -> Unit
@@ -1012,14 +1000,74 @@ fun BrowserBottomBar(
                 IconButton(onClick = onForward, enabled = canGoForward, modifier = Modifier.testTag("nav_forward_button")) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = stringResource(R.string.cd_forward))
                 }
-                IconButton(onClick = onHome, modifier = Modifier.testTag("nav_home_button")) {
-                    Icon(Icons.Rounded.Home, contentDescription = stringResource(R.string.cd_home))
-                }
                 TabsBadgeButton(tabCount = tabCount, isIncognito = isIncognito, onClick = onOpenTabSwitcher)
                 DownloadsBadgeButton(activeCount = activeDownloadCount, onClick = onOpenDownloads)
                 IconButton(onClick = onOpenMenu, modifier = Modifier.testTag("nav_menu_button")) {
                     Icon(Icons.Rounded.MoreVert, contentDescription = stringResource(R.string.cd_menu))
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AddressBarExtensionButton(
+    extensions: List<ExtensionEntity>,
+    onClick: () -> Unit
+) {
+    if (extensions.isEmpty()) return
+    val singleExt = extensions.singleOrNull()
+    val singleBitmap = remember(singleExt?.iconPath) {
+        singleExt?.iconPath?.let { decodeSafeExtensionBitmap(it, targetPx = 64) }
+    }
+    val anyEnabled = extensions.any { it.enabled }
+
+    IconButton(
+        onClick = onClick,
+        modifier = Modifier.testTag("top_extension_button")
+    ) {
+        if (singleExt != null) {
+            if (singleBitmap != null) {
+                Image(
+                    bitmap = singleBitmap,
+                    contentDescription = singleExt.name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(20.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .alpha(if (singleExt.enabled) 1f else 0.45f)
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.Extension,
+                    contentDescription = singleExt.name,
+                    tint = if (singleExt.enabled) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                    },
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        } else {
+            BadgedBox(
+                badge = {
+                    val activeCount = extensions.count { it.enabled }
+                    if (activeCount > 0) {
+                        Badge { Text(activeCount.toString()) }
+                    }
+                }
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Extension,
+                    contentDescription = "Extensions (${extensions.size})",
+                    tint = if (anyEnabled) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    modifier = Modifier.size(20.dp)
+                )
             }
         }
     }
@@ -1474,3 +1522,179 @@ private fun MenuBadgeCheckItem(
         Checkbox(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ExtensionQuickPickerSheet(
+    extensions: List<ExtensionEntity>,
+    onToggleExtension: (id: String, enabled: Boolean) -> Unit,
+    onOpenPopup: (ext: ExtensionEntity, openOptions: Boolean) -> Unit,
+    onManageExtensions: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 20.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Extension,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = "Extensions (${extensions.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                TextButton(
+                    onClick = {
+                        onDismiss()
+                        onManageExtensions()
+                    },
+                    modifier = Modifier.testTag("extension_picker_manage_button")
+                ) {
+                    Text("Manage")
+                }
+            }
+
+            HorizontalDivider()
+
+            extensions.forEach { ext ->
+                val bitmap = remember(ext.iconPath) {
+                    decodeSafeExtensionBitmap(ext.iconPath, targetPx = 72)
+                }
+                val hasPopup = !ext.popupPath.isNullOrBlank()
+                val hasOptions = !ext.optionsPath.isNullOrBlank()
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    border = BorderStroke(
+                        1.dp,
+                        if (ext.enabled) MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                        else MaterialTheme.colorScheme.outlineVariant
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable {
+                            if (ext.enabled && (hasPopup || hasOptions)) {
+                                onDismiss()
+                                onOpenPopup(ext, !hasPopup && hasOptions)
+                            } else {
+                                onToggleExtension(ext.id, !ext.enabled)
+                            }
+                        }
+                        .testTag("extension_picker_item_${ext.id}")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(MaterialTheme.colorScheme.primaryContainer),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (bitmap != null) {
+                                Image(
+                                    bitmap = bitmap,
+                                    contentDescription = ext.name,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .alpha(if (ext.enabled) 1f else 0.45f)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Extension,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = ext.name,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = buildString {
+                                    append("v${ext.version}")
+                                    append(if (ext.enabled) " · Active" else " · Paused")
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (ext.enabled) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        }
+
+                        if (ext.enabled && hasPopup) {
+                            IconButton(
+                                onClick = {
+                                    onDismiss()
+                                    onOpenPopup(ext, false)
+                                },
+                                modifier = Modifier.testTag("extension_picker_popup_${ext.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Tune,
+                                    contentDescription = "Open ${ext.name} popup"
+                                )
+                            }
+                        }
+                        if (ext.enabled && hasOptions) {
+                            IconButton(
+                                onClick = {
+                                    onDismiss()
+                                    onOpenPopup(ext, true)
+                                },
+                                modifier = Modifier.testTag("extension_picker_options_${ext.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Settings,
+                                    contentDescription = "Open ${ext.name} options"
+                                )
+                            }
+                        }
+
+                        Switch(
+                            checked = ext.enabled,
+                            onCheckedChange = { onToggleExtension(ext.id, it) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+

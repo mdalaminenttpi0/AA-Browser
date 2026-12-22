@@ -25,52 +25,6 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 
-data class FeaturedChromeExtension(
-    val id: String,
-    val name: String,
-    val summary: String,
-    val category: String
-)
-
-val FEATURED_CHROME_EXTENSIONS = listOf(
-    FeaturedChromeExtension(
-        id = "eimadpbcbfnmbkopoojfekhnkhdbieeh",
-        name = "Dark Reader",
-        summary = "Dark theme for every website. Take care of your eyes using dark mode on web pages.",
-        category = "Appearance"
-    ),
-    FeaturedChromeExtension(
-        id = "ddkjiahejlhfcafbddmgiahcphecmpfh",
-        name = "uBlock Origin Lite",
-        summary = "An efficient content & ad blocker built for modern browsers.",
-        category = "Privacy"
-    ),
-    FeaturedChromeExtension(
-        id = "mnjggcdmjocbbbhaepdhchncahnbgone",
-        name = "SponsorBlock",
-        summary = "Skip sponsorships, intros, and outros on YouTube videos automatically.",
-        category = "Video"
-    ),
-    FeaturedChromeExtension(
-        id = "bcjindcccaagfpapjjmafapmmgkkhgoa",
-        name = "JSON Formatter",
-        summary = "Makes JSON responses easy to read with collapsible syntax highlighting.",
-        category = "Developer"
-    ),
-    FeaturedChromeExtension(
-        id = "clngdbkpkpeebahjckkjfobafhncgmne",
-        name = "Stylus",
-        summary = "Redesign the web with custom CSS userstyles and themes.",
-        category = "Styling"
-    ),
-    FeaturedChromeExtension(
-        id = "gebbhagfogifgggkldgodflihgfeippi",
-        name = "Return YouTube Dislike",
-        summary = "Restores dislike counts on YouTube video pages.",
-        category = "Video"
-    )
-)
-
 object ChromeExtensionManager {
 
     private const val CWS_STABLE_CHROME_VERSION = "134.0.6998.165"
@@ -576,6 +530,79 @@ object ChromeExtensionManager {
             }
         }
         return count
+    }
+
+    fun parseBackgroundConfig(ext: ExtensionEntity): ExtensionBackgroundSpec {
+        val dir = File(ext.installDir)
+        val manifestFile = File(dir, "manifest.json")
+        if (!manifestFile.exists()) return ExtensionBackgroundSpec()
+        return runCatching {
+            val manifest = JSONObject(manifestFile.readText())
+            val bg = manifest.optJSONObject("background") ?: return@runCatching ExtensionBackgroundSpec()
+            val sw = bg.optString("service_worker").trim().takeIf { it.isNotBlank() }
+            val isModule = bg.optString("type").equals("module", ignoreCase = true)
+            val scriptsArr = bg.optJSONArray("scripts")
+            val scripts = buildList {
+                if (scriptsArr != null) {
+                    for (i in 0 until scriptsArr.length()) {
+                        val s = scriptsArr.optString(i).trim()
+                        if (s.isNotBlank()) add(s)
+                    }
+                }
+            }
+            val page = bg.optString("page").trim().takeIf { it.isNotBlank() }
+            ExtensionBackgroundSpec(
+                serviceWorker = sw,
+                isModule = isModule,
+                scripts = scripts,
+                page = page
+            )
+        }.getOrDefault(ExtensionBackgroundSpec())
+    }
+
+    fun extractDnrRules(
+        context: Context? = null,
+        extensions: List<ExtensionEntity>
+    ): List<DnrRuleSpec> {
+        val allRules = mutableListOf<DnrRuleSpec>()
+        for (ext in extensions) {
+            if (!ext.enabled) continue
+            allRules.addAll(ExtensionRuntimeBus.getDynamicDnrRulesForExt(ext.id))
+            val dir = File(ext.installDir)
+            val manifestFile = File(dir, "manifest.json")
+            if (!manifestFile.exists()) continue
+            runCatching {
+                val manifest = JSONObject(manifestFile.readText())
+                val resources = manifest.optJSONObject("declarative_net_request")
+                    ?.optJSONArray("rule_resources") ?: return@runCatching
+                val enabledIds = context?.let {
+                    ExtensionRuntimeBus.getEnabledRulesets(it, ext.id, ext.installDir)
+                }
+                for (i in 0 until resources.length()) {
+                    val res = resources.optJSONObject(i) ?: continue
+                    val rulesetId = res.optString("id").trim()
+                    val isEnabled = if (enabledIds != null && rulesetId.isNotBlank()) {
+                        rulesetId in enabledIds
+                    } else {
+                        res.optBoolean("enabled", true)
+                    }
+                    if (!isEnabled) continue
+                    val ruleFile = ChromeExtensionEngine.resolveSafeFile(dir, res.optString("path")) ?: continue
+                    if (!ruleFile.exists()) continue
+                    val arr = JSONArray(ruleFile.readText())
+                    val limit = minOf(arr.length(), 4000)
+                    val parsed = if (limit == arr.length()) {
+                        ExtensionRuntimeBus.parseDnrRuleArray(arr, ext.id, ext.name)
+                    } else {
+                        val sliced = JSONArray()
+                        for (j in 0 until limit) sliced.put(arr.get(j))
+                        ExtensionRuntimeBus.parseDnrRuleArray(sliced, ext.id, ext.name)
+                    }
+                    allRules.addAll(parsed)
+                }
+            }
+        }
+        return allRules
     }
 
     fun extractDnrBlockPatterns(extensions: List<ExtensionEntity>): List<String> {

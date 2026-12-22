@@ -3,6 +3,9 @@ package com.example.adblock
 import android.webkit.WebResourceResponse
 import com.example.browser.WebSecurityPolicy
 import com.example.data.local.CustomAdRuleEntity
+import com.example.extensions.DnrActionType
+import com.example.extensions.DnrRuleSpec
+import com.example.extensions.ExtensionRuntimeBus
 import java.io.ByteArrayInputStream
 import java.util.Locale
 
@@ -108,9 +111,10 @@ class AdBlockEngine {
         adBlockEnabled: Boolean,
         allowlistedHosts: Set<String>,
         customRules: List<CustomAdRuleEntity> = emptyList(),
-        extraBlockedPatterns: List<String> = emptyList()
+        extraBlockedPatterns: List<String> = emptyList(),
+        extraDnrRules: List<DnrRuleSpec> = emptyList()
     ): String? {
-        if (!adBlockEnabled && extraBlockedPatterns.isEmpty()) return null
+        if (!adBlockEnabled && extraBlockedPatterns.isEmpty() && extraDnrRules.isEmpty()) return null
 
         val parts = parseUrlParts(requestUrl) ?: return null
         if (parts.scheme != "http" && parts.scheme != "https") return null
@@ -144,7 +148,37 @@ class AdBlockEngine {
 
         val lowerUrl = requestUrl.lowercase(Locale.ROOT)
 
-        // Check extension declarative_net_request block patterns
+        // Check full MV3 extension declarativeNetRequest rules (respecting allow/allowAllRequests & priorities)
+        if (extraDnrRules.isNotEmpty()) {
+            val matchedDnr = extraDnrRules
+                .filter { ExtensionRuntimeBus.matchesDnrRule(it, requestUrl, reqHost, normalizedPageHost) }
+                .sortedWith(
+                    compareByDescending<DnrRuleSpec> { it.priority }
+                        .thenBy {
+                            when (it.actionType) {
+                                DnrActionType.ALLOW_ALL_REQUESTS -> 0
+                                DnrActionType.ALLOW -> 1
+                                DnrActionType.BLOCK -> 2
+                            }
+                        }
+                )
+            val winning = matchedDnr.firstOrNull()
+            if (winning != null) {
+                when (winning.actionType) {
+                    DnrActionType.ALLOW, DnrActionType.ALLOW_ALL_REQUESTS -> {
+                        return null
+                    }
+                    DnrActionType.BLOCK -> {
+                        if (normalizedPageHost != reqHost || winning.urlFilter != null || winning.regexFilter != null) {
+                            val label = winning.extensionName.ifBlank { winning.urlFilter ?: winning.requestDomains.firstOrNull() ?: "DNR" }
+                            return "Extension filter ($label)"
+                        }
+                    }
+                }
+            }
+        }
+
+        // Legacy fallback extension block patterns
         if (normalizedPageHost != reqHost) {
             for (pat in extraBlockedPatterns) {
                 if (reqHost == pat || reqHost.endsWith(".$pat") || lowerUrl.contains(pat)) {

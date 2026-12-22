@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -33,7 +34,6 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.GraphicEq
-import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Restore
@@ -96,7 +96,6 @@ fun SettingsScreen(
     onSetSingleLineToolbar: (Boolean) -> Unit,
     onSetShowNavBack: (Boolean) -> Unit,
     onSetShowNavForward: (Boolean) -> Unit,
-    onSetShowNavHome: (Boolean) -> Unit,
     onSetShowNavDownload: (Boolean) -> Unit,
     onSetIconEffect: (BrowserIconEffect) -> Unit,
     onSetSafeBrowsingEnabled: (Boolean) -> Unit = {},
@@ -206,7 +205,7 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.titleSmall
                         )
                         Text(
-                            text = "Place Home, Back, Forward & Download with the address bar at Top or Bottom",
+                            text = "Place Back, Forward & Download with the address bar at Top or Bottom",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(top = 2.dp)
@@ -283,17 +282,6 @@ fun SettingsScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             FilterChip(
-                                selected = settings.showNavHome,
-                                onClick = { onSetShowNavHome(!settings.showNavHome) },
-                                label = { Text("Home") },
-                                leadingIcon = {
-                                    Icon(Icons.Rounded.Home, contentDescription = null)
-                                },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("settings_nav_chip_home")
-                            )
-                            FilterChip(
                                 selected = settings.showNavDownload,
                                 onClick = { onSetShowNavDownload(!settings.showNavDownload) },
                                 label = { Text("Download") },
@@ -304,6 +292,7 @@ fun SettingsScreen(
                                     .weight(1f)
                                     .testTag("settings_nav_chip_download")
                             )
+                            Spacer(modifier = Modifier.weight(1f))
                         }
 
                         HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))

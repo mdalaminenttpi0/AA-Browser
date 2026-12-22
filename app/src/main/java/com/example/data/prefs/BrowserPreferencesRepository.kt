@@ -120,7 +120,7 @@ data class BrowserSettings(
     val singleLineToolbar: Boolean = true,
     val showNavBack: Boolean = true,
     val showNavForward: Boolean = true,
-    val showNavHome: Boolean = true,
+    val showNavHome: Boolean = false,
     val showNavDownload: Boolean = true,
     val searchEngine: SearchEngine = SearchEngine.DUCKDUCKGO,
     val adBlockEnabled: Boolean = true,
@@ -241,7 +241,7 @@ class BrowserPreferencesRepository(private val context: Context) {
             singleLineToolbar = prefs[Keys.SINGLE_LINE_TOOLBAR] ?: true,
             showNavBack = prefs[Keys.SHOW_NAV_BACK] ?: true,
             showNavForward = prefs[Keys.SHOW_NAV_FORWARD] ?: true,
-            showNavHome = prefs[Keys.SHOW_NAV_HOME] ?: true,
+            showNavHome = false,
             showNavDownload = prefs[Keys.SHOW_NAV_DOWNLOAD] ?: true,
             searchEngine = engine,
             adBlockEnabled = prefs[Keys.AD_BLOCK_ENABLED] ?: true,
@@ -463,7 +463,7 @@ class BrowserPreferencesRepository(private val context: Context) {
             it[Keys.SINGLE_LINE_TOOLBAR] = true
             it[Keys.SHOW_NAV_BACK] = true
             it[Keys.SHOW_NAV_FORWARD] = true
-            it[Keys.SHOW_NAV_HOME] = true
+            it[Keys.SHOW_NAV_HOME] = false
             it[Keys.SHOW_NAV_DOWNLOAD] = true
         }
     }

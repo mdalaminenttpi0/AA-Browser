@@ -31,6 +31,7 @@ data class ExtContentScript(
 class ExtensionJsBridge(
     private val context: Context,
     private val requiredToken: String = UUID.randomUUID().toString(),
+    private val runtimeContext: String = "tab", // "background" | "popup" | "tab"
     private val onOpenTab: (String) -> Unit,
     private val onSendMessageToTab: (extId: String, messageJson: String) -> Unit,
     private val activeTabProvider: () -> Pair<String, String> // (url, title)
@@ -118,15 +119,29 @@ class ExtensionJsBridge(
         if (!isAuthorized(token)) return
         val cleanId = safeExtId(extId) ?: return
         runCatching {
+            val sp = prefs(cleanId)
             val obj = JSONObject(dataJson)
-            val editor = prefs(cleanId).edit()
+            val editor = sp.edit()
+            val changes = JSONObject()
             val keys = obj.keys()
             while (keys.hasNext()) {
                 val key = keys.next()
                 val raw = obj.get(key)
+                val oldVal = if (sp.contains(key)) parseStoredValue(sp.getString(key, null)) else null
                 editor.putString(key, JSONObject().put("v", raw).toString())
+                val delta = JSONObject().put("newValue", raw)
+                if (oldVal != null) delta.put("oldValue", oldVal)
+                changes.put(key, delta)
             }
             editor.apply()
+            if (changes.length() > 0) {
+                ExtensionRuntimeBus.broadcastStorageChanged(
+                    extId = cleanId,
+                    changesJson = changes.toString(),
+                    areaName = "local",
+                    originContext = runtimeContext
+                )
+            }
         }
     }
 
@@ -135,15 +150,37 @@ class ExtensionJsBridge(
         if (!isAuthorized(token)) return
         val cleanId = safeExtId(extId) ?: return
         runCatching {
-            val editor = prefs(cleanId).edit()
+            val sp = prefs(cleanId)
+            val editor = sp.edit()
+            val changes = JSONObject()
             val trimmed = keysJson.trim()
             if (trimmed.startsWith("[")) {
                 val arr = JSONArray(trimmed)
-                for (i in 0 until arr.length()) editor.remove(arr.optString(i))
+                for (i in 0 until arr.length()) {
+                    val k = arr.optString(i)
+                    if (sp.contains(k)) {
+                        val oldVal = parseStoredValue(sp.getString(k, null))
+                        if (oldVal != null) changes.put(k, JSONObject().put("oldValue", oldVal))
+                    }
+                    editor.remove(k)
+                }
             } else {
-                editor.remove(trimmed.trim('"'))
+                val k = trimmed.trim('"')
+                if (sp.contains(k)) {
+                    val oldVal = parseStoredValue(sp.getString(k, null))
+                    if (oldVal != null) changes.put(k, JSONObject().put("oldValue", oldVal))
+                }
+                editor.remove(k)
             }
             editor.apply()
+            if (changes.length() > 0) {
+                ExtensionRuntimeBus.broadcastStorageChanged(
+                    extId = cleanId,
+                    changesJson = changes.toString(),
+                    areaName = "local",
+                    originContext = runtimeContext
+                )
+            }
         }
     }
 
@@ -151,7 +188,21 @@ class ExtensionJsBridge(
     fun clearStorage(token: String, extId: String) {
         if (!isAuthorized(token)) return
         val cleanId = safeExtId(extId) ?: return
-        prefs(cleanId).edit().clear().apply()
+        val sp = prefs(cleanId)
+        val changes = JSONObject()
+        sp.all.forEach { (k, v) ->
+            val oldVal = parseStoredValue(v?.toString())
+            if (oldVal != null) changes.put(k, JSONObject().put("oldValue", oldVal))
+        }
+        sp.edit().clear().apply()
+        if (changes.length() > 0) {
+            ExtensionRuntimeBus.broadcastStorageChanged(
+                extId = cleanId,
+                changesJson = changes.toString(),
+                areaName = "local",
+                originContext = runtimeContext
+            )
+        }
     }
 
     @JavascriptInterface
@@ -189,6 +240,159 @@ class ExtensionJsBridge(
         if (!isAuthorized(token)) return
         val cleanId = safeExtId(extId) ?: return
         onSendMessageToTab(cleanId, messageJson)
+    }
+
+    @JavascriptInterface
+    fun sendRuntimeMessage(token: String, extId: String, messageJson: String, requestId: String) {
+        if (!isAuthorized(token)) return
+        val cleanId = safeExtId(extId) ?: return
+        ExtensionRuntimeBus.dispatchMessage(
+            extId = cleanId,
+            sourceContext = runtimeContext,
+            messageJson = messageJson,
+            requestId = requestId
+        )
+    }
+
+    @JavascriptInterface
+    fun sendTabMessage(token: String, extId: String, messageJson: String, requestId: String) {
+        if (!isAuthorized(token)) return
+        val cleanId = safeExtId(extId) ?: return
+        ExtensionRuntimeBus.dispatchMessageToActiveTab(
+            extId = cleanId,
+            messageJson = messageJson,
+            requestId = requestId
+        )
+        onSendMessageToTab(cleanId, messageJson)
+    }
+
+    @JavascriptInterface
+    fun sendMessageReply(
+        token: String,
+        extId: String,
+        targetContext: String,
+        requestId: String,
+        replyJson: String
+    ) {
+        if (!isAuthorized(token)) return
+        val cleanId = safeExtId(extId) ?: return
+        ExtensionRuntimeBus.sendMessageReply(
+            extId = cleanId,
+            targetContext = targetContext,
+            requestId = requestId,
+            replyJson = replyJson
+        )
+    }
+
+    @JavascriptInterface
+    fun setProxySettings(token: String, extId: String, extName: String, detailsJson: String): Boolean {
+        if (!isAuthorized(token)) return false
+        val cleanId = safeExtId(extId) ?: return false
+        return ExtensionRuntimeBus.setProxyFromChromeApi(
+            context = context,
+            extId = cleanId,
+            extName = extName,
+            detailsJson = detailsJson
+        )
+    }
+
+    @JavascriptInterface
+    fun clearProxySettings(token: String, extId: String) {
+        if (!isAuthorized(token)) return
+        val cleanId = safeExtId(extId) ?: return
+        ExtensionRuntimeBus.clearProxyFromChromeApi(context, cleanId)
+    }
+
+    @JavascriptInterface
+    fun getProxySettings(token: String, extId: String): String {
+        if (!isAuthorized(token)) return """{"levelOfControl":"controllable_by_this_extension","value":{"mode":"system"}}"""
+        val cleanId = safeExtId(extId) ?: return """{"levelOfControl":"controllable_by_this_extension","value":{"mode":"system"}}"""
+        return ExtensionRuntimeBus.getProxyDetailsJson(cleanId)
+    }
+
+    @JavascriptInterface
+    fun updateDynamicDnrRules(token: String, extId: String, extName: String, optionsJson: String) {
+        if (!isAuthorized(token)) return
+        val cleanId = safeExtId(extId) ?: return
+        ExtensionRuntimeBus.updateDynamicDnrRules(context, cleanId, extName, optionsJson)
+    }
+
+    @JavascriptInterface
+    fun getDynamicDnrRules(token: String, extId: String): String {
+        if (!isAuthorized(token)) return "[]"
+        val cleanId = safeExtId(extId) ?: return "[]"
+        return ExtensionRuntimeBus.getDynamicDnrRulesJson(context, cleanId)
+    }
+
+    @JavascriptInterface
+    fun updateEnabledDnrRulesets(token: String, extId: String, installDir: String, optionsJson: String) {
+        if (!isAuthorized(token)) return
+        val cleanId = safeExtId(extId) ?: return
+        val confined = resolveConfinedExtensionDir(installDir) ?: return
+        ExtensionRuntimeBus.updateEnabledRulesets(context, cleanId, confined.absolutePath, optionsJson)
+    }
+
+    @JavascriptInterface
+    fun getEnabledDnrRulesets(token: String, extId: String, installDir: String): String {
+        if (!isAuthorized(token)) return "[]"
+        val cleanId = safeExtId(extId) ?: return "[]"
+        val confined = resolveConfinedExtensionDir(installDir) ?: return "[]"
+        val sets = ExtensionRuntimeBus.getEnabledRulesets(context, cleanId, confined.absolutePath)
+        return JSONArray(sets.toList()).toString()
+    }
+
+    @JavascriptInterface
+    fun executeScripting(
+        token: String,
+        extId: String,
+        installDir: String,
+        action: String,
+        injectionJson: String
+    ) {
+        if (!isAuthorized(token)) return
+        val cleanId = safeExtId(extId) ?: return
+        val confined = resolveConfinedExtensionDir(installDir) ?: return
+        ExtensionRuntimeBus.executeScriptingOnActiveTab(
+            extId = cleanId,
+            installDir = confined.absolutePath,
+            action = action,
+            injectionJson = injectionJson
+        )
+    }
+
+    @JavascriptInterface
+    fun registerContentScripts(token: String, extId: String, scriptsJson: String) {
+        if (!isAuthorized(token)) return
+        val cleanId = safeExtId(extId) ?: return
+        ExtensionRuntimeBus.registerDynamicContentScripts(context, cleanId, scriptsJson)
+    }
+
+    @JavascriptInterface
+    fun unregisterContentScripts(token: String, extId: String) {
+        if (!isAuthorized(token)) return
+        val cleanId = safeExtId(extId) ?: return
+        ExtensionRuntimeBus.unregisterDynamicContentScripts(context, cleanId)
+    }
+
+    @JavascriptInterface
+    fun getRegisteredContentScripts(token: String, extId: String): String {
+        if (!isAuthorized(token)) return "[]"
+        val cleanId = safeExtId(extId) ?: return "[]"
+        return ExtensionRuntimeBus.getRegisteredContentScriptsJson(cleanId)
+    }
+
+    @JavascriptInterface
+    fun openOptionsPage(token: String, extId: String) {
+        if (!isAuthorized(token)) return
+        val cleanId = safeExtId(extId) ?: return
+        ExtensionRuntimeBus.requestOpenOptionsPage(cleanId)
+    }
+
+    @JavascriptInterface
+    fun reloadActiveTab(token: String, extId: String) {
+        if (!isAuthorized(token)) return
+        val cleanId = safeExtId(extId) ?: return
+        ExtensionRuntimeBus.requestReloadActiveTab(cleanId)
     }
 
     private fun parseStoredValue(wrapper: String?): Any? {
@@ -306,12 +510,15 @@ object ChromeExtensionEngine {
     fun buildChromePolyfillScript(
         ext: ExtensionEntity,
         bridgeToken: String = "",
-        exposeOnWindow: Boolean = true
+        exposeOnWindow: Boolean = true,
+        runtimeContext: String = "tab"
     ): String {
         val extIdQuoted = jsonQuote(ext.id)
+        val extNameQuoted = jsonQuote(ext.name)
         val bridgeTokenQuoted = jsonQuote(bridgeToken)
         val baseUrlQuoted = jsonQuote(extensionVirtualBaseUrl(ext.id))
         val installDirQuoted = jsonQuote(ext.installDir)
+        val contextQuoted = jsonQuote(runtimeContext)
         val manifestJson = runCatching {
             val f = File(ext.installDir, "manifest.json")
             if (f.exists()) JSONObject(f.readText()).toString() else "{}"
@@ -322,6 +529,35 @@ object ChromeExtensionEngine {
             """
                 window.__aaExtChrome = window.__aaExtChrome || {};
                 window.__aaExtChrome[extId] = chromeApi;
+                if (runtimeCtx === 'background' && typeof self !== 'undefined') {
+                    try {
+                        self.chrome = chromeApi;
+                        self.browser = chromeApi;
+                        if (typeof self.skipWaiting !== 'function') {
+                            self.skipWaiting = function() { return Promise.resolve(); };
+                        }
+                        if (!self.clients) {
+                            self.clients = {
+                                claim: function() { return Promise.resolve(); },
+                                matchAll: function() { return Promise.resolve([]); }
+                            };
+                        }
+                        if (typeof self.importScripts !== 'function') {
+                            self.importScripts = function() {
+                                for (var i = 0; i < arguments.length; i++) {
+                                    try {
+                                        var xhr = new XMLHttpRequest();
+                                        xhr.open('GET', chromeApi.runtime.getURL(String(arguments[i])), false);
+                                        xhr.send(null);
+                                        if (xhr.status >= 200 && xhr.status < 300 && xhr.responseText) {
+                                            (0, eval)(xhr.responseText);
+                                        }
+                                    } catch (e) { console.warn('importScripts error:', e); }
+                                }
+                            };
+                        }
+                    } catch (e) {}
+                }
             """.trimIndent()
         } else {
             ""
@@ -330,7 +566,9 @@ object ChromeExtensionEngine {
         return """
             (function() {
                 var extId = $extIdQuoted;
+                var extName = $extNameQuoted;
                 var bridgeToken = $bridgeTokenQuoted;
+                var runtimeCtx = $contextQuoted;
                 ${if (exposeOnWindow) "window.__aaExtChrome = window.__aaExtChrome || {}; if (window.__aaExtChrome[extId]) return window.__aaExtChrome[extId];" else ""}
 
                 var baseUrl = $baseUrlQuoted;
@@ -339,6 +577,13 @@ object ChromeExtensionEngine {
                 var localesObj = $localesJson;
                 var msgListeners = [];
                 var storageListeners = [];
+                var installedListeners = [];
+                var startupListeners = [];
+                var proxyChangeListeners = [];
+                var alarmListeners = [];
+                var alarmTimers = {};
+                var pendingReplies = {};
+                var reqSeq = 0;
 
                 function resolvePromiseOrCallback(val, cb) {
                     if (typeof cb === 'function') {
@@ -346,6 +591,11 @@ object ChromeExtensionEngine {
                         return undefined;
                     }
                     return Promise.resolve(val);
+                }
+
+                function nextReqId() {
+                    reqSeq += 1;
+                    return runtimeCtx + '_' + extId + '_' + Date.now() + '_' + reqSeq;
                 }
 
                 function makeStorageArea(areaName) {
@@ -415,6 +665,11 @@ object ChromeExtensionEngine {
                             return resolvePromiseOrCallback({ os: 'android', arch: 'arm', nacl_arch: 'arm' }, cb);
                         },
                         openOptionsPage: function(cb) {
+                            try {
+                                if (window.AABrowseExtBridge && bridgeToken && window.AABrowseExtBridge.openOptionsPage) {
+                                    window.AABrowseExtBridge.openOptionsPage(bridgeToken, extId);
+                                }
+                            } catch (e) {}
                             return resolvePromiseOrCallback(undefined, cb);
                         },
                         sendMessage: function(extOrMsg, msgOrOpt, optOrCb, maybeCb) {
@@ -424,23 +679,58 @@ object ChromeExtensionEngine {
                                 if (typeof arguments[i] === 'function') { cb = arguments[i]; break; }
                             }
                             var responded = false;
+                            var reqId = nextReqId();
+                            var promiseResolve = null;
+                            var outPromise = typeof cb === 'function' ? undefined : new Promise(function(resolve) {
+                                promiseResolve = resolve;
+                            });
+                            function finishWith(resp) {
+                                if (responded) return;
+                                responded = true;
+                                delete pendingReplies[reqId];
+                                if (typeof cb === 'function') {
+                                    try { cb(resp); } catch (e) {}
+                                } else if (promiseResolve) {
+                                    promiseResolve(resp);
+                                }
+                            }
+                            pendingReplies[reqId] = finishWith;
+
                             msgListeners.forEach(function(fn) {
                                 try {
                                     fn(message, { id: extId }, function(resp) {
-                                        responded = true;
-                                        if (typeof cb === 'function') cb(resp);
+                                        finishWith(resp);
                                     });
                                 } catch (e) {}
                             });
-                            return typeof cb === 'function' ? undefined : Promise.resolve(undefined);
+
+                            try {
+                                if (!responded && window.AABrowseExtBridge && bridgeToken && window.AABrowseExtBridge.sendRuntimeMessage) {
+                                    window.AABrowseExtBridge.sendRuntimeMessage(bridgeToken, extId, JSON.stringify(message === undefined ? null : message), reqId);
+                                }
+                            } catch (e) {}
+
+                            setTimeout(function() {
+                                if (!responded) finishWith(undefined);
+                            }, 1800);
+
+                            return outPromise;
                         },
                         onMessage: {
                             addListener: function(fn) { if (typeof fn === 'function') msgListeners.push(fn); },
                             removeListener: function(fn) { msgListeners = msgListeners.filter(function(f){ return f !== fn; }); },
                             hasListener: function(fn) { return msgListeners.indexOf(fn) !== -1; }
                         },
-                        onInstalled: { addListener: function() {}, removeListener: function() {} },
-                        onStartup: { addListener: function() {}, removeListener: function() {} },
+                        onInstalled: {
+                            addListener: function(fn) { if (typeof fn === 'function') installedListeners.push(fn); },
+                            removeListener: function(fn) { installedListeners = installedListeners.filter(function(f){ return f !== fn; }); },
+                            hasListener: function(fn) { return installedListeners.indexOf(fn) !== -1; }
+                        },
+                        onStartup: {
+                            addListener: function(fn) { if (typeof fn === 'function') startupListeners.push(fn); },
+                            removeListener: function(fn) { startupListeners = startupListeners.filter(function(f){ return f !== fn; }); },
+                            hasListener: function(fn) { return startupListeners.indexOf(fn) !== -1; }
+                        },
                         onConnect: { addListener: function() {}, removeListener: function() {} },
                         connect: function() {
                             return { postMessage: function(){}, onMessage: { addListener: function(){}, removeListener: function(){} }, onDisconnect: { addListener: function(){}, removeListener: function(){} }, disconnect: function(){} };
@@ -511,18 +801,48 @@ object ChromeExtensionEngine {
                         },
                         sendMessage: function(tabId, message, optionsOrCb, maybeCb) {
                             var cb = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb;
+                            var reqId = nextReqId();
+                            var responded = false;
+                            var promiseResolve = null;
+                            var outPromise = typeof cb === 'function' ? undefined : new Promise(function(resolve) {
+                                promiseResolve = resolve;
+                            });
+                            function finishWith(resp) {
+                                if (responded) return;
+                                responded = true;
+                                delete pendingReplies[reqId];
+                                if (typeof cb === 'function') {
+                                    try { cb(resp); } catch (e) {}
+                                } else if (promiseResolve) {
+                                    promiseResolve(resp);
+                                }
+                            }
+                            pendingReplies[reqId] = finishWith;
                             try {
                                 if (window.AABrowseExtBridge && bridgeToken) {
-                                    window.AABrowseExtBridge.sendMessageToTab(bridgeToken, extId, JSON.stringify(message));
+                                    if (window.AABrowseExtBridge.sendTabMessage) {
+                                        window.AABrowseExtBridge.sendTabMessage(bridgeToken, extId, JSON.stringify(message === undefined ? null : message), reqId);
+                                    } else {
+                                        window.AABrowseExtBridge.sendMessageToTab(bridgeToken, extId, JSON.stringify(message));
+                                    }
                                 }
                             } catch (e) {}
                             msgListeners.forEach(function(fn) {
-                                try { fn(message, { id: extId, tab: { id: tabId } }, function(r){ if (cb) cb(r); }); } catch(e) {}
+                                try { fn(message, { id: extId, tab: { id: tabId } }, finishWith); } catch(e) {}
                             });
-                            return typeof cb === 'function' ? undefined : Promise.resolve(undefined);
+                            setTimeout(function() {
+                                if (!responded) finishWith(undefined);
+                            }, 1800);
+                            return outPromise;
                         },
                         reload: function(tabId, props, cb) {
-                            return resolvePromiseOrCallback(undefined, typeof tabId === 'function' ? tabId : (typeof props === 'function' ? props : cb));
+                            var callback = typeof tabId === 'function' ? tabId : (typeof props === 'function' ? props : cb);
+                            try {
+                                if (window.AABrowseExtBridge && bridgeToken && window.AABrowseExtBridge.reloadActiveTab) {
+                                    window.AABrowseExtBridge.reloadActiveTab(bridgeToken, extId);
+                                }
+                            } catch (e) {}
+                            return resolvePromiseOrCallback(undefined, callback);
                         },
                         update: function(tabId, updateProps, cb) {
                             var props = (typeof tabId === 'object') ? tabId : updateProps;
@@ -553,19 +873,104 @@ object ChromeExtensionEngine {
                     scripting: {
                         insertCSS: function(inj, cb) {
                             try {
-                                if (inj && inj.css && typeof document !== 'undefined') {
+                                if (runtimeCtx === 'tab' && inj && inj.css && typeof document !== 'undefined') {
                                     var st = document.createElement('style');
                                     st.textContent = String(inj.css);
                                     (document.head || document.documentElement).appendChild(st);
+                                } else if (window.AABrowseExtBridge && bridgeToken && window.AABrowseExtBridge.executeScripting) {
+                                    window.AABrowseExtBridge.executeScripting(bridgeToken, extId, installDir, 'insertCSS', JSON.stringify(inj || {}));
                                 }
                             } catch (e) {}
                             return resolvePromiseOrCallback(undefined, cb);
                         },
-                        removeCSS: function(inj, cb) { return resolvePromiseOrCallback(undefined, cb); },
-                        executeScript: function(inj, cb) { return resolvePromiseOrCallback([], cb); },
-                        registerContentScripts: function(s, cb) { return resolvePromiseOrCallback(undefined, cb); },
-                        getRegisteredContentScripts: function(f, cb) { return resolvePromiseOrCallback([], typeof f === 'function' ? f : cb); },
-                        unregisterContentScripts: function(f, cb) { return resolvePromiseOrCallback(undefined, typeof f === 'function' ? f : cb); }
+                        removeCSS: function(inj, cb) {
+                            try {
+                                if (window.AABrowseExtBridge && bridgeToken && window.AABrowseExtBridge.executeScripting) {
+                                    window.AABrowseExtBridge.executeScripting(bridgeToken, extId, installDir, 'removeCSS', JSON.stringify(inj || {}));
+                                }
+                            } catch (e) {}
+                            return resolvePromiseOrCallback(undefined, cb);
+                        },
+                        executeScript: function(inj, cb) {
+                            try {
+                                if (inj && window.AABrowseExtBridge && bridgeToken && window.AABrowseExtBridge.executeScripting) {
+                                    var payload = {
+                                        files: inj.files || [],
+                                        funcSource: typeof inj.func === 'function' ? inj.func.toString() : '',
+                                        argsJson: JSON.stringify(inj.args || [])
+                                    };
+                                    window.AABrowseExtBridge.executeScripting(bridgeToken, extId, installDir, 'executeScript', JSON.stringify(payload));
+                                }
+                            } catch (e) {}
+                            return resolvePromiseOrCallback([], cb);
+                        },
+                        registerContentScripts: function(scripts, cb) {
+                            try {
+                                if (window.AABrowseExtBridge && bridgeToken && window.AABrowseExtBridge.registerContentScripts) {
+                                    window.AABrowseExtBridge.registerContentScripts(bridgeToken, extId, JSON.stringify(scripts || []));
+                                }
+                            } catch (e) {}
+                            return resolvePromiseOrCallback(undefined, cb);
+                        },
+                        getRegisteredContentScripts: function(f, cb) {
+                            var callback = typeof f === 'function' ? f : cb;
+                            var list = [];
+                            try {
+                                if (window.AABrowseExtBridge && bridgeToken && window.AABrowseExtBridge.getRegisteredContentScripts) {
+                                    list = JSON.parse(window.AABrowseExtBridge.getRegisteredContentScripts(bridgeToken, extId) || '[]');
+                                }
+                            } catch (e) {}
+                            return resolvePromiseOrCallback(list, callback);
+                        },
+                        unregisterContentScripts: function(f, cb) {
+                            var callback = typeof f === 'function' ? f : cb;
+                            try {
+                                if (window.AABrowseExtBridge && bridgeToken && window.AABrowseExtBridge.unregisterContentScripts) {
+                                    window.AABrowseExtBridge.unregisterContentScripts(bridgeToken, extId);
+                                }
+                            } catch (e) {}
+                            return resolvePromiseOrCallback(undefined, callback);
+                        }
+                    },
+                    proxy: {
+                        settings: {
+                            set: function(details, cb) {
+                                try {
+                                    if (window.AABrowseExtBridge && bridgeToken && window.AABrowseExtBridge.setProxySettings) {
+                                        window.AABrowseExtBridge.setProxySettings(bridgeToken, extId, extName, JSON.stringify(details || {}));
+                                        var updated = JSON.parse(window.AABrowseExtBridge.getProxySettings(bridgeToken, extId) || '{}');
+                                        proxyChangeListeners.forEach(function(fn) { try { fn(updated); } catch (e) {} });
+                                    }
+                                } catch (e) {}
+                                return resolvePromiseOrCallback(undefined, cb);
+                            },
+                            get: function(details, cb) {
+                                if (typeof details === 'function') cb = details;
+                                var out = { levelOfControl: 'controllable_by_this_extension', value: { mode: 'system' } };
+                                try {
+                                    if (window.AABrowseExtBridge && bridgeToken && window.AABrowseExtBridge.getProxySettings) {
+                                        out = JSON.parse(window.AABrowseExtBridge.getProxySettings(bridgeToken, extId) || '{}');
+                                    }
+                                } catch (e) {}
+                                return resolvePromiseOrCallback(out, cb);
+                            },
+                            clear: function(details, cb) {
+                                if (typeof details === 'function') cb = details;
+                                try {
+                                    if (window.AABrowseExtBridge && bridgeToken && window.AABrowseExtBridge.clearProxySettings) {
+                                        window.AABrowseExtBridge.clearProxySettings(bridgeToken, extId);
+                                        var cleared = { levelOfControl: 'controllable_by_this_extension', value: { mode: 'system' } };
+                                        proxyChangeListeners.forEach(function(fn) { try { fn(cleared); } catch (e) {} });
+                                    }
+                                } catch (e) {}
+                                return resolvePromiseOrCallback(undefined, cb);
+                            },
+                            onChange: {
+                                addListener: function(fn) { if (typeof fn === 'function') proxyChangeListeners.push(fn); },
+                                removeListener: function(fn) { proxyChangeListeners = proxyChangeListeners.filter(function(f){ return f !== fn; }); }
+                            }
+                        },
+                        onProxyError: { addListener: function() {}, removeListener: function() {} }
                     },
                     management: {
                         getSelf: function(cb) {
@@ -604,11 +1009,41 @@ object ChromeExtensionEngine {
                         onRemoved: { addListener: function() {}, removeListener: function() {} }
                     },
                     alarms: {
-                        create: function() {},
+                        create: function(name, info) {
+                            var alarmName = (typeof name === 'string') ? name : '';
+                            var alarmInfo = (typeof name === 'object') ? name : (info || {});
+                            if (alarmTimers[alarmName]) {
+                                clearTimeout(alarmTimers[alarmName]);
+                                clearInterval(alarmTimers[alarmName]);
+                            }
+                            var delayMs = ((alarmInfo && alarmInfo.delayInMinutes) ? alarmInfo.delayInMinutes * 60000 : 1000);
+                            var periodMs = (alarmInfo && alarmInfo.periodInMinutes) ? alarmInfo.periodInMinutes * 60000 : 0;
+                            alarmTimers[alarmName] = setTimeout(function() {
+                                var ev = { name: alarmName, scheduledTime: Date.now() };
+                                alarmListeners.forEach(function(fn) { try { fn(ev); } catch (e) {} });
+                                if (periodMs > 0) {
+                                    alarmTimers[alarmName] = setInterval(function() {
+                                        var evLoop = { name: alarmName, scheduledTime: Date.now() };
+                                        alarmListeners.forEach(function(fn) { try { fn(evLoop); } catch (e) {} });
+                                    }, Math.max(periodMs, 5000));
+                                }
+                            }, Math.max(delayMs, 250));
+                        },
                         get: function(n, cb) { return resolvePromiseOrCallback(null, typeof n === 'function' ? n : cb); },
                         getAll: function(cb) { return resolvePromiseOrCallback([], cb); },
-                        clear: function(n, cb) { return resolvePromiseOrCallback(true, typeof n === 'function' ? n : cb); },
-                        onAlarm: { addListener: function() {}, removeListener: function() {} }
+                        clear: function(n, cb) {
+                            var key = (typeof n === 'string') ? n : '';
+                            if (alarmTimers[key]) {
+                                clearTimeout(alarmTimers[key]);
+                                clearInterval(alarmTimers[key]);
+                                delete alarmTimers[key];
+                            }
+                            return resolvePromiseOrCallback(true, typeof n === 'function' ? n : cb);
+                        },
+                        onAlarm: {
+                            addListener: function(fn) { if (typeof fn === 'function') alarmListeners.push(fn); },
+                            removeListener: function(fn) { alarmListeners = alarmListeners.filter(function(f){ return f !== fn; }); }
+                        }
                     },
                     contextMenus: {
                         create: function() {},
@@ -616,30 +1051,115 @@ object ChromeExtensionEngine {
                         onClicked: { addListener: function() {}, removeListener: function() {} }
                     },
                     declarativeNetRequest: {
-                        getDynamicRules: function(cb) { return resolvePromiseOrCallback([], cb); },
-                        updateDynamicRules: function(o, cb) { return resolvePromiseOrCallback(undefined, cb); },
-                        getEnabledRulesets: function(cb) { return resolvePromiseOrCallback([], cb); },
-                        updateEnabledRulesets: function(o, cb) { return resolvePromiseOrCallback(undefined, cb); }
+                        getDynamicRules: function(cb) {
+                            var rules = [];
+                            try {
+                                if (window.AABrowseExtBridge && bridgeToken && window.AABrowseExtBridge.getDynamicDnrRules) {
+                                    rules = JSON.parse(window.AABrowseExtBridge.getDynamicDnrRules(bridgeToken, extId) || '[]');
+                                }
+                            } catch (e) {}
+                            return resolvePromiseOrCallback(rules, cb);
+                        },
+                        updateDynamicRules: function(opts, cb) {
+                            try {
+                                if (window.AABrowseExtBridge && bridgeToken && window.AABrowseExtBridge.updateDynamicDnrRules) {
+                                    window.AABrowseExtBridge.updateDynamicDnrRules(bridgeToken, extId, extName, JSON.stringify(opts || {}));
+                                }
+                            } catch (e) {}
+                            return resolvePromiseOrCallback(undefined, cb);
+                        },
+                        getEnabledRulesets: function(cb) {
+                            var sets = [];
+                            try {
+                                if (window.AABrowseExtBridge && bridgeToken && window.AABrowseExtBridge.getEnabledDnrRulesets) {
+                                    sets = JSON.parse(window.AABrowseExtBridge.getEnabledDnrRulesets(bridgeToken, extId, installDir) || '[]');
+                                }
+                            } catch (e) {}
+                            return resolvePromiseOrCallback(sets, cb);
+                        },
+                        updateEnabledRulesets: function(opts, cb) {
+                            try {
+                                if (window.AABrowseExtBridge && bridgeToken && window.AABrowseExtBridge.updateEnabledDnrRulesets) {
+                                    window.AABrowseExtBridge.updateEnabledDnrRulesets(bridgeToken, extId, installDir, JSON.stringify(opts || {}));
+                                }
+                            } catch (e) {}
+                            return resolvePromiseOrCallback(undefined, cb);
+                        }
                     }
                 };
 
                 $exposeWindowBlock
                 window.__aaExtMsgDispatchers = window.__aaExtMsgDispatchers || {};
                 window.__aaExtMsgDispatchers[extId] = window.__aaExtMsgDispatchers[extId] || [];
-                window.__aaExtMsgDispatchers[extId].push(function(msgJson) {
+                window.__aaExtMsgDispatchers[extId].push(function(msgJson, requestId, sourceCtx) {
                     try {
                         var parsed = JSON.parse(msgJson);
+                        var replied = false;
                         msgListeners.forEach(function(fn) {
-                            try { fn(parsed, { id: extId }, function() {}); } catch (e) {}
+                            try {
+                                fn(parsed, { id: extId }, function(resp) {
+                                    if (!replied && requestId && sourceCtx && window.AABrowseExtBridge && bridgeToken && window.AABrowseExtBridge.sendMessageReply) {
+                                        replied = true;
+                                        window.AABrowseExtBridge.sendMessageReply(
+                                            bridgeToken,
+                                            extId,
+                                            sourceCtx,
+                                            requestId,
+                                            JSON.stringify(resp === undefined ? null : resp)
+                                        );
+                                    }
+                                });
+                            } catch (e) {}
                         });
                     } catch (e) {}
                 });
+
                 window.__aaExtDispatchMessage = function(targetId, msgJson) {
                     var list = window.__aaExtMsgDispatchers && window.__aaExtMsgDispatchers[targetId];
                     if (Array.isArray(list)) {
-                        list.forEach(function(fn) { try { fn(msgJson); } catch(e) {} });
+                        list.forEach(function(fn) { try { fn(msgJson, '', ''); } catch(e) {} });
                     }
                 };
+
+                window.__aaExtOnExternalMessage = function(targetId, msgJson, requestId, sourceCtx) {
+                    if (targetId !== extId) return;
+                    var list = window.__aaExtMsgDispatchers && window.__aaExtMsgDispatchers[targetId];
+                    if (Array.isArray(list)) {
+                        list.forEach(function(fn) { try { fn(msgJson, requestId, sourceCtx); } catch(e) {} });
+                    }
+                };
+
+                window.__aaExtResolveMessage = function(requestId, replyJson) {
+                    var resolver = pendingReplies[requestId];
+                    if (typeof resolver === 'function') {
+                        var parsedReply = undefined;
+                        try { parsedReply = JSON.parse(replyJson); } catch (e) {}
+                        resolver(parsedReply);
+                    }
+                };
+
+                window.__aaExtDispatchStorageChanged = window.__aaExtDispatchStorageChanged || function(targetId, changesJson, areaName) {
+                    if (targetId !== extId) return;
+                    try {
+                        var parsedChanges = JSON.parse(changesJson || '{}');
+                        storageListeners.forEach(function(fn) {
+                            try { fn(parsedChanges, areaName || 'local'); } catch (e) {}
+                        });
+                    } catch (e) {}
+                };
+
+                window.__aaExtTriggerLifecycle = function() {
+                    window.__aaExtLifecycleFired = window.__aaExtLifecycleFired || {};
+                    if (window.__aaExtLifecycleFired[extId]) return;
+                    window.__aaExtLifecycleFired[extId] = true;
+                    installedListeners.forEach(function(fn) {
+                        try { fn({ reason: 'update' }); } catch (e) {}
+                    });
+                    startupListeners.forEach(function(fn) {
+                        try { fn(); } catch (e) {}
+                    });
+                };
+
                 return chromeApi;
             })()
         """.trimIndent()
@@ -651,7 +1171,9 @@ object ChromeExtensionEngine {
         targetRunAt: String,
         bridgeToken: String = ""
     ): String? {
-        val scripts = parseContentScripts(ext.contentScriptsJson)
+        val staticScripts = parseContentScripts(ext.contentScriptsJson)
+        val dynamicScripts = ExtensionRuntimeBus.getDynamicContentScripts(ext.id)
+        val scripts = staticScripts + dynamicScripts
         val matching = scripts.mapIndexedNotNull { idx, cs ->
             if (cs.runAt == targetRunAt && matchesUrl(pageUrl, cs.matches, cs.excludeMatches)) {
                 idx to cs
@@ -665,7 +1187,8 @@ object ChromeExtensionEngine {
         val polyfillExpr = buildChromePolyfillScript(
             ext = ext,
             bridgeToken = bridgeToken,
-            exposeOnWindow = false
+            exposeOnWindow = false,
+            runtimeContext = "tab"
         )
 
         val sb = StringBuilder()
@@ -729,7 +1252,8 @@ object ChromeExtensionEngine {
     fun interceptExtensionAssetRequest(
         ext: ExtensionEntity,
         requestUrl: String,
-        bridgeToken: String = ""
+        bridgeToken: String = "",
+        runtimeContext: String = "tab"
     ): WebResourceResponse? {
         val parts = parseUrlParts(requestUrl) ?: return null
         val isVirtualHost = parts.host == extensionVirtualHost(ext.id)
@@ -744,7 +1268,8 @@ object ChromeExtensionEngine {
             val polyfill = buildChromePolyfillScript(
                 ext = ext,
                 bridgeToken = bridgeToken,
-                exposeOnWindow = true
+                exposeOnWindow = true,
+                runtimeContext = runtimeContext
             )
             val extIdQ = jsonQuote(ext.id)
             val bootstrapJs = "$polyfill;\nwindow.chrome = window.__aaExtChrome[$extIdQ];\nwindow.browser = window.chrome;\n"
@@ -760,6 +1285,40 @@ object ChromeExtensionEngine {
                 "OK",
                 bootstrapHeaders,
                 ByteArrayInputStream(bootstrapJs.toByteArray(Charsets.UTF_8))
+            )
+        }
+
+        if (relPath == "__aa_ext_background.html") {
+            val bg = ChromeExtensionManager.parseBackgroundConfig(ext)
+            val scriptTags = buildString {
+                append("<script src=\"/__aa_ext_bootstrap.js\"></script>\n")
+                val sw = bg.serviceWorker
+                if (!sw.isNullOrBlank()) {
+                    val cleanSw = sw.trimStart('/')
+                    if (bg.isModule) {
+                        append("<script type=\"module\" src=\"/$cleanSw\"></script>\n")
+                    } else {
+                        append("<script src=\"/$cleanSw\"></script>\n")
+                    }
+                }
+                bg.scripts.forEach { s ->
+                    val cleanS = s.trimStart('/')
+                    append("<script src=\"/$cleanS\"></script>\n")
+                }
+            }
+            val bgHtml = "<!DOCTYPE html><html><head><meta charset=\"utf-8\">$scriptTags</head><body></body></html>"
+            val bgHeaders = mapOf(
+                "Access-Control-Allow-Origin" to "*",
+                "X-Content-Type-Options" to "nosniff",
+                "Cache-Control" to "no-cache"
+            )
+            return WebResourceResponse(
+                "text/html",
+                "utf-8",
+                200,
+                "OK",
+                bgHeaders,
+                ByteArrayInputStream(bgHtml.toByteArray(Charsets.UTF_8))
             )
         }
 

@@ -138,6 +138,9 @@ import com.example.data.local.ExtensionEntity
 import com.example.data.prefs.AnimationStyle
 import com.example.data.prefs.ThemeMode
 import com.example.extensions.ChromeExtensionManager
+import com.example.extensions.ExtensionBackgroundHost
+import com.example.extensions.ExtensionHostCommand
+import com.example.extensions.ExtensionRuntimeBus
 import com.example.ui.components.AboutBrowserDialog
 import com.example.ui.components.BrowserIconEffectSelectorSheet
 import com.example.ui.components.BrowserMenuCallbacks
@@ -146,6 +149,7 @@ import com.example.ui.components.BrowserTopBar
 import com.example.ui.components.CustomDnsDialog
 import com.example.ui.components.ExportBackupDialog
 import com.example.ui.components.ExtensionPopupSheet
+import com.example.ui.components.ExtensionQuickPickerSheet
 import com.example.ui.components.FindInPageBar
 import com.example.ui.components.GrabberAndResourcesSheet
 import com.example.ui.components.ImportCookiesDialog
@@ -278,6 +282,7 @@ fun AABrowseApp(
     var showIconEffectSheet by remember { mutableStateOf(false) }
     var pendingExternalSource by remember { mutableStateOf(false) }
     var activeExtensionPopup by remember { mutableStateOf<Pair<ExtensionEntity, Boolean>?>(null) }
+    var showExtensionPickerSheet by remember { mutableStateOf(false) }
     var exportDialogInitialCategories by remember { mutableStateOf<Set<BackupCategory>?>(null) }
     var pendingExportSpec by remember { mutableStateOf<Pair<Set<BackupCategory>, BackupFileFormat>?>(null) }
 
@@ -373,6 +378,7 @@ fun AABrowseApp(
     val latestTabs by rememberUpdatedState(tabs)
     val latestActiveTab by rememberUpdatedState(activeTab)
     val latestSettings by rememberUpdatedState(settings)
+    val latestExtensions by rememberUpdatedState(extensions)
     val lifecycleOwner = LocalLifecycleOwner.current
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -550,6 +556,32 @@ fun AABrowseApp(
                 onTtsTextReady = viewModel::onTextExtractedForTts,
                 onArchiveSaved = viewModel::onWebArchiveSaved
             )
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        ExtensionRuntimeBus.hostCommands.collect { cmd ->
+            when (cmd) {
+                is ExtensionHostCommand.EvaluateOnActiveTab -> {
+                    val tab = latestActiveTab
+                    if (!tab.isHome) {
+                        viewModel.evaluateExtensionJs(tab.id, cmd.jsCode)
+                    }
+                }
+                is ExtensionHostCommand.OpenOptionsPage -> {
+                    val ext = latestExtensions.firstOrNull { it.id == cmd.extensionId }
+                    if (ext != null && (!ext.optionsPath.isNullOrBlank() || !ext.popupPath.isNullOrBlank())) {
+                        activeExtensionPopup = ext to !ext.optionsPath.isNullOrBlank()
+                    } else {
+                        viewModel.navigateTo(BrowserDestination.EXTENSIONS)
+                    }
+                }
+                is ExtensionHostCommand.ReloadActiveTab -> {
+                    if (!latestActiveTab.isHome) {
+                        viewModel.reloadPage()
+                    }
+                }
+            }
         }
     }
 
@@ -780,6 +812,13 @@ fun AABrowseApp(
                 visibleTabId = visibleWebTabId,
                 backgroundPlayEnabled = settings.backgroundPlayEnabled
             )
+            ExtensionBackgroundHost(
+                extensions = extensions,
+                activeTabUrl = activeTab.url,
+                activeTabTitle = activeTab.title,
+                onOpenTab = { url -> viewModel.openUrlInNewTab(url, incognito = false) },
+                onSendMessageToActiveTab = viewModel::sendExtensionMessageToActiveTab
+            )
             Scaffold(
                 contentWindowInsets = WindowInsets(0, 0, 0, 0),
                 snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
@@ -833,12 +872,12 @@ fun AABrowseApp(
                                             singleLineToolbar = settings.singleLineToolbar,
                                             showNavBack = settings.showNavBack,
                                             showNavForward = settings.showNavForward,
-                                            showNavHome = settings.showNavHome,
                                             showNavDownload = settings.showNavDownload,
                                             adBlockEnabled = settings.adBlockEnabled,
                                             isSiteAllowlisted = isSiteAllowlisted,
                                             isBookmarked = isBookmarked,
                                             activeDownloadCount = activeDownloadCount,
+                                            extensions = extensions,
                                             focusTrigger = omniboxFocusTrigger,
                                             isOmniboxFocused = isOmniboxFocused,
                                             omniboxText = omniboxText,
@@ -851,7 +890,20 @@ fun AABrowseApp(
                                             onReloadOrStop = { viewModel.reloadOrStop() },
                                             onBack = { viewModel.goBack() },
                                             onForward = { viewModel.goForward() },
-                                            onHome = { viewModel.goHome() },
+                                            onExtensionActionClick = {
+                                                if (extensions.size == 1) {
+                                                    val ext = extensions.first()
+                                                    val hasPopup = !ext.popupPath.isNullOrBlank()
+                                                    val hasOptions = !ext.optionsPath.isNullOrBlank()
+                                                    if (ext.enabled && (hasPopup || hasOptions)) {
+                                                        activeExtensionPopup = ext to !hasPopup
+                                                    } else {
+                                                        showExtensionPickerSheet = true
+                                                    }
+                                                } else if (extensions.size > 1) {
+                                                    showExtensionPickerSheet = true
+                                                }
+                                            },
                                             onSelectTab = { viewModel.selectTab(it) },
                                             onCloseTab = { viewModel.closeTab(it) },
                                             onMoveTab = viewModel::moveTab,
@@ -1585,7 +1637,6 @@ fun AABrowseApp(
                                 onSetSingleLineToolbar = viewModel::setSingleLineToolbar,
                                 onSetShowNavBack = viewModel::setShowNavBack,
                                 onSetShowNavForward = viewModel::setShowNavForward,
-                                onSetShowNavHome = viewModel::setShowNavHome,
                                 onSetShowNavDownload = viewModel::setShowNavDownload,
                                 onSetIconEffect = viewModel::setIconEffect,
                                 onSetSafeBrowsingEnabled = viewModel::setSafeBrowsingEnabled,
@@ -1757,7 +1808,6 @@ fun AABrowseApp(
                                 onSetSingleLineToolbar = viewModel::setSingleLineToolbar,
                                 onSetShowNavBack = viewModel::setShowNavBack,
                                 onSetShowNavForward = viewModel::setShowNavForward,
-                                onSetShowNavHome = viewModel::setShowNavHome,
                                 onSetShowNavDownload = viewModel::setShowNavDownload,
                                 onApplyPreset = viewModel::applyThemePreset,
                                 onResetDefaults = viewModel::resetThemeToDefaults,
@@ -1887,6 +1937,20 @@ fun AABrowseApp(
                 onOpenTab = { url -> viewModel.openUrlInNewTab(url, incognito = false) },
                 onSendMessageToActiveTab = viewModel::sendExtensionMessageToActiveTab,
                 onDismiss = { activeExtensionPopup = null }
+            )
+        }
+
+        if (showExtensionPickerSheet && extensions.isNotEmpty()) {
+            ExtensionQuickPickerSheet(
+                extensions = extensions,
+                onToggleExtension = viewModel::setExtensionEnabled,
+                onOpenPopup = { ext, openOptions ->
+                    activeExtensionPopup = ext to openOptions
+                },
+                onManageExtensions = {
+                    viewModel.navigateTo(BrowserDestination.EXTENSIONS)
+                },
+                onDismiss = { showExtensionPickerSheet = false }
             )
         }
 

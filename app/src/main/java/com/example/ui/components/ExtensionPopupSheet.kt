@@ -26,6 +26,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,6 +39,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.example.data.local.ExtensionEntity
 import com.example.extensions.ChromeExtensionEngine
 import com.example.extensions.ExtensionJsBridge
+import com.example.extensions.ExtensionRuntimeBus
 
 @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
 @OptIn(ExperimentalMaterial3Api::class)
@@ -67,8 +69,15 @@ fun ExtensionPopupSheet(
         ChromeExtensionEngine.buildChromePolyfillScript(
             ext = extension,
             bridgeToken = bridgeToken,
-            exposeOnWindow = true
+            exposeOnWindow = true,
+            runtimeContext = "popup"
         )
+    }
+
+    DisposableEffect(extension.id) {
+        onDispose {
+            ExtensionRuntimeBus.unregisterPopupWebView(extension.id)
+        }
     }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
@@ -148,6 +157,7 @@ fun ExtensionPopupSheet(
                             val bridge = ExtensionJsBridge(
                                 context = context.applicationContext,
                                 requiredToken = bridgeToken,
+                                runtimeContext = "popup",
                                 onOpenTab = { url -> post { onOpenTab(url); onDismiss() } },
                                 onSendMessageToTab = { extId, msgJson ->
                                     post { onSendMessageToActiveTab(extId, msgJson) }
@@ -155,6 +165,7 @@ fun ExtensionPopupSheet(
                                 activeTabProvider = { activeTabUrl to activeTabTitle }
                             )
                             addJavascriptInterface(bridge, "AABrowseExtBridge")
+                            ExtensionRuntimeBus.registerPopupWebView(extension.id, this)
 
                             webViewClient = object : WebViewClient() {
                                 override fun shouldInterceptRequest(
@@ -165,7 +176,8 @@ fun ExtensionPopupSheet(
                                     return ChromeExtensionEngine.interceptExtensionAssetRequest(
                                         ext = extension,
                                         requestUrl = reqUrl,
-                                        bridgeToken = bridgeToken
+                                        bridgeToken = bridgeToken,
+                                        runtimeContext = "popup"
                                     ) ?: super.shouldInterceptRequest(view, request)
                                 }
 
@@ -228,6 +240,7 @@ fun ExtensionPopupSheet(
                         }
                     },
                     onRelease = { wv ->
+                        ExtensionRuntimeBus.unregisterPopupWebView(extension.id, wv)
                         com.example.browser.safeDestroyWebView(wv, rendererAlreadyGone = false)
                     }
                 )

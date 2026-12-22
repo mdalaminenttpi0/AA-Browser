@@ -62,10 +62,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlin.math.abs
 import kotlinx.coroutines.delay
 import com.example.adblock.AdBlockEngine
@@ -81,6 +83,7 @@ import com.example.data.prefs.BrowserSettings
 import com.example.extensions.ChromeExtensionEngine
 import com.example.extensions.ChromeExtensionManager
 import com.example.extensions.ExtensionJsBridge
+import com.example.extensions.ExtensionRuntimeBus
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -199,7 +202,9 @@ class WebViewPool {
     private val bypassedDirectLoads = ConcurrentHashMap<String, Pair<String, Long>>()
     private val recentInitialLoads = ConcurrentHashMap<String, Pair<String, Long>>()
     private val extBridgeTokens = ConcurrentHashMap<String, String>()
-    private val autoHttpsUpgrades = ConcurrentHashMap<String, String>()
+    private val autoHttpsUpgrades = ConcurrentHashMap<String, Pair<String, Long>>()
+    private val desktopRewriteCooldown = ConcurrentHashMap<String, Pair<String, Long>>()
+    private val lastVisitedHistoryUrl = ConcurrentHashMap<String, String>()
     private var lastBackgroundPlayApplied: Boolean? = null
     internal var isAppInBackground: Boolean = false
         private set
@@ -214,18 +219,59 @@ class WebViewPool {
 
     internal fun markAutoHttpsUpgrade(tabId: String, upgradedUrl: String) {
         if (upgradedUrl.isNotBlank()) {
-            autoHttpsUpgrades[tabId] = upgradedUrl
+            autoHttpsUpgrades[tabId] = upgradedUrl to System.currentTimeMillis()
         }
     }
 
+    internal fun wasRecentlyAutoUpgradedHost(tabId: String, url: String): Boolean {
+        val (upgraded, atMs) = autoHttpsUpgrades[tabId] ?: return false
+        if (System.currentTimeMillis() - atMs > 8000L) {
+            autoHttpsUpgrades.remove(tabId)
+            return false
+        }
+        val h1 = HiddenLinkGuard.extractHost(upgraded)?.lowercase()?.removePrefix("www.") ?: return false
+        val h2 = HiddenLinkGuard.extractHost(url)?.lowercase()?.removePrefix("www.") ?: return false
+        return h1 == h2
+    }
+
     internal fun consumeIfAutoHttpsUpgrade(tabId: String, failingUrl: String): String? {
-        val upgraded = autoHttpsUpgrades[tabId] ?: return null
+        val entry = autoHttpsUpgrades[tabId] ?: return null
+        val upgraded = entry.first
         return if (HiddenLinkGuard.urlsLooselyMatch(upgraded, failingUrl)) {
             autoHttpsUpgrades.remove(tabId)
             WebSecurityPolicy.downgradeHttpsToHttp(failingUrl)
         } else {
             null
         }
+    }
+
+    internal fun allowDesktopRewrite(tabId: String, rewrittenUrl: String): Boolean {
+        val now = System.currentTimeMillis()
+        val prev = desktopRewriteCooldown[tabId]
+        if (prev != null &&
+            (now - prev.second) in 0L..10_000L &&
+            HiddenLinkGuard.urlsLooselyMatch(prev.first, rewrittenUrl)
+        ) {
+            return false
+        }
+        desktopRewriteCooldown[tabId] = rewrittenUrl to now
+        return true
+    }
+
+    internal fun markVisitedHistoryUrl(tabId: String, url: String) {
+        val normalized = url.substringBefore('#')
+        if (normalized.isNotBlank()) {
+            lastVisitedHistoryUrl[tabId] = normalized
+        }
+    }
+
+    internal fun shouldInjectForVisitedHistory(tabId: String, url: String): Boolean {
+        val normalized = url.substringBefore('#')
+        if (normalized.isBlank()) return false
+        val prev = lastVisitedHistoryUrl[tabId]
+        if (prev == normalized) return false
+        lastVisitedHistoryUrl[tabId] = normalized
+        return true
     }
 
     internal fun markMediaTabActive(tabId: String) {
@@ -350,6 +396,9 @@ class WebViewPool {
         recentInitialLoads.remove(tabId)
         extBridgeTokens.remove(tabId)
         autoHttpsUpgrades.remove(tabId)
+        desktopRewriteCooldown.remove(tabId)
+        lastVisitedHistoryUrl.remove(tabId)
+        ExtensionRuntimeBus.unregisterTabWebView(tabId)
         views.remove(tabId)?.let { wv ->
             (wv.context.applicationContext as? com.example.AABrowseApplication)
                 ?.audioEffectManager
@@ -372,6 +421,9 @@ class WebViewPool {
         recentInitialLoads.clear()
         extBridgeTokens.clear()
         autoHttpsUpgrades.clear()
+        desktopRewriteCooldown.clear()
+        lastVisitedHistoryUrl.clear()
+        views.keys.forEach { ExtensionRuntimeBus.unregisterTabWebView(it) }
         lastBackgroundPlayApplied = null
         isAppInBackground = false
         val snapshot = views.values.toList()
@@ -394,6 +446,7 @@ class WebViewPool {
         val toEvict = views.keys.filter { it !in protectedIds }
         toEvict.forEach { candidateId ->
             val wv = views.remove(candidateId) ?: return@forEach
+            ExtensionRuntimeBus.unregisterTabWebView(candidateId)
             appliedConfigs.remove(candidateId)
             activeStateTrack.remove(candidateId)
             val bundle = Bundle()
@@ -664,6 +717,7 @@ class WebViewPool {
             val candidateId = lastUsedOrder.firstOrNull { it != keepTabId && views.containsKey(it) }
                 ?: break
             val wv = views.remove(candidateId) ?: break
+            ExtensionRuntimeBus.unregisterTabWebView(candidateId)
             appliedConfigs.remove(candidateId)
             activeStateTrack.remove(candidateId)
             val bundle = Bundle()
@@ -915,6 +969,7 @@ fun BrowserWebViewHost(
     isHostedActive: Boolean = true,
     modifier: Modifier = Modifier
 ) {
+    val appContext = LocalContext.current.applicationContext
     val latestSettings by rememberUpdatedState(settings)
     val latestAudioEffectConfig by rememberUpdatedState(audioEffectConfig)
     val latestCustomRules by rememberUpdatedState(customAdRules)
@@ -922,10 +977,15 @@ fun BrowserWebViewHost(
     val latestCosmeticRules by rememberUpdatedState(cosmeticRules)
     val latestUserscripts by rememberUpdatedState(userscripts)
     val latestExtensions by rememberUpdatedState(extensions)
+    val extensionRuntimeVersion by ExtensionRuntimeBus.runtimeVersion.collectAsStateWithLifecycle()
     val cachedExtDnrPatterns = remember(extensions) {
         ChromeExtensionManager.extractDnrBlockPatterns(extensions)
     }
     val latestExtDnrPatterns by rememberUpdatedState(cachedExtDnrPatterns)
+    val cachedExtDnrRules = remember(extensions, extensionRuntimeVersion) {
+        ChromeExtensionManager.extractDnrRules(appContext, extensions)
+    }
+    val latestExtDnrRules by rememberUpdatedState(cachedExtDnrRules)
     val latestDark by rememberUpdatedState(isDarkTheme)
     val latestTab by rememberUpdatedState(activeTab)
     val latestOnPullToRefresh by rememberUpdatedState(onPullToRefresh)
@@ -1062,10 +1122,12 @@ fun BrowserWebViewHost(
                         ),
                         "AABrowseBridge"
                     )
+                    ExtensionRuntimeBus.registerTabWebView(tab.id, wv)
                     wv.addJavascriptInterface(
                         ExtensionJsBridge(
                             context = container.context.applicationContext,
                             requiredToken = extBridgeToken,
+                            runtimeContext = "tab",
                             onOpenTab = { url -> wv.post { latestOnOpenUrlInNewTab(url) } },
                             onSendMessageToTab = { extId, msgJson ->
                                 wv.post {
@@ -1144,7 +1206,8 @@ fun BrowserWebViewHost(
                                 return ChromeExtensionEngine.interceptExtensionAssetRequest(
                                     ext = ext,
                                     requestUrl = reqUrl,
-                                    bridgeToken = pool.getExtensionBridgeToken(tab.id)
+                                    bridgeToken = pool.getExtensionBridgeToken(tab.id),
+                                    runtimeContext = "tab"
                                 )
                             }
 
@@ -1187,7 +1250,8 @@ fun BrowserWebViewHost(
                                     adBlockEnabled = currentSettings.adBlockEnabled,
                                     allowlistedHosts = allowlisted,
                                     customRules = latestCustomRules,
-                                    extraBlockedPatterns = latestExtDnrPatterns
+                                    extraBlockedPatterns = latestExtDnrPatterns,
+                                    extraDnrRules = latestExtDnrRules
                                 )
                                 if (blockReason != null) {
                                     val reqHost = request.url?.host ?: reqUrl
@@ -1264,17 +1328,26 @@ fun BrowserWebViewHost(
                             }
 
                             if (request.isForMainFrame) {
-                                if (scheme == "http" && latestSettings.httpsFirstEnabled && !isBypassed) {
-                                    val upgraded = WebSecurityPolicy.computeHttpsUpgradeUrl(
-                                        rawUrl = targetStr,
-                                        httpsFirstEnabled = true,
-                                        httpFallbackHosts = WebSecurityPolicy.getHttpFallbackHostsSnapshot()
-                                    )
-                                    if (upgraded != null) {
-                                        pool.markDirectLoadUrl(tab.id, upgraded)
-                                        pool.markAutoHttpsUpgrade(tab.id, upgraded)
-                                        view?.loadUrl(upgraded)
-                                        return true
+                                if (scheme == "http") {
+                                    val wasJustAutoUpgraded = pool.wasRecentlyAutoUpgradedHost(tab.id, targetStr)
+                                    if (request.isRedirect ||
+                                        (wasJustAutoUpgraded && currentPageUrl.startsWith("https://", ignoreCase = true))
+                                    ) {
+                                        if (wasJustAutoUpgraded) {
+                                            WebSecurityPolicy.allowHttpFallbackForUrl(targetStr)
+                                        }
+                                    } else if (latestSettings.httpsFirstEnabled && !isBypassed) {
+                                        val upgraded = WebSecurityPolicy.computeHttpsUpgradeUrl(
+                                            rawUrl = targetStr,
+                                            httpsFirstEnabled = true,
+                                            httpFallbackHosts = WebSecurityPolicy.getHttpFallbackHostsSnapshot()
+                                        )
+                                        if (upgraded != null) {
+                                            pool.markDirectLoadUrl(tab.id, upgraded)
+                                            pool.markAutoHttpsUpgrade(tab.id, upgraded)
+                                            view?.loadUrl(upgraded)
+                                            return true
+                                        }
                                     }
                                 }
 
@@ -1306,7 +1379,7 @@ fun BrowserWebViewHost(
                                     val desktopActive = override?.desktopMode ?: latestTab.isDesktopMode
                                     if (desktopActive) {
                                         val rewritten = rewriteUrlForDesktopMode(targetStr, desktopMode = true)
-                                        if (rewritten != targetStr) {
+                                        if (rewritten != targetStr && pool.allowDesktopRewrite(tab.id, rewritten)) {
                                             pool.markDirectLoadUrl(tab.id, rewritten)
                                             view?.loadUrl(rewritten)
                                             return true
@@ -1491,6 +1564,7 @@ fun BrowserWebViewHost(
                                 view?.evaluateJavascript(BijoyUnicodeConverter.BIJOY_WEB_DOM_CONVERTER_JS, null)
                             }
 
+                            pool.markVisitedHistoryUrl(tab.id, safeUrl)
                             onPageFinished(
                                 tab.id,
                                 safeUrl,
@@ -1516,7 +1590,8 @@ fun BrowserWebViewHost(
                             )
                             if (!isReload &&
                                 !isCloudflareVerificationUrl(safeUrl) &&
-                                !WebSecurityPolicy.isGoogleAuthUrl(safeUrl)
+                                !WebSecurityPolicy.isGoogleAuthUrl(safeUrl) &&
+                                pool.shouldInjectForVisitedHistory(tab.id, safeUrl)
                             ) {
                                 if (ChromeExtensionManager.isChromeWebStoreUrl(safeUrl)) {
                                     view?.evaluateJavascript(CHROME_WEB_STORE_HELPER_JS, null)
@@ -2457,6 +2532,9 @@ fun executeWebViewCommand(
                 "window.__aaExtDispatchMessage && window.__aaExtDispatchMessage($extIdEsc, $msgEsc);",
                 null
             )
+        }
+        is WebViewCommand.EvaluateExtensionJs -> {
+            pool.get(cmd.tabId)?.evaluateJavascript(cmd.jsCode, null)
         }
         is WebViewCommand.ApplyDesktopModeAndReload -> {
             pool.get(cmd.tabId)?.let { wv ->
