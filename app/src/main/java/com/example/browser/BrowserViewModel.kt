@@ -310,6 +310,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 repository.seedDefaultSpeedDialsIfEmpty()
                 prefsRepo.setSpeedDialSeeded(true)
             }
+            if (!prefsRepo.isAccountWeatherFoldersSeededOnce()) {
+                repository.ensureSeededFoldersByTitle(setOf("Account", "Weather"))
+                prefsRepo.markAccountWeatherFoldersSeeded()
+            }
         }
     }
 

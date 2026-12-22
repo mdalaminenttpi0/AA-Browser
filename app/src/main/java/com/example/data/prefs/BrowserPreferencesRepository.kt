@@ -20,6 +20,7 @@ import com.example.audio.EqDspEngine
 import com.example.audio.ReverbRoom
 import com.example.audio.clampEffectUnit
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 private val Context.browserDataStore: DataStore<Preferences> by preferencesDataStore(name = "aa_browse_prefs")
@@ -182,6 +183,7 @@ class BrowserPreferencesRepository(private val context: Context) {
         val TOTAL_ADS_BLOCKED = longPreferencesKey("total_ads_blocked")
         val ALLOWLISTED_HOSTS = stringSetPreferencesKey("allowlisted_hosts")
         val SPEED_DIAL_SEEDED = booleanPreferencesKey("speed_dial_seeded")
+        val SPEED_DIAL_ACCOUNT_WEATHER_SEEDED = booleanPreferencesKey("speed_dial_account_weather_seeded")
         val SAFE_BROWSING_ENABLED = booleanPreferencesKey("safe_browsing_enabled")
         val HTTPS_FIRST_ENABLED = booleanPreferencesKey("https_first_enabled")
         val STRICT_MIXED_CONTENT = booleanPreferencesKey("strict_mixed_content")
@@ -556,6 +558,14 @@ class BrowserPreferencesRepository(private val context: Context) {
 
     suspend fun setSpeedDialSeeded(seeded: Boolean) {
         context.browserDataStore.edit { it[Keys.SPEED_DIAL_SEEDED] = seeded }
+    }
+
+    suspend fun isAccountWeatherFoldersSeededOnce(): Boolean {
+        return context.browserDataStore.data.first()[Keys.SPEED_DIAL_ACCOUNT_WEATHER_SEEDED] == true
+    }
+
+    suspend fun markAccountWeatherFoldersSeeded() {
+        context.browserDataStore.edit { it[Keys.SPEED_DIAL_ACCOUNT_WEATHER_SEEDED] = true }
     }
 
     suspend fun updateAudioEffectConfig(transform: (AudioEffectConfig) -> AudioEffectConfig) {

@@ -113,6 +113,52 @@ data class SpeedDialSeedFolder(
 
 val DEFAULT_SPEED_DIAL_FOLDERS = listOf(
     SpeedDialSeedFolder(
+        title = "Account",
+        items = listOf(
+            SpeedDialItem("Gmail", "https://mail.google.com", "Email", "G", 0xFFEA4335),
+            SpeedDialItem("Mail.com", "https://mail.com/", "Email", "M", 0xFF005596),
+            SpeedDialItem("WhatsApp", "https://web.whatsapp.com", "Messaging", "W", 0xFF25D366),
+            SpeedDialItem("Facebook", "https://www.facebook.com", "Social", "F", 0xFF1877F2),
+            SpeedDialItem("Seedr", "https://www.seedr.cc/files", "Cloud Seed", "S", 0xFF2DBE60),
+            SpeedDialItem("pCloud", "https://my.pcloud.com", "Cloud Drive", "P", 0xFF17B5C8),
+            SpeedDialItem("Dropbox", "https://www.dropbox.com", "Cloud Drive", "D", 0xFF0061FF),
+            SpeedDialItem("MultCloud", "https://www.multcloud.com", "Multi Cloud", "M", 0xFF2563EB),
+            SpeedDialItem("MEGA", "https://mega.nz", "Cloud Storage", "M", 0xFFD9272E),
+            SpeedDialItem("WPS 365", "https://www.wps.com", "Office Cloud", "W", 0xFFFF5A36),
+            SpeedDialItem("Instagram", "https://www.instagram.com", "Photos & Reels", "I", 0xFFE4405F),
+            SpeedDialItem("X", "https://x.com", "Social Feed", "X", 0xFF111827),
+            SpeedDialItem("e-Railway", "https://eticket.railway.gov.bd", "BD Rail Ticket", "R", 0xFF006A4E),
+            SpeedDialItem("Quora BN", "https://bn.quora.com", "Bangla Q&A", "Q", 0xFFB92B27),
+            SpeedDialItem("Telegram", "https://web.telegram.org", "Messaging", "T", 0xFF229ED9),
+            SpeedDialItem("LinkedIn", "https://www.linkedin.com", "Network", "L", 0xFF0A66C2),
+            SpeedDialItem("PayPal", "https://www.paypal.com", "Payments", "P", 0xFF003087),
+            SpeedDialItem(
+                "Xiaomi",
+                "https://account.xiaomi.com/fe/service/account/profile?cUserId=ZQXXFs-uO2-aPmYr2sRZmyGd_hA&userId=6844467745&_locale=en_US",
+                "Mi Account",
+                "X",
+                0xFFFF6900
+            ),
+            SpeedDialItem("Google Drive", "https://drive.google.com", "Cloud Files", "D", 0xFF0F9D58),
+            SpeedDialItem("Proton Mail", "https://mail.proton.me", "Private Mail", "P", 0xFF6D4AFF),
+            SpeedDialItem("OneDrive", "https://onedrive.live.com", "Cloud Drive", "O", 0xFF0078D4),
+            SpeedDialItem("Reddit", "https://www.reddit.com", "Communities", "R", 0xFFFF4500)
+        )
+    ),
+    SpeedDialSeedFolder(
+        title = "Weather",
+        items = listOf(
+            SpeedDialItem("Earthquake", "https://earthquakelist.org/bangladesh/", "BD Quakes", "E", 0xFFDC2626),
+            SpeedDialItem("Yr.no", "https://www.yr.no", "Forecast", "Y", 0xFF0284C7),
+            SpeedDialItem("MET", "https://met.gt.tc/", "Weather Portal", "M", 0xFF0D9488),
+            SpeedDialItem("BMD", "https://www.bmd.gov.bd", "BD Met Dept", "B", 0xFF047857),
+            SpeedDialItem("Windy", "https://www.windy.com", "Wind & Radar", "W", 0xFFEA580C),
+            SpeedDialItem("Zoom Earth", "https://zoom.earth", "Live Storm", "Z", 0xFF1D4ED8),
+            SpeedDialItem("AccuWeather", "https://www.accuweather.com", "Local Weather", "A", 0xFFF97316),
+            SpeedDialItem("Weather", "https://weather.com", "Global Forecast", "W", 0xFF1E3A8A)
+        )
+    ),
+    SpeedDialSeedFolder(
         title = "Media",
         items = listOf(
             SpeedDialItem("YouTube", "https://www.youtube.com", "Videos", "Y", 0xFFFF0000),

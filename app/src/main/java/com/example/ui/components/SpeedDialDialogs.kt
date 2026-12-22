@@ -15,11 +15,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
@@ -27,6 +29,7 @@ import androidx.compose.material.icons.automirrored.rounded.Article
 import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
@@ -34,9 +37,12 @@ import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Mail
 import androidx.compose.material.icons.rounded.Map
+import androidx.compose.material.icons.rounded.Payments
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Train
 import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -97,9 +103,18 @@ fun resolveDialGlyph(url: String): ImageVector? {
         "youtube.com" in lower || "youtu.be" in lower -> Icons.Rounded.PlayArrow
         "github.com" in lower || "codepen.io" in lower -> Icons.Rounded.Code
         "translate.google" in lower -> Icons.Rounded.Translate
-        "whatsapp.com" in lower -> Icons.AutoMirrored.Rounded.Chat
+        "whatsapp.com" in lower || "telegram.org" in lower -> Icons.AutoMirrored.Rounded.Chat
         "openstreetmap.org" in lower || "maps.google" in lower -> Icons.Rounded.Map
-        "mail.google" in lower || "proton.me" in lower -> Icons.Rounded.Mail
+        "mail.google" in lower || "proton.me" in lower || "mail.com" in lower -> Icons.Rounded.Mail
+        "dropbox.com" in lower || "pcloud.com" in lower || "mega.nz" in lower ||
+            "seedr.cc" in lower || "multcloud.com" in lower || "drive.google" in lower ||
+            "onedrive.live" in lower -> Icons.Rounded.Cloud
+        "railway.gov.bd" in lower -> Icons.Rounded.Train
+        "paypal.com" in lower -> Icons.Rounded.Payments
+        "yr.no" in lower || "met.gt.tc" in lower || "windy.com" in lower ||
+            "accuweather.com" in lower || "weather.com" in lower || "bmd.gov.bd" in lower ||
+            "zoom.earth" in lower -> Icons.Rounded.WbSunny
+        "earthquakelist.org" in lower -> Icons.Rounded.Public
         "chromewebstore" in lower -> Icons.Rounded.Extension
         "bbc.com" in lower || "news." in lower -> Icons.AutoMirrored.Rounded.Article
         else -> null
@@ -275,7 +290,13 @@ fun FolderContentsDialog(
                 }
 
                 val rows = (children + listOf<ShortcutEntity?>(null)).chunked(4)
-                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
                     rows.forEach { rowItems ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),

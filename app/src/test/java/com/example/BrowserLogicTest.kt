@@ -1932,4 +1932,41 @@ class BrowserLogicTest {
         assertFalse(pool.shouldInjectForVisitedHistory("t1", "https://trickbd.com/post#bottom"))
         assertTrue(pool.shouldInjectForVisitedHistory("t1", "https://trickbd.com/next"))
     }
+
+    @Test
+    fun speedDial_accountAndWeatherFoldersContainRequestedUrls() {
+        val account = com.example.browser.DEFAULT_SPEED_DIAL_FOLDERS.firstOrNull { it.title == "Account" }
+        val weather = com.example.browser.DEFAULT_SPEED_DIAL_FOLDERS.firstOrNull { it.title == "Weather" }
+        assertNotNull(account)
+        assertNotNull(weather)
+
+        val accountUrls = account!!.items.map { it.url }
+        assertTrue(accountUrls.contains("https://mail.google.com"))
+        assertTrue(accountUrls.contains("https://mail.com/"))
+        assertTrue(accountUrls.contains("https://web.whatsapp.com"))
+        assertTrue(accountUrls.contains("https://www.facebook.com"))
+        assertTrue(accountUrls.contains("https://www.seedr.cc/files"))
+        assertTrue(accountUrls.contains("https://my.pcloud.com"))
+        assertTrue(accountUrls.contains("https://www.dropbox.com"))
+        assertTrue(accountUrls.contains("https://www.multcloud.com"))
+        assertTrue(accountUrls.contains("https://mega.nz"))
+        assertTrue(accountUrls.contains("https://www.wps.com"))
+        assertTrue(accountUrls.contains("https://www.instagram.com"))
+        assertTrue(accountUrls.contains("https://x.com"))
+        assertTrue(accountUrls.contains("https://eticket.railway.gov.bd"))
+        assertTrue(accountUrls.contains("https://bn.quora.com"))
+        assertTrue(accountUrls.contains("https://web.telegram.org"))
+        assertTrue(accountUrls.contains("https://www.linkedin.com"))
+        assertTrue(accountUrls.contains("https://www.paypal.com"))
+        assertTrue(
+            accountUrls.contains(
+                "https://account.xiaomi.com/fe/service/account/profile?cUserId=ZQXXFs-uO2-aPmYr2sRZmyGd_hA&userId=6844467745&_locale=en_US"
+            )
+        )
+
+        val weatherUrls = weather!!.items.map { it.url }
+        assertTrue(weatherUrls.contains("https://earthquakelist.org/bangladesh/"))
+        assertTrue(weatherUrls.contains("https://www.yr.no"))
+        assertTrue(weatherUrls.contains("https://met.gt.tc/"))
+    }
 }

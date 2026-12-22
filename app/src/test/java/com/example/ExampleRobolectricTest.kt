@@ -209,4 +209,67 @@ class ExampleRobolectricTest {
       tempDir.deleteRecursively()
     }
   }
+
+  @Test
+  fun `speed dial folder migration adds Account and Weather idempotently for existing users`() = kotlinx.coroutines.runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val db = androidx.room.Room.inMemoryDatabaseBuilder(context, com.example.data.local.BrowserDatabase::class.java)
+      .allowMainThreadQueries()
+      .build()
+    try {
+      val repo = com.example.data.BrowserRepository(
+        tabDao = db.tabDao(),
+        bookmarkDao = db.bookmarkDao(),
+        historyDao = db.historyDao(),
+        downloadDao = db.downloadDao(),
+        shortcutDao = db.shortcutDao(),
+        savedPageDao = db.savedPageDao(),
+        userscriptDao = db.userscriptDao(),
+        savedCredentialDao = db.savedCredentialDao(),
+        customAdRuleDao = db.customAdRuleDao(),
+        siteSettingDao = db.siteSettingDao(),
+        cosmeticRuleDao = db.cosmeticRuleDao(),
+        extensionDao = db.extensionDao()
+      )
+      // Simulate existing install with Media folder + custom shortcut
+      val mediaId = db.shortcutDao().insert(
+        com.example.data.local.ShortcutEntity(title = "Media", url = "", isFolder = true, sortOrder = 0)
+      )
+      db.shortcutDao().insert(
+        com.example.data.local.ShortcutEntity(
+          title = "Custom Site",
+          url = "https://custom.example.com",
+          isFolder = false,
+          parentFolderId = null,
+          sortOrder = 1
+        )
+      )
+
+      repo.ensureSeededFoldersByTitle(setOf("Account", "Weather"))
+      repo.ensureSeededFoldersByTitle(setOf("Account", "Weather"))
+
+      val all = db.shortcutDao().getAllOnce()
+      val rootFolders = all.filter { it.parentFolderId == null && it.isFolder }
+      assertEquals(3, rootFolders.size)
+      assertTrue(rootFolders.any { it.title == "Media" && it.id == mediaId })
+
+      val accountFolder = rootFolders.first { it.title == "Account" }
+      val weatherFolder = rootFolders.first { it.title == "Weather" }
+      val accountChildren = all.filter { it.parentFolderId == accountFolder.id }
+      val weatherChildren = all.filter { it.parentFolderId == weatherFolder.id }
+
+      assertTrue(accountChildren.size >= 18)
+      assertTrue(accountChildren.any { it.url == "https://www.seedr.cc/files" })
+      assertTrue(accountChildren.any { it.url == "https://mail.com/" })
+      assertTrue(weatherChildren.size >= 3)
+      assertTrue(weatherChildren.any { it.url == "https://earthquakelist.org/bangladesh/" })
+      assertTrue(weatherChildren.any { it.url == "https://met.gt.tc/" })
+
+      // Custom site preserved after folders
+      val custom = all.first { it.url == "https://custom.example.com" }
+      assertTrue(custom.sortOrder > weatherFolder.sortOrder)
+    } finally {
+      db.close()
+    }
+  }
 }

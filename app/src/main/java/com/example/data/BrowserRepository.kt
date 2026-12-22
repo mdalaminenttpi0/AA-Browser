@@ -182,6 +182,77 @@ class BrowserRepository(
         insertDefaultSpeedDials()
     }
 
+    suspend fun ensureSeededFoldersByTitle(targetTitles: Set<String>) {
+        if (targetTitles.isEmpty()) return
+        val normalizedTargets = targetTitles.map { it.trim().lowercase() }.toSet()
+        val seeds = com.example.browser.DEFAULT_SPEED_DIAL_FOLDERS.filter {
+            it.title.trim().lowercase() in normalizedTargets
+        }
+        if (seeds.isEmpty()) return
+
+        val allExisting = shortcutDao.getAllOnce()
+        val existingRootFolders = allExisting.filter { it.parentFolderId == null && it.isFolder }
+        val existingRootSites = allExisting.filter { it.parentFolderId == null && !it.isFolder }
+
+        val foldersToCreate = seeds.filter { seed ->
+            existingRootFolders.none { it.title.trim().equals(seed.title.trim(), ignoreCase = true) }
+        }
+
+        val updatedRootItems = mutableListOf<ShortcutEntity>()
+        var rootOrder = 0
+        existingRootFolders.forEach { folder ->
+            if (folder.sortOrder != rootOrder) updatedRootItems.add(folder.copy(sortOrder = rootOrder))
+            rootOrder++
+        }
+
+        val createdFolderIds = mutableMapOf<String, Long>()
+        foldersToCreate.forEach { seed ->
+            val newId = shortcutDao.insert(
+                ShortcutEntity(
+                    title = seed.title,
+                    url = "",
+                    isFolder = true,
+                    parentFolderId = null,
+                    sortOrder = rootOrder++
+                )
+            )
+            createdFolderIds[seed.title.trim().lowercase()] = newId
+        }
+
+        existingRootSites.forEach { site ->
+            if (site.sortOrder != rootOrder) updatedRootItems.add(site.copy(sortOrder = rootOrder))
+            rootOrder++
+        }
+        if (updatedRootItems.isNotEmpty()) {
+            shortcutDao.updateAll(updatedRootItems)
+        }
+
+        seeds.forEach { seed ->
+            val key = seed.title.trim().lowercase()
+            val folderId = createdFolderIds[key]
+                ?: existingRootFolders.firstOrNull { it.title.trim().equals(seed.title.trim(), ignoreCase = true) }?.id
+                ?: return@forEach
+            val existingChildren = allExisting.filter { it.parentFolderId == folderId }
+            val existingUrls = existingChildren.map { it.url.trim().trimEnd('/').lowercase() }.toHashSet()
+            var nextChildOrder = (existingChildren.maxOfOrNull { it.sortOrder } ?: -1) + 1
+            seed.items.forEach { item ->
+                val normUrl = item.url.trim().trimEnd('/').lowercase()
+                if (existingUrls.add(normUrl)) {
+                    shortcutDao.insert(
+                        ShortcutEntity(
+                            title = item.title,
+                            url = item.url,
+                            isFolder = false,
+                            parentFolderId = folderId,
+                            colorArgb = item.colorArgb,
+                            sortOrder = nextChildOrder++
+                        )
+                    )
+                }
+            }
+        }
+    }
+
     private suspend fun insertDefaultSpeedDials() {
         var order = 0
         com.example.browser.DEFAULT_SPEED_DIAL_FOLDERS.forEach { folderSeed ->
