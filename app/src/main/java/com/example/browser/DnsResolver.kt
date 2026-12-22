@@ -51,19 +51,26 @@ object DnsResolver {
                 readTimeout = 5000
                 setRequestProperty("Accept", "application/dns-json")
             }
-            val code = conn.responseCode
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
-            conn.disconnect()
-            val latency = System.currentTimeMillis() - start
-            if (code !in 200..299) {
-                return@withContext DnsLookupResult(
-                    host = hostToQuery,
-                    resolvedIps = emptyList(),
-                    latencyMs = latency,
-                    blockedByDns = false,
-                    error = "HTTP $code from DNS endpoint"
-                )
+            val code: Int
+            val body: String
+            try {
+                code = conn.responseCode
+                val latency = System.currentTimeMillis() - start
+                if (code !in 200..299) {
+                    runCatching { conn.errorStream?.close() }
+                    return@withContext DnsLookupResult(
+                        host = hostToQuery,
+                        resolvedIps = emptyList(),
+                        latencyMs = latency,
+                        blockedByDns = false,
+                        error = "HTTP $code from DNS endpoint"
+                    )
+                }
+                body = conn.inputStream.bufferedReader().use { it.readText() }
+            } finally {
+                conn.disconnect()
             }
+            val latency = System.currentTimeMillis() - start
             val json = JSONObject(body)
             val answers = json.optJSONArray("Answer")
             val ips = mutableListOf<String>()

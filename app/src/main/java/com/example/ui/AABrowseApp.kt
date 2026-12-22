@@ -92,6 +92,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -704,7 +705,11 @@ fun AABrowseApp(
                         putExtra(Intent.EXTRA_SUBJECT, activeTab.title)
                         putExtra(Intent.EXTRA_TEXT, activeTab.url)
                     }
-                    context.startActivity(Intent.createChooser(shareIntent, activeTab.title))
+                    runCatching {
+                        context.startActivity(Intent.createChooser(shareIntent, activeTab.title))
+                    }.onFailure {
+                        viewModel.notifyMessage("Unable to share link")
+                    }
                 },
                 onShareLinkToBrowser = {
                     openUrlInExternalBrowser(
@@ -728,7 +733,10 @@ fun AABrowseApp(
                 onOpenSiteSettings = { viewModel.navigateTo(BrowserDestination.SITE_SETTINGS) },
                 onOpenUserscripts = { viewModel.navigateTo(BrowserDestination.USERSCRIPTS) },
                 onOpenExtensions = { viewModel.navigateTo(BrowserDestination.EXTENSIONS) },
-                onOpenExtensionPopup = { ext -> activeExtensionPopup = ext to false },
+                onOpenExtensionPopup = { ext ->
+                    val openOptions = ext.popupPath.isNullOrBlank() && !ext.optionsPath.isNullOrBlank()
+                    activeExtensionPopup = ext to openOptions
+                },
                 onOpenThemeStudio = { viewModel.navigateTo(BrowserDestination.THEME_STUDIO) },
                 onOpenSettings = { viewModel.navigateTo(BrowserDestination.SETTINGS) },
                 onOpenAbout = { showAboutDialog = true },
@@ -1930,15 +1938,17 @@ fun AABrowseApp(
         }
 
         activeExtensionPopup?.let { (ext, openOptions) ->
-            ExtensionPopupSheet(
-                extension = ext,
-                openOptions = openOptions,
-                activeTabUrl = activeTab.url,
-                activeTabTitle = activeTab.title,
-                onOpenTab = { url -> viewModel.openUrlInNewTab(url, incognito = false) },
-                onSendMessageToActiveTab = viewModel::sendExtensionMessageToActiveTab,
-                onDismiss = { activeExtensionPopup = null }
-            )
+            key(ext.id, openOptions) {
+                ExtensionPopupSheet(
+                    extension = ext,
+                    openOptions = openOptions,
+                    activeTabUrl = activeTab.url,
+                    activeTabTitle = activeTab.title,
+                    onOpenTab = { url -> viewModel.openUrlInNewTab(url, incognito = false) },
+                    onSendMessageToActiveTab = viewModel::sendExtensionMessageToActiveTab,
+                    onDismiss = { activeExtensionPopup = null }
+                )
+            }
         }
 
         if (showExtensionPickerSheet && extensions.isNotEmpty()) {

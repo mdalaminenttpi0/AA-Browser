@@ -234,9 +234,8 @@ class ExtensionJsBridge(
     @JavascriptInterface
     fun openTab(token: String, url: String) {
         if (!isAuthorized(token)) return
-        if (HiddenLinkGuard.isHttpOrHttps(url)) {
-            onOpenTab(url.trim())
-        }
+        val normalized = ChromeExtensionEngine.normalizeExtensionTabUrl(url) ?: return
+        onOpenTab(normalized)
     }
 
     @JavascriptInterface
@@ -412,6 +411,19 @@ object ChromeExtensionEngine {
 
     fun extensionVirtualBaseUrl(extId: String): String =
         "https://${extensionVirtualHost(extId)}/"
+
+    fun normalizeExtensionTabUrl(rawUrl: String): String? {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isBlank()) return null
+        if (trimmed.startsWith("chrome-extension://", ignoreCase = true)) {
+            val parts = parseUrlParts(trimmed) ?: return null
+            val extId = parts.host.takeIf { it.isNotBlank() } ?: return null
+            val rel = parts.path.trimStart('/')
+            val query = parts.query?.takeIf { it.isNotBlank() }?.let { "?$it" }.orEmpty()
+            return extensionVirtualBaseUrl(extId) + rel + query
+        }
+        return trimmed.takeIf { HiddenLinkGuard.isHttpOrHttps(it) }
+    }
 
     fun parseContentScripts(json: String): List<ExtContentScript> {
         return runCatching {
@@ -622,7 +634,7 @@ object ChromeExtensionEngine {
                             try {
                                 if (window.AABrowseExtBridge && bridgeToken && items) {
                                     window.AABrowseExtBridge.setStorage(bridgeToken, extId, JSON.stringify(items));
-                                    if (runtimeContext !== 'tab') {
+                                    if (runtimeCtx !== 'tab') {
                                         var changes = {};
                                         Object.keys(items).forEach(function(k) {
                                             changes[k] = { newValue: items[k] };
@@ -694,6 +706,7 @@ object ChromeExtensionEngine {
                                 if (responded) return;
                                 responded = true;
                                 delete pendingReplies[reqId];
+                                if (window.__aaExtPendingReplies) delete window.__aaExtPendingReplies[reqId];
                                 if (typeof cb === 'function') {
                                     try { cb(resp); } catch (e) {}
                                 } else if (promiseResolve) {
@@ -701,6 +714,8 @@ object ChromeExtensionEngine {
                                 }
                             }
                             pendingReplies[reqId] = finishWith;
+                            window.__aaExtPendingReplies = window.__aaExtPendingReplies || {};
+                            window.__aaExtPendingReplies[reqId] = finishWith;
 
                             msgListeners.forEach(function(fn) {
                                 try {
@@ -817,6 +832,7 @@ object ChromeExtensionEngine {
                                 if (responded) return;
                                 responded = true;
                                 delete pendingReplies[reqId];
+                                if (window.__aaExtPendingReplies) delete window.__aaExtPendingReplies[reqId];
                                 if (typeof cb === 'function') {
                                     try { cb(resp); } catch (e) {}
                                 } else if (promiseResolve) {
@@ -824,6 +840,8 @@ object ChromeExtensionEngine {
                                 }
                             }
                             pendingReplies[reqId] = finishWith;
+                            window.__aaExtPendingReplies = window.__aaExtPendingReplies || {};
+                            window.__aaExtPendingReplies[reqId] = finishWith;
                             try {
                                 if (window.AABrowseExtBridge && bridgeToken) {
                                     if (window.AABrowseExtBridge.sendTabMessage) {
@@ -1120,23 +1138,23 @@ object ChromeExtensionEngine {
                     } catch (e) {}
                 });
 
-                window.__aaExtDispatchMessage = function(targetId, msgJson) {
+                window.__aaExtDispatchMessage = window.__aaExtDispatchMessage || function(targetId, msgJson) {
                     var list = window.__aaExtMsgDispatchers && window.__aaExtMsgDispatchers[targetId];
                     if (Array.isArray(list)) {
                         list.forEach(function(fn) { try { fn(msgJson, '', ''); } catch(e) {} });
                     }
                 };
 
-                window.__aaExtOnExternalMessage = function(targetId, msgJson, requestId, sourceCtx) {
-                    if (targetId !== extId) return;
+                window.__aaExtOnExternalMessage = window.__aaExtOnExternalMessage || function(targetId, msgJson, requestId, sourceCtx) {
                     var list = window.__aaExtMsgDispatchers && window.__aaExtMsgDispatchers[targetId];
                     if (Array.isArray(list)) {
                         list.forEach(function(fn) { try { fn(msgJson, requestId, sourceCtx); } catch(e) {} });
                     }
                 };
 
-                window.__aaExtResolveMessage = function(requestId, replyJson) {
-                    var resolver = pendingReplies[requestId];
+                window.__aaExtPendingReplies = window.__aaExtPendingReplies || {};
+                window.__aaExtResolveMessage = window.__aaExtResolveMessage || function(requestId, replyJson) {
+                    var resolver = window.__aaExtPendingReplies && window.__aaExtPendingReplies[requestId];
                     if (typeof resolver === 'function') {
                         var parsedReply = undefined;
                         try { parsedReply = JSON.parse(replyJson); } catch (e) {}
@@ -1144,14 +1162,22 @@ object ChromeExtensionEngine {
                     }
                 };
 
-                window.__aaExtDispatchStorageChanged = window.__aaExtDispatchStorageChanged || function(targetId, changesJson, areaName) {
-                    if (targetId !== extId) return;
+                window.__aaExtStorageDispatchers = window.__aaExtStorageDispatchers || {};
+                window.__aaExtStorageDispatchers[extId] = window.__aaExtStorageDispatchers[extId] || [];
+                window.__aaExtStorageDispatchers[extId].push(function(changesJson, areaName) {
                     try {
                         var parsedChanges = JSON.parse(changesJson || '{}');
                         storageListeners.forEach(function(fn) {
                             try { fn(parsedChanges, areaName || 'local'); } catch (e) {}
                         });
                     } catch (e) {}
+                });
+
+                window.__aaExtDispatchStorageChanged = window.__aaExtDispatchStorageChanged || function(targetId, changesJson, areaName) {
+                    var list = window.__aaExtStorageDispatchers && window.__aaExtStorageDispatchers[targetId];
+                    if (Array.isArray(list)) {
+                        list.forEach(function(fn) { try { fn(changesJson, areaName); } catch (e) {} });
+                    }
                 };
 
                 window.__aaExtTriggerLifecycle = function() {

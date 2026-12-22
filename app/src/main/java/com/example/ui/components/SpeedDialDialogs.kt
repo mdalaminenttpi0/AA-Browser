@@ -52,6 +52,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -474,6 +475,7 @@ fun AddOrEditSpeedDialDialog(
                             val selected = selectedColorArgb == argb
                             Box(
                                 modifier = Modifier
+                                    .minimumInteractiveComponentSize()
                                     .size(34.dp)
                                     .threeDSphere(baseColor = Color(argb), isDark = LocalBrowserColors.current.isDark)
                                     .clip(CircleShape)

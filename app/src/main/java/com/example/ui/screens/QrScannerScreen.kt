@@ -278,8 +278,14 @@ private fun CameraQrPreview(
         )
     }
 
+    var disposed by remember { mutableStateOf(false) }
+    var boundProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+
     DisposableEffect(Unit) {
         onDispose {
+            disposed = true
+            runCatching { boundProvider?.unbindAll() }
+            boundProvider = null
             cameraExecutor.shutdown()
             barcodeScanner.close()
         }
@@ -296,6 +302,11 @@ private fun CameraQrPreview(
                 {
                     runCatching {
                         val cameraProvider = cameraProviderFuture.get()
+                        if (disposed) {
+                            runCatching { cameraProvider.unbindAll() }
+                            return@runCatching
+                        }
+                        boundProvider = cameraProvider
                         val preview = Preview.Builder().build().also {
                             it.surfaceProvider = previewView.surfaceProvider
                         }
@@ -313,6 +324,10 @@ private fun CameraQrPreview(
                             .build()
                             .also { imageAnalysis ->
                                 imageAnalysis.setAnalyzer(cameraExecutor) { imageProxy ->
+                                    if (disposed) {
+                                        imageProxy.close()
+                                        return@setAnalyzer
+                                    }
                                     val mediaImage = imageProxy.image
                                     if (mediaImage != null) {
                                         val input = InputImage.fromMediaImage(
@@ -322,7 +337,7 @@ private fun CameraQrPreview(
                                         barcodeScanner.process(input)
                                             .addOnSuccessListener { barcodes ->
                                                 val raw = barcodes.firstOrNull { !it.rawValue.isNullOrBlank() }?.rawValue
-                                                if (raw != null) {
+                                                if (raw != null && !disposed) {
                                                     previewView.post { onCodeDetected(raw) }
                                                 }
                                             }
@@ -343,7 +358,9 @@ private fun CameraQrPreview(
                         )
                         onCameraBound(camera)
                     }.onFailure {
-                        onCameraError("Camera unavailable on this device — use Scan from Image")
+                        if (!disposed) {
+                            onCameraError("Camera unavailable on this device — use Scan from Image")
+                        }
                     }
                 },
                 ContextCompat.getMainExecutor(context)

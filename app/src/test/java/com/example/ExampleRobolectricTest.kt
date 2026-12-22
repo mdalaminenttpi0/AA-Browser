@@ -272,4 +272,52 @@ class ExampleRobolectricTest {
       db.close()
     }
   }
+
+  @Test
+  fun `extension tab url normalizer handles chrome-extension scheme and blocks unsafe schemes`() {
+    val extId = "abcdefghijklmnopabcdefghijklmnop"
+    assertEquals(
+      "https://ext-$extId.aabrowse.local/options.html?tab=general",
+      com.example.extensions.ChromeExtensionEngine.normalizeExtensionTabUrl(
+        "chrome-extension://$extId/options.html?tab=general"
+      )
+    )
+    assertEquals(
+      "https://example.com/docs",
+      com.example.extensions.ChromeExtensionEngine.normalizeExtensionTabUrl("  https://example.com/docs  ")
+    )
+    org.junit.Assert.assertNull(
+      com.example.extensions.ChromeExtensionEngine.normalizeExtensionTabUrl("javascript:alert(1)")
+    )
+    org.junit.Assert.assertNull(
+      com.example.extensions.ChromeExtensionEngine.normalizeExtensionTabUrl("file:///etc/passwd")
+    )
+  }
+
+  @Test
+  fun `extension polyfill isolates multi-extension dispatchers and avoids runtimeContext typo`() {
+    val extDir = java.nio.file.Files.createTempDirectory("aa_ext_polyfill_fix").toFile()
+    try {
+      java.io.File(extDir, "manifest.json").writeText("""{"name":"PolyExt","version":"1.0","manifest_version":3}""")
+      val ext = com.example.data.local.ExtensionEntity(
+        id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        name = "PolyExt",
+        version = "1.0",
+        installDir = extDir.absolutePath
+      )
+      val script = com.example.extensions.ChromeExtensionEngine.buildChromePolyfillScript(
+        ext = ext,
+        bridgeToken = "tok",
+        exposeOnWindow = false,
+        runtimeContext = "tab"
+      )
+      org.junit.Assert.assertFalse(script.contains("runtimeContext !== 'tab'"))
+      assertTrue(script.contains("runtimeCtx !== 'tab'"))
+      assertTrue(script.contains("window.__aaExtPendingReplies"))
+      assertTrue(script.contains("window.__aaExtStorageDispatchers[extId]"))
+      assertTrue(script.contains("window.__aaExtOnExternalMessage = window.__aaExtOnExternalMessage ||"))
+    } finally {
+      extDir.deleteRecursively()
+    }
+  }
 }

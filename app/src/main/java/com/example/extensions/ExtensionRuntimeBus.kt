@@ -542,7 +542,6 @@ object ExtensionRuntimeBus {
             val updated = current + addedRules
             dynamicDnrRulesByExt[extId] = updated
 
-            val outJson = JSONArray()
             // Re-serialize compact JSON array so rules persist cleanly
             val originalSaved = context.getSharedPreferences("aa_ext_runtime_meta", Context.MODE_PRIVATE)
                 .getString("dnr_dyn_$extId", null)
@@ -567,7 +566,6 @@ object ExtensionRuntimeBus {
                 .edit()
                 .putString("dnr_dyn_$extId", mergedRaw.toString())
                 .apply()
-            outJson.length()
             bumpVersion()
         }
     }
