@@ -1388,6 +1388,7 @@ fun BrowserWebViewHost(
                             val useOkHttpDohFallback = !DohTunnelProxy.isProxyOverrideActive() && !inLoopCompat
                             if (request.isForMainFrame) {
                                 if (useOkHttpDohFallback &&
+                                    !isCloudflareVerificationUrl(reqUrl) &&
                                     DohHttpTransport.shouldInterceptWithDoh(
                                         dnsProvider = currentSettings.dnsProvider,
                                         host = request.url?.host,
@@ -1663,7 +1664,7 @@ fun BrowserWebViewHost(
                                     pageHost == it || pageHost.endsWith(".$it")
                                 })
 
-                            if (isGoogleAuthPage || (pageHost != null && (pageHost == "google.com" || pageHost.endsWith(".google.com") || pageHost == "youtube.com" || pageHost.endsWith(".youtube.com")))) {
+                            if (isCloudflarePage || isGoogleAuthPage || (pageHost != null && (pageHost == "google.com" || pageHost.endsWith(".google.com") || pageHost == "youtube.com" || pageHost.endsWith(".youtube.com")))) {
                                 runCatching { CookieManager.getInstance().flush() }
                             }
 
@@ -2820,15 +2821,8 @@ internal data class BrowserUserAgents(
 
 internal fun buildBrowserUserAgents(defaultUa: String): BrowserUserAgents {
     val versionMatch = Regex("""Chrome/(\d+(?:\.\d+)*)""").find(defaultUa)
-    val rawVersion = versionMatch?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
-    val detectedMajor = rawVersion?.substringBefore('.')?.toIntOrNull() ?: 0
-    val targetMajorInt = maxOf(detectedMajor, WebSecurityPolicy.TARGET_CHROMIUM_MAJOR)
-    val chromeVersion = if (detectedMajor >= WebSecurityPolicy.TARGET_CHROMIUM_MAJOR && rawVersion != null) {
-        rawVersion
-    } else {
-        WebSecurityPolicy.TARGET_CHROMIUM_VERSION
-    }
-    val major = targetMajorInt.toString()
+    val chromeVersion = versionMatch?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() } ?: "133.0.0.0"
+    val major = chromeVersion.substringBefore('.').takeIf { it.isNotBlank() } ?: "133"
     val desktopUa =
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVersion Safari/537.36"
     val rawCleanedMobile = defaultUa
@@ -2840,7 +2834,7 @@ internal fun buildBrowserUserAgents(defaultUa: String): BrowserUserAgents {
         rawCleanedMobile.isBlank() ->
             "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVersion Mobile Safari/537.36"
         Regex("""Chrome/\d+(?:\.\d+)*""").containsMatchIn(rawCleanedMobile) ->
-            rawCleanedMobile.replace(Regex("""Chrome/\d+(?:\.\d+)*"""), "Chrome/$chromeVersion")
+            rawCleanedMobile
         else -> "$rawCleanedMobile Chrome/$chromeVersion"
     }
     return BrowserUserAgents(
