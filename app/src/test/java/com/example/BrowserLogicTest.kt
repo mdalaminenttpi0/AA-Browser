@@ -2108,4 +2108,44 @@ class BrowserLogicTest {
 
         bus.clearReloadHistoryForTesting()
     }
+
+    @Test
+    fun webViewPool_separatesTrustedAuthHopsFromMainDomainBurst() {
+        val pool = com.example.browser.WebViewPool()
+        val t0 = 200_000L
+
+        assertEquals(
+            com.example.browser.ReloadLoopAction.ALLOW,
+            pool.recordNavigationAndCheckLoop("t_auth", "https://mail.google.com/mail/u/0/", nowMs = t0)
+        )
+        assertEquals(
+            com.example.browser.ReloadLoopAction.ALLOW,
+            pool.recordNavigationAndCheckLoop("t_auth", "https://accounts.google.com/v3/signin/identifier", nowMs = t0 + 250L)
+        )
+        assertEquals(
+            com.example.browser.ReloadLoopAction.ALLOW,
+            pool.recordNavigationAndCheckLoop("t_auth", "https://mail.google.com/mail/u/0/?auth=1", nowMs = t0 + 500L)
+        )
+        assertEquals(
+            com.example.browser.ReloadLoopAction.ALLOW,
+            pool.recordNavigationAndCheckLoop("t_auth", "https://accounts.google.com/ServiceLogin?continue=https://mail.google.com", nowMs = t0 + 750L)
+        )
+
+        // Pure loop stuck on accounts.google.com itself still trips STOP_LOOP on 6th rapid hit
+        for (i in 1..4) {
+            pool.recordNavigationAndCheckLoop(
+                "t_auth",
+                "https://accounts.google.com/v3/signin/challenge?step=$i",
+                nowMs = t0 + 1_000L + i * 200L
+            )
+        }
+        assertEquals(
+            com.example.browser.ReloadLoopAction.STOP_LOOP,
+            pool.recordNavigationAndCheckLoop(
+                "t_auth",
+                "https://accounts.google.com/v3/signin/challenge?step=5",
+                nowMs = t0 + 2_000L
+            )
+        )
+    }
 }

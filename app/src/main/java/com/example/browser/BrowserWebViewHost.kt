@@ -329,6 +329,9 @@ class WebViewPool {
             return null
         }
         val host = HiddenLinkGuard.extractHost(url)
+        if (WebSecurityPolicy.isTrustedAuthUrl(url)) {
+            return "auth:${host ?: url.substringBefore('#').lowercase(java.util.Locale.ROOT)}"
+        }
         return HiddenLinkGuard.registrableDomain(host)
             ?: HiddenLinkGuard.normalizeUrlForMatch(url)
             ?: url.substringBefore('#').lowercase(java.util.Locale.ROOT)
@@ -2918,23 +2921,29 @@ private val DESKTOP_MODE_JS = """
                 return;
             }
             window.__aaDesktopMode = true;
+            var applyingVp = false;
             function applyDesktopViewport() {
-                if (!window.__aaDesktopMode) return;
-                var head = document.head || document.documentElement;
-                if (!head) return;
-                var metas = document.querySelectorAll('meta[name="viewport" i]');
-                if (metas.length === 0) {
-                    var m = document.createElement('meta');
-                    m.name = 'viewport';
-                    m.content = 'width=1280';
-                    head.appendChild(m);
-                } else {
-                    for (var i = 0; i < metas.length; i++) {
-                        var cur = metas[i].getAttribute('content') || '';
-                        if (cur.indexOf('width=1280') === -1) {
-                            metas[i].setAttribute('content', 'width=1280');
+                if (!window.__aaDesktopMode || applyingVp) return;
+                applyingVp = true;
+                try {
+                    var head = document.head || document.documentElement;
+                    if (!head) return;
+                    var metas = document.querySelectorAll('meta[name="viewport" i]');
+                    if (metas.length === 0) {
+                        var m = document.createElement('meta');
+                        m.name = 'viewport';
+                        m.content = 'width=1280';
+                        head.appendChild(m);
+                    } else {
+                        for (var i = 0; i < metas.length; i++) {
+                            var cur = metas[i].getAttribute('content') || '';
+                            if (cur.indexOf('width=1280') === -1) {
+                                metas[i].setAttribute('content', 'width=1280');
+                            }
                         }
                     }
+                } finally {
+                    setTimeout(function() { applyingVp = false; }, 50);
                 }
             }
             applyDesktopViewport();
@@ -2944,9 +2953,9 @@ private val DESKTOP_MODE_JS = """
                 var target = document.head || document.documentElement;
                 if (window.MutationObserver && target) {
                     var mo = new MutationObserver(function() {
-                        if (window.__aaDesktopMode) applyDesktopViewport();
+                        if (window.__aaDesktopMode && !applyingVp) applyDesktopViewport();
                     });
-                    mo.observe(target, { childList: true, attributes: true, attributeFilter: ['content'] });
+                    mo.observe(target, { childList: true, subtree: false, attributes: true, attributeFilter: ['content'] });
                 }
             }
         } catch (_) {}

@@ -14,6 +14,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.WebChromeClient
 import androidx.activity.compose.BackHandler
@@ -1881,8 +1882,16 @@ fun AABrowseApp(
                             .background(Color.Black)
                     ) {
                         AndroidView(
-                            factory = { videoView.apply { keepScreenOn = true } },
-                            update = { it.keepScreenOn = true },
+                            factory = {
+                                (videoView.parent as? ViewGroup)?.removeView(videoView)
+                                videoView.apply { keepScreenOn = true }
+                            },
+                            update = { view ->
+                                view.keepScreenOn = true
+                            },
+                            onRelease = { view ->
+                                (view.parent as? ViewGroup)?.removeView(view)
+                            },
                             modifier = Modifier.fillMaxSize()
                         )
                     }
@@ -2369,22 +2378,27 @@ fun AABrowseApp(
 }
 
 private fun copyToClipboard(context: Context, label: String, text: String) {
-    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    cb.setPrimaryClip(ClipData.newPlainText(label, text))
+    runCatching {
+        val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        cb.setPrimaryClip(ClipData.newPlainText(label, text))
+    }
 }
 
 private fun extractLinksFromClipboard(context: Context): List<String> {
-    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    val clip = cb.primaryClip ?: return emptyList()
-    val regex = Regex("""https?://[^\s<>"']+""")
-    val urls = mutableListOf<String>()
-    for (i in 0 until clip.itemCount) {
-        val text = clip.getItemAt(i).coerceToText(context)?.toString() ?: continue
-        regex.findAll(text).forEach { match ->
-            urls.add(match.value.trimEnd('.', ',', ')', ']'))
+    return runCatching {
+        val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            ?: return@runCatching emptyList()
+        val clip = cb.primaryClip ?: return@runCatching emptyList()
+        val regex = Regex("""https?://[^\s<>"']+""")
+        val urls = mutableListOf<String>()
+        for (i in 0 until clip.itemCount) {
+            val text = clip.getItemAt(i).coerceToText(context)?.toString() ?: continue
+            regex.findAll(text).forEach { match ->
+                urls.add(match.value.trimEnd('.', ',', ')', ']'))
+            }
         }
-    }
-    return urls.distinct()
+        urls.distinct()
+    }.getOrDefault(emptyList())
 }
 
 private fun pinShortcutToHomescreen(
@@ -2472,7 +2486,11 @@ private fun openUrlInNativeApp(
         }
 
         if (nativeMatch != null) {
-            context.startActivity(intent.apply { setPackage(nativeMatch.activityInfo.packageName) })
+            runCatching {
+                context.startActivity(intent.apply { setPackage(nativeMatch.activityInfo.packageName) })
+            }.onFailure {
+                onMessage("No installed native app handles this link")
+            }
         } else {
             onMessage("No installed native app handles this link")
         }

@@ -197,7 +197,10 @@ fun ExtensionBackgroundHost(
                             ): Boolean {
                                 ExtensionRuntimeBus.unregisterBackgroundWebView(ext.id, view)
                                 liveBgViews.remove(ext.id)
-                                view?.let { safeDestroyWebView(it, rendererAlreadyGone = true) }
+                                view?.let {
+                                    runCatching { (it.parent as? ViewGroup)?.removeView(it) }
+                                    safeDestroyWebView(it, rendererAlreadyGone = true)
+                                }
                                 return true
                             }
                         }
@@ -213,7 +216,8 @@ fun ExtensionBackgroundHost(
                         bgSpec.serviceWorker.isNullOrBlank() &&
                         bgSpec.scripts.isEmpty()
                     ) {
-                        ChromeExtensionEngine.extensionVirtualBaseUrl(ext.id) + bgSpec.page.trimStart('/')
+                        ChromeExtensionEngine.extensionVirtualBaseUrl(ext.id) +
+                            bgSpec.page.trim().replace(Regex("^(?:\\./|/)+"), "")
                     } else {
                         ChromeExtensionEngine.extensionVirtualBaseUrl(ext.id) + "__aa_ext_background.html"
                     }

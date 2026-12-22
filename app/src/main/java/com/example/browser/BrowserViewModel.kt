@@ -1445,7 +1445,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 prefsRepo.removeAllowlistHost(setting.host)
             }
             val tab = currentTab()
-            if (!tab.isHome && tab.displayHost.equals(setting.host, ignoreCase = true)) {
+            val normTabHost = tab.displayHost.trim().lowercase().removePrefix("www.")
+            val normSettingHost = setting.host.trim().lowercase().removePrefix("www.")
+            if (!tab.isHome && normTabHost.isNotEmpty() && normTabHost == normSettingHost) {
                 val targetDesktop = setting.desktopMode ?: tab.isDesktopMode
                 val targetUrl = rewriteUrlForDesktopMode(tab.url, targetDesktop)
                 updateTab(tab.id) { it.copy(isDesktopMode = targetDesktop, url = targetUrl) }
@@ -1735,9 +1737,17 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun copyDownloadLink(item: DownloadEntity) {
-        val cb = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cb.setPrimaryClip(ClipData.newPlainText("Download URL", item.url))
-        _snackbarMessages.tryEmit("Download link copied to clipboard")
+        val copied = runCatching {
+            val cb = app.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                ?: return@runCatching false
+            cb.setPrimaryClip(ClipData.newPlainText("Download URL", item.url))
+            true
+        }.getOrDefault(false)
+        if (copied) {
+            _snackbarMessages.tryEmit("Download link copied to clipboard")
+        } else {
+            _snackbarMessages.tryEmit("Clipboard unavailable")
+        }
     }
 
     fun clearCompletedDownloads() {

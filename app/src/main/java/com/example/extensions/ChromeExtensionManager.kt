@@ -182,7 +182,14 @@ object ChromeExtensionManager {
     }
 
     fun uninstallExtensionFiles(installDir: String) {
-        runCatching { File(installDir).deleteRecursively() }
+        runCatching {
+            val dir = File(installDir)
+            val parent = dir.parentFile
+            dir.deleteRecursively()
+            if (parent != null && parent.parentFile?.name == "extensions" && parent.listFiles().isNullOrEmpty()) {
+                parent.deleteRecursively()
+            }
+        }
     }
 
     private fun fetchTextWithRedirects(startUrl: String): String {
@@ -506,14 +513,14 @@ object ChromeExtensionManager {
                 ?.takeIf { it.isNotBlank() }
             ?: manifest.optJSONObject("page_action")?.optString("default_popup")
                 ?.takeIf { it.isNotBlank() }
-        return popup?.trimStart('/', '.')?.trimStart('/')
+        return popup?.trim()?.replace(Regex("^(?:\\./|/)+"), "")?.takeIf { it.isNotBlank() }
     }
 
     private fun findOptionsPath(manifest: JSONObject): String? {
         val options = manifest.optJSONObject("options_ui")?.optString("page")
             ?.takeIf { it.isNotBlank() }
             ?: manifest.optString("options_page").takeIf { it.isNotBlank() }
-        return options?.trimStart('/', '.')?.trimStart('/')
+        return options?.trim()?.replace(Regex("^(?:\\./|/)+"), "")?.takeIf { it.isNotBlank() }
     }
 
     private fun countDnrRules(installDir: File, manifest: JSONObject): Int {

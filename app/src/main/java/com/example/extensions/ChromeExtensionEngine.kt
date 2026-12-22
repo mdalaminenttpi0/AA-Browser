@@ -815,10 +815,14 @@ object ChromeExtensionEngine {
                             return chromeApi.tabs.get(1, cb);
                         },
                         create: function(props, cb) {
-                            if (props && props.url && window.AABrowseExtBridge && bridgeToken) {
-                                window.AABrowseExtBridge.openTab(bridgeToken, props.url);
+                            var resolvedTabUrl = props && props.url ? String(props.url) : '';
+                            if (resolvedTabUrl) {
+                                try { resolvedTabUrl = new URL(resolvedTabUrl, baseUrl).href; } catch (e) {}
+                                if (window.AABrowseExtBridge && bridgeToken) {
+                                    window.AABrowseExtBridge.openTab(bridgeToken, resolvedTabUrl);
+                                }
                             }
-                            return resolvePromiseOrCallback({ id: 2, windowId: 1, url: props ? props.url : '' }, cb);
+                            return resolvePromiseOrCallback({ id: 2, windowId: 1, url: resolvedTabUrl }, cb);
                         },
                         sendMessage: function(tabId, message, optionsOrCb, maybeCb) {
                             var cb = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb;
@@ -871,10 +875,14 @@ object ChromeExtensionEngine {
                         update: function(tabId, updateProps, cb) {
                             var props = (typeof tabId === 'object') ? tabId : updateProps;
                             var callback = (typeof tabId === 'function') ? tabId : ((typeof updateProps === 'function') ? updateProps : cb);
-                            if (props && props.url && window.AABrowseExtBridge && bridgeToken) {
-                                window.AABrowseExtBridge.openTab(bridgeToken, props.url);
+                            var resolvedTabUrl = props && props.url ? String(props.url) : '';
+                            if (resolvedTabUrl) {
+                                try { resolvedTabUrl = new URL(resolvedTabUrl, baseUrl).href; } catch (e) {}
+                                if (window.AABrowseExtBridge && bridgeToken) {
+                                    window.AABrowseExtBridge.openTab(bridgeToken, resolvedTabUrl);
+                                }
                             }
-                            return resolvePromiseOrCallback({ id: 1, windowId: 1, url: props ? props.url : '' }, callback);
+                            return resolvePromiseOrCallback({ id: 1, windowId: 1, url: resolvedTabUrl }, callback);
                         },
                         onUpdated: { addListener: function() {}, removeListener: function() {} },
                         onActivated: { addListener: function() {}, removeListener: function() {} },
@@ -1223,13 +1231,21 @@ object ChromeExtensionEngine {
             runtimeContext = "tab"
         )
 
+        val entryKeys = matching.map { (idx, _) -> JSONObject.quote("${ext.id}:$targetRunAt:$idx") }
+
         val sb = StringBuilder()
         sb.append("(function() {\n")
         sb.append("window.__aaExtInjected = window.__aaExtInjected || {};\n")
+        sb.append("var __aaNeedInject = false;\n")
+        entryKeys.forEach { keyQ ->
+            sb.append("if (!window.__aaExtInjected[$keyQ]) __aaNeedInject = true;\n")
+        }
+        sb.append("if (!__aaNeedInject) return;\n")
         sb.append("var __aaLocalChrome = ").append(polyfillExpr).append(";\n")
 
-        matching.forEach { (idx, cs) ->
-            val entryKeyQuoted = JSONObject.quote("${ext.id}:$targetRunAt:$idx")
+        matching.forEachIndexed { listPos, (idx, cs) ->
+            val entryKeyQuoted = entryKeys[listPos]
+            sb.append("(function() {\n")
             sb.append("if (window.__aaExtInjected[$entryKeyQuoted]) return;\n")
             sb.append("window.__aaExtInjected[$entryKeyQuoted] = true;\n")
 
@@ -1276,6 +1292,7 @@ object ChromeExtensionEngine {
                 sb.append("}\n")
                 sb.append("})(__aaLocalChrome, __aaLocalChrome);\n")
             }
+            sb.append("})();\n")
         }
         sb.append("})();\n")
         return sb.toString()
@@ -1326,7 +1343,7 @@ object ChromeExtensionEngine {
                 append("<script src=\"/__aa_ext_bootstrap.js\"></script>\n")
                 val sw = bg.serviceWorker
                 if (!sw.isNullOrBlank()) {
-                    val cleanSw = sw.trimStart('/')
+                    val cleanSw = sw.trim().replace(Regex("^(?:\\./|/)+"), "")
                     if (bg.isModule) {
                         append("<script type=\"module\" src=\"/$cleanSw\"></script>\n")
                     } else {
@@ -1334,7 +1351,7 @@ object ChromeExtensionEngine {
                     }
                 }
                 bg.scripts.forEach { s ->
-                    val cleanS = s.trimStart('/')
+                    val cleanS = s.trim().replace(Regex("^(?:\\./|/)+"), "")
                     append("<script src=\"/$cleanS\"></script>\n")
                 }
             }

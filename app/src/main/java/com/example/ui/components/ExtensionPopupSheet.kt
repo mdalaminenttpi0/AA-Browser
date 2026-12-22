@@ -26,7 +26,6 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,7 +61,8 @@ fun ExtensionPopupSheet(
         }
     }
     val entryUrl = remember(extension.id, relativePath) {
-        ChromeExtensionEngine.extensionVirtualBaseUrl(extension.id) + relativePath.trimStart('/')
+        ChromeExtensionEngine.extensionVirtualBaseUrl(extension.id) +
+            relativePath.trim().replace(Regex("^(?:\\./|/)+"), "")
     }
     val bridgeToken = remember(extension.id) { java.util.UUID.randomUUID().toString() }
     val polyfillJs = remember(extension, bridgeToken) {
@@ -72,12 +72,6 @@ fun ExtensionPopupSheet(
             exposeOnWindow = true,
             runtimeContext = "popup"
         )
-    }
-
-    DisposableEffect(extension.id) {
-        onDispose {
-            ExtensionRuntimeBus.unregisterPopupWebView(extension.id)
-        }
     }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
@@ -130,12 +124,12 @@ fun ExtensionPopupSheet(
                 AndroidView(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 340.dp, max = 520.dp),
+                        .heightIn(min = 380.dp, max = 520.dp),
                     factory = { ctx ->
                         WebView(ctx).apply {
                             layoutParams = ViewGroup.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.WRAP_CONTENT
+                                ViewGroup.LayoutParams.MATCH_PARENT
                             )
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true

@@ -1,6 +1,8 @@
 package com.example.browser
 
 import android.annotation.SuppressLint
+import android.os.Handler
+import android.os.Looper
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
@@ -89,17 +91,41 @@ object DohTunnelProxy {
 
     fun getActiveExtensionProxy(): ExtensionProxySpec? = activeExtensionProxy
 
-    @SuppressLint("RequiresFeature")
     fun syncWithWebView(provider: DnsProvider, customUrl: String) {
+        val needProxy: Boolean
         synchronized(lock) {
             currentProvider = provider
             currentCustomUrl = customUrl
             DohHttpTransport.updateActiveConfig(provider, customUrl)
 
             val extProxy = activeExtensionProxy
-            val needProxy = (provider != DnsProvider.SYSTEM) ||
+            needProxy = (provider != DnsProvider.SYSTEM) ||
                 DohHttpTransport.hasAnyFallbackHost() ||
                 (extProxy?.isActiveFixedProxy == true)
+            if (needProxy) {
+                ensureStartedLocked()
+            }
+        }
+        runOnMainThread {
+            applyProxyOverrideOnMainThread()
+        }
+    }
+
+    private fun runOnMainThread(block: () -> Unit) {
+        val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
+        if (mainLooper == null || Looper.myLooper() == mainLooper) {
+            block()
+        } else {
+            Handler(mainLooper).post(block)
+        }
+    }
+
+    @SuppressLint("RequiresFeature")
+    private fun applyProxyOverrideOnMainThread() {
+        synchronized(lock) {
+            val needProxy = (currentProvider != DnsProvider.SYSTEM) ||
+                DohHttpTransport.hasAnyFallbackHost() ||
+                (activeExtensionProxy?.isActiveFixedProxy == true)
             if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
                 proxyApplied.set(false)
                 appliedPort = -1
@@ -129,6 +155,7 @@ object DohTunnelProxy {
                     .addBypassRule("localhost")
                     .addBypassRule("127.0.0.1")
                     .addBypassRule("[::1]")
+                    .addBypassRule("*.aabrowse.local")
                     .build()
                 runCatching {
                     ProxyController.getInstance().setProxyOverride(config, directExecutor) {}

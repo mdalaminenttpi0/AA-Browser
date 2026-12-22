@@ -316,8 +316,73 @@ class ExampleRobolectricTest {
       assertTrue(script.contains("window.__aaExtPendingReplies"))
       assertTrue(script.contains("window.__aaExtStorageDispatchers[extId]"))
       assertTrue(script.contains("window.__aaExtOnExternalMessage = window.__aaExtOnExternalMessage ||"))
+      assertTrue(script.contains("new URL(resolvedTabUrl, baseUrl).href"))
     } finally {
       extDir.deleteRecursively()
     }
+  }
+
+  @Test
+  fun `multi-entry extension payload scopes guard per entry after polyfill check`() {
+    val extDir = java.nio.file.Files.createTempDirectory("aa_ext_multi_entry").toFile()
+    try {
+      java.io.File(extDir, "a.js").writeText("window.__aRan = true;")
+      java.io.File(extDir, "b.js").writeText("window.__bRan = true;")
+      val scriptsJson = """
+        [
+          {"matches":["https://*.example.com/*"],"excludeMatches":[],"js":["a.js"],"css":[],"runAt":"document_end","allFrames":false},
+          {"matches":["https://*.example.com/*"],"excludeMatches":[],"js":["b.js"],"css":[],"runAt":"document_end","allFrames":false}
+        ]
+      """.trimIndent()
+      val ext = com.example.data.local.ExtensionEntity(
+        id = "cccccccccccccccccccccccccccccccc",
+        name = "MultiEntryExt",
+        version = "1.0",
+        installDir = extDir.absolutePath,
+        contentScriptsJson = scriptsJson
+      )
+      val payload = com.example.extensions.ChromeExtensionEngine.buildInjectionPayloadForPage(
+        ext = ext,
+        pageUrl = "https://app.example.com/home",
+        targetRunAt = "document_end",
+        bridgeToken = "tok"
+      )
+      org.junit.Assert.assertNotNull(payload)
+      val body = payload!!
+      val checkIdx = body.indexOf("if (!__aaNeedInject) return;")
+      val polyIdx = body.indexOf("var __aaLocalChrome =")
+      assertTrue(checkIdx in 0 until polyIdx)
+      assertTrue(body.contains("window.__aRan = true;"))
+      assertTrue(body.contains("window.__bRan = true;"))
+      assertTrue(body.contains("cccccccccccccccccccccccccccccccc:document_end:0"))
+      assertTrue(body.contains("cccccccccccccccccccccccccccccccc:document_end:1"))
+    } finally {
+      extDir.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun `uninstallExtensionFiles cleans empty parent wrapper directory only when empty`() {
+    val ctx = ApplicationProvider.getApplicationContext<Context>()
+    val extRoot = java.io.File(ctx.filesDir, "extensions")
+    val wrapper = java.io.File(extRoot, "testid1234")
+    val nested = java.io.File(wrapper, "sub")
+    nested.mkdirs()
+    java.io.File(nested, "manifest.json").writeText("{}")
+
+    com.example.extensions.ChromeExtensionManager.uninstallExtensionFiles(nested.absolutePath)
+    org.junit.Assert.assertFalse(nested.exists())
+    org.junit.Assert.assertFalse(wrapper.exists())
+
+    // Preserve wrapper if sibling remains
+    val wrapper2 = java.io.File(extRoot, "testid5678")
+    val nested2 = java.io.File(wrapper2, "sub")
+    val sibling = java.io.File(wrapper2, "keep")
+    nested2.mkdirs()
+    sibling.mkdirs()
+    com.example.extensions.ChromeExtensionManager.uninstallExtensionFiles(nested2.absolutePath)
+    org.junit.Assert.assertFalse(nested2.exists())
+    assertTrue(wrapper2.exists())
+    wrapper2.deleteRecursively()
   }
 }
