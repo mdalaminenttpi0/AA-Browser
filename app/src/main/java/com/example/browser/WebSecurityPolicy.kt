@@ -15,7 +15,10 @@ object WebSecurityPolicy {
     const val TARGET_CHROMIUM_MAJOR = 158
     const val TARGET_CHROMIUM_VERSION = "158.0.0.0"
 
+    private const val AUTO_UPGRADE_MEMORY_MS = 30_000L
+
     private val httpFallbackHosts = ConcurrentHashMap.newKeySet<String>()
+    private val recentAutoUpgradedDomains = ConcurrentHashMap<String, Long>()
 
     fun allowHttpFallbackForUrl(url: String?) {
         val host = HiddenLinkGuard.extractHost(url) ?: return
@@ -23,6 +26,34 @@ object WebSecurityPolicy {
     }
 
     fun getHttpFallbackHostsSnapshot(): Set<String> = httpFallbackHosts.toSet()
+
+    fun markAutoUpgradedUrl(url: String?, nowMs: Long = System.currentTimeMillis()) {
+        val host = HiddenLinkGuard.extractHost(url) ?: return
+        recentAutoUpgradedDomains[host] = nowMs
+        HiddenLinkGuard.registrableDomain(host)?.let { reg ->
+            recentAutoUpgradedDomains[reg] = nowMs
+        }
+    }
+
+    fun wasRecentlyAutoUpgraded(url: String?, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val host = HiddenLinkGuard.extractHost(url) ?: return false
+        val reg = HiddenLinkGuard.registrableDomain(host)
+        val keys = if (reg != null && reg != host) listOf(host, reg) else listOf(host)
+        for (key in keys) {
+            val atMs = recentAutoUpgradedDomains[key] ?: continue
+            if ((nowMs - atMs) in 0L..AUTO_UPGRADE_MEMORY_MS) {
+                return true
+            } else {
+                recentAutoUpgradedDomains.remove(key, atMs)
+            }
+        }
+        return false
+    }
+
+    internal fun clearAutoUpgradedForTesting() {
+        recentAutoUpgradedDomains.clear()
+        httpFallbackHosts.clear()
+    }
 
     fun isLocalDocumentUrl(url: String?): Boolean {
         if (url.isNullOrBlank()) return false

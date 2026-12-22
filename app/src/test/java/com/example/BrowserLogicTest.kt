@@ -1969,4 +1969,143 @@ class BrowserLogicTest {
         assertTrue(weatherUrls.contains("https://www.yr.no"))
         assertTrue(weatherUrls.contains("https://met.gt.tc/"))
     }
+
+    @Test
+    fun webViewPool_duplicateInitialLoadRespectsWindowAndDesktopMode() {
+        val pool = com.example.browser.WebViewPool()
+        val t0 = 10_000L
+        pool.markInitialLoadForTesting(
+            tabId = "tab1",
+            url = "https://mail.google.com/mail/u/0/",
+            desktopMode = true,
+            atMs = t0
+        )
+
+        // Different desktopMode must NOT swallow an intentional mode switch
+        assertFalse(
+            pool.consumeDuplicateInitialLoad(
+                tabId = "tab1",
+                url = "https://mail.google.com/mail/u/0/",
+                expectedDesktopMode = false,
+                nowMs = t0 + 500L
+            )
+        )
+
+        // Matching desktopMode within 4s window consumes once and blocks duplicate reload
+        assertTrue(
+            pool.consumeDuplicateInitialLoad(
+                tabId = "tab1",
+                url = "https://mail.google.com/mail/u/0/",
+                expectedDesktopMode = true,
+                nowMs = t0 + 1_500L
+            )
+        )
+        assertFalse(
+            pool.consumeDuplicateInitialLoad(
+                tabId = "tab1",
+                url = "https://mail.google.com/mail/u/0/",
+                expectedDesktopMode = true,
+                nowMs = t0 + 1_600L
+            )
+        )
+    }
+
+    @Test
+    fun webViewPool_desktopRewriteCooldownBlocksQueryAndSubdomainMutations() {
+        val pool = com.example.browser.WebViewPool()
+        val t0 = 20_000L
+        assertTrue(pool.allowDesktopRewrite("t1", "https://www.facebook.com/?next=1", nowMs = t0))
+        // Mutated mobile/desktop URL on same registrable domain is blocked within 30s
+        assertFalse(pool.allowDesktopRewrite("t1", "https://m.facebook.com/?next=2&ref=ping", nowMs = t0 + 5_000L))
+
+        // Different domain is allowed immediately
+        assertTrue(pool.allowDesktopRewrite("t1", "https://x.com/home", nowMs = t0 + 6_000L))
+
+        // Clearing cooldown allows explicit user toggle again
+        pool.clearDesktopRewriteCooldown("t1")
+        assertTrue(pool.allowDesktopRewrite("t1", "https://x.com/home", nowMs = t0 + 6_500L))
+    }
+
+    @Test
+    fun webSecurityPolicy_autoUpgradedHostMatchesSubdomainsAcrossTabAndPolicy() {
+        com.example.browser.WebSecurityPolicy.clearAutoUpgradedForTesting()
+        val pool = com.example.browser.WebViewPool()
+        val t0 = 30_000L
+
+        com.example.browser.WebSecurityPolicy.markAutoUpgradedUrl("https://met.gt.tc/", nowMs = t0)
+        assertTrue(pool.wasRecentlyAutoUpgradedHost("any_tab", "http://www.met.gt.tc/?i=1", nowMs = t0 + 2_000L))
+        assertFalse(pool.wasRecentlyAutoUpgradedHost("any_tab", "http://other-site.org/", nowMs = t0 + 2_000L))
+        assertFalse(pool.wasRecentlyAutoUpgradedHost("any_tab", "http://met.gt.tc/", nowMs = t0 + 35_000L))
+
+        com.example.browser.WebSecurityPolicy.clearAutoUpgradedForTesting()
+    }
+
+    @Test
+    fun webViewPool_rapidReloadCircuitBreakerEntersCompatThenStopsAndResetsOnTouch() {
+        val pool = com.example.browser.WebViewPool()
+        val t0 = 50_000L
+
+        assertEquals(
+            com.example.browser.ReloadLoopAction.ALLOW,
+            pool.recordNavigationAndCheckLoop("t1", "https://looping.example.com/a", nowMs = t0)
+        )
+        assertEquals(
+            com.example.browser.ReloadLoopAction.ALLOW,
+            pool.recordNavigationAndCheckLoop("t1", "https://m.looping.example.com/b", nowMs = t0 + 300L)
+        )
+        // 3rd rapid hit enables compat bypass
+        assertEquals(
+            com.example.browser.ReloadLoopAction.ENABLE_COMPAT_BYPASS,
+            pool.recordNavigationAndCheckLoop("t1", "https://looping.example.com/c", nowMs = t0 + 600L)
+        )
+        assertTrue(pool.isLoopCompatMode("t1", "https://looping.example.com/any", nowMs = t0 + 700L))
+
+        // 4th and 5th stay in compat bypass
+        assertEquals(
+            com.example.browser.ReloadLoopAction.ENABLE_COMPAT_BYPASS,
+            pool.recordNavigationAndCheckLoop("t1", "https://looping.example.com/d", nowMs = t0 + 900L)
+        )
+        assertEquals(
+            com.example.browser.ReloadLoopAction.ENABLE_COMPAT_BYPASS,
+            pool.recordNavigationAndCheckLoop("t1", "https://looping.example.com/e", nowMs = t0 + 1_200L)
+        )
+
+        // 6th rapid hit trips circuit breaker to stop loop
+        assertEquals(
+            com.example.browser.ReloadLoopAction.STOP_LOOP,
+            pool.recordNavigationAndCheckLoop("t1", "https://looping.example.com/f", nowMs = t0 + 1_500L)
+        )
+
+        // User gesture resets guard cleanly
+        pool.resetReloadLoopGuard("t1")
+        assertFalse(pool.isLoopCompatMode("t1", "https://looping.example.com/any", nowMs = t0 + 1_600L))
+        assertEquals(
+            com.example.browser.ReloadLoopAction.ALLOW,
+            pool.recordNavigationAndCheckLoop("t1", "https://looping.example.com/", nowMs = t0 + 1_650L)
+        )
+    }
+
+    @Test
+    fun extensionRuntimeBus_throttlesRapidTabReloadLoops() {
+        val bus = com.example.extensions.ExtensionRuntimeBus
+        bus.clearReloadHistoryForTesting()
+        val t0 = 100_000L
+
+        assertTrue(bus.allowReloadActiveTab("ext_a", nowMs = t0))
+        // Immediate retry under 4s cooldown is rejected
+        assertFalse(bus.allowReloadActiveTab("ext_a", nowMs = t0 + 500L))
+        assertFalse(bus.allowReloadActiveTab("ext_a", nowMs = t0 + 3_900L))
+        // Separate extension is tracked independently
+        assertTrue(bus.allowReloadActiveTab("ext_b", nowMs = t0 + 500L))
+
+        // Spaced reloads succeed up to 3 in 20s window
+        assertTrue(bus.allowReloadActiveTab("ext_a", nowMs = t0 + 4_500L))
+        assertTrue(bus.allowReloadActiveTab("ext_a", nowMs = t0 + 9_000L))
+        // 4th reload within 20s window is blocked even if >4s gap
+        assertFalse(bus.allowReloadActiveTab("ext_a", nowMs = t0 + 13_500L))
+        // Once oldest entry ages past 20s window, reloads are allowed again
+        assertTrue(bus.allowReloadActiveTab("ext_a", nowMs = t0 + 21_000L))
+
+        bus.clearReloadHistoryForTesting()
+    }
 }

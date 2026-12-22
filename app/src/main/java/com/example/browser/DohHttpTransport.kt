@@ -191,6 +191,7 @@ object DohHttpTransport {
                         setCookies.forEach { cookie ->
                             cm.setCookie(finalUrl, cookie)
                         }
+                        cm.flush()
                     }
                 }
 

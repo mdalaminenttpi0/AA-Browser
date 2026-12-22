@@ -192,7 +192,33 @@ private class BackgroundPlayWebView(context: Context) : WebView(context) {
     }
 }
 
+internal enum class ReloadLoopAction {
+    ALLOW,
+    ENABLE_COMPAT_BYPASS,
+    STOP_LOOP
+}
+
 class WebViewPool {
+    private data class InitialLoadRecord(
+        val url: String,
+        val desktopMode: Boolean,
+        val atMs: Long
+    )
+
+    private data class DesktopRewriteRecord(
+        val url: String,
+        val host: String?,
+        val registrableDomain: String?,
+        val atMs: Long
+    )
+
+    private data class ReloadBurstState(
+        val key: String,
+        val timestamps: MutableList<Long>,
+        val compatUntilMs: Long = 0L,
+        val circuitOpenUntilMs: Long = 0L
+    )
+
     private val views = mutableStateMapOf<String, WebView>()
     private val savedStates = mutableMapOf<String, Bundle>()
     private val lastUsedOrder = mutableListOf<String>()
@@ -200,10 +226,12 @@ class WebViewPool {
     private val activeStateTrack = mutableMapOf<String, Boolean>()
     private val tapSnapshots = ConcurrentHashMap<String, TapTargetSnapshot>()
     private val bypassedDirectLoads = ConcurrentHashMap<String, Pair<String, Long>>()
-    private val recentInitialLoads = ConcurrentHashMap<String, Pair<String, Long>>()
+    private val recentInitialLoads = ConcurrentHashMap<String, InitialLoadRecord>()
+    private val activeNavigationUrls = ConcurrentHashMap<String, String>()
     private val extBridgeTokens = ConcurrentHashMap<String, String>()
     private val autoHttpsUpgrades = ConcurrentHashMap<String, Pair<String, Long>>()
-    private val desktopRewriteCooldown = ConcurrentHashMap<String, Pair<String, Long>>()
+    private val desktopRewriteCooldown = ConcurrentHashMap<String, DesktopRewriteRecord>()
+    private val reloadBurstStates = ConcurrentHashMap<String, ReloadBurstState>()
     private val lastVisitedHistoryUrl = ConcurrentHashMap<String, String>()
     private var lastBackgroundPlayApplied: Boolean? = null
     internal var isAppInBackground: Boolean = false
@@ -217,21 +245,37 @@ class WebViewPool {
 
     internal fun getExtensionBridgeToken(tabId: String): String = extBridgeTokens[tabId].orEmpty()
 
-    internal fun markAutoHttpsUpgrade(tabId: String, upgradedUrl: String) {
-        if (upgradedUrl.isNotBlank()) {
-            autoHttpsUpgrades[tabId] = upgradedUrl to System.currentTimeMillis()
+    internal fun markActiveNavigationUrl(tabId: String, url: String) {
+        if (url.isNotBlank() && url != "about:blank") {
+            activeNavigationUrls[tabId] = url
         }
     }
 
-    internal fun wasRecentlyAutoUpgradedHost(tabId: String, url: String): Boolean {
+    internal fun getActiveNavigationUrl(tabId: String): String? = activeNavigationUrls[tabId]
+
+    internal fun markAutoHttpsUpgrade(tabId: String, upgradedUrl: String, nowMs: Long = System.currentTimeMillis()) {
+        if (upgradedUrl.isNotBlank()) {
+            autoHttpsUpgrades[tabId] = upgradedUrl to nowMs
+            WebSecurityPolicy.markAutoUpgradedUrl(upgradedUrl, nowMs)
+        }
+    }
+
+    internal fun wasRecentlyAutoUpgradedHost(
+        tabId: String,
+        url: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (WebSecurityPolicy.wasRecentlyAutoUpgraded(url, nowMs)) {
+            return true
+        }
         val (upgraded, atMs) = autoHttpsUpgrades[tabId] ?: return false
-        if (System.currentTimeMillis() - atMs > 8000L) {
+        if ((nowMs - atMs) !in 0L..30_000L) {
             autoHttpsUpgrades.remove(tabId)
             return false
         }
-        val h1 = HiddenLinkGuard.extractHost(upgraded)?.lowercase()?.removePrefix("www.") ?: return false
-        val h2 = HiddenLinkGuard.extractHost(url)?.lowercase()?.removePrefix("www.") ?: return false
-        return h1 == h2
+        val h1 = HiddenLinkGuard.extractHost(upgraded) ?: return false
+        val h2 = HiddenLinkGuard.extractHost(url) ?: return false
+        return h1 == h2 || HiddenLinkGuard.sameSiteRegistrableDomain(h1, h2)
     }
 
     internal fun consumeIfAutoHttpsUpgrade(tabId: String, failingUrl: String): String? {
@@ -245,17 +289,115 @@ class WebViewPool {
         }
     }
 
-    internal fun allowDesktopRewrite(tabId: String, rewrittenUrl: String): Boolean {
-        val now = System.currentTimeMillis()
+    internal fun allowDesktopRewrite(
+        tabId: String,
+        rewrittenUrl: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val host = HiddenLinkGuard.extractHost(rewrittenUrl)
+        val regDomain = HiddenLinkGuard.registrableDomain(host)
         val prev = desktopRewriteCooldown[tabId]
-        if (prev != null &&
-            (now - prev.second) in 0L..10_000L &&
-            HiddenLinkGuard.urlsLooselyMatch(prev.first, rewrittenUrl)
-        ) {
-            return false
+        if (prev != null && (nowMs - prev.atMs) in 0L..30_000L) {
+            val sameTarget = HiddenLinkGuard.urlsLooselyMatch(prev.url, rewrittenUrl) ||
+                (host != null && prev.host == host) ||
+                (regDomain != null && prev.registrableDomain == regDomain)
+            if (sameTarget) {
+                return false
+            }
         }
-        desktopRewriteCooldown[tabId] = rewrittenUrl to now
+        desktopRewriteCooldown[tabId] = DesktopRewriteRecord(
+            url = rewrittenUrl,
+            host = host,
+            registrableDomain = regDomain,
+            atMs = nowMs
+        )
         return true
+    }
+
+    internal fun clearDesktopRewriteCooldown(tabId: String) {
+        desktopRewriteCooldown.remove(tabId)
+    }
+
+    private fun reloadLoopKeyFor(url: String): String? {
+        if (url.isBlank() ||
+            url.equals("about:blank", ignoreCase = true) ||
+            url.startsWith("aa://", ignoreCase = true) ||
+            url.startsWith("chrome-error://", ignoreCase = true) ||
+            url.startsWith("file://", ignoreCase = true) ||
+            url.startsWith("content://", ignoreCase = true)
+        ) {
+            return null
+        }
+        val host = HiddenLinkGuard.extractHost(url)
+        return HiddenLinkGuard.registrableDomain(host)
+            ?: HiddenLinkGuard.normalizeUrlForMatch(url)
+            ?: url.substringBefore('#').lowercase(java.util.Locale.ROOT)
+    }
+
+    internal fun recordNavigationAndCheckLoop(
+        tabId: String,
+        url: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): ReloadLoopAction {
+        val key = reloadLoopKeyFor(url) ?: return ReloadLoopAction.ALLOW
+        val existing = reloadBurstStates[tabId]
+        if (existing != null && existing.key != key) {
+            val nextState = ReloadBurstState(key = key, timestamps = mutableListOf(nowMs))
+            reloadBurstStates[tabId] = nextState
+            return ReloadLoopAction.ALLOW
+        }
+        val timestamps = existing?.timestamps?.toMutableList() ?: mutableListOf()
+        timestamps.removeAll { ts -> (nowMs - ts) !in 0L..8_000L }
+        timestamps.add(nowMs)
+
+        val prevCompatUntil = existing?.compatUntilMs ?: 0L
+        val prevCircuitUntil = existing?.circuitOpenUntilMs ?: 0L
+
+        if (nowMs < prevCircuitUntil || timestamps.size >= 6) {
+            val openUntil = maxOf(prevCircuitUntil, nowMs + 15_000L)
+            val compatUntil = maxOf(prevCompatUntil, nowMs + 60_000L)
+            reloadBurstStates[tabId] = ReloadBurstState(
+                key = key,
+                timestamps = timestamps,
+                compatUntilMs = compatUntil,
+                circuitOpenUntilMs = openUntil
+            )
+            return ReloadLoopAction.STOP_LOOP
+        }
+
+        val recentShortCount = timestamps.count { ts -> (nowMs - ts) in 0L..6_000L }
+        if (nowMs < prevCompatUntil || recentShortCount >= 3) {
+            val compatUntil = maxOf(prevCompatUntil, nowMs + 60_000L)
+            reloadBurstStates[tabId] = ReloadBurstState(
+                key = key,
+                timestamps = timestamps,
+                compatUntilMs = compatUntil,
+                circuitOpenUntilMs = 0L
+            )
+            return ReloadLoopAction.ENABLE_COMPAT_BYPASS
+        }
+
+        reloadBurstStates[tabId] = ReloadBurstState(
+            key = key,
+            timestamps = timestamps,
+            compatUntilMs = 0L,
+            circuitOpenUntilMs = 0L
+        )
+        return ReloadLoopAction.ALLOW
+    }
+
+    internal fun isLoopCompatMode(
+        tabId: String,
+        url: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val key = reloadLoopKeyFor(url) ?: return false
+        val state = reloadBurstStates[tabId] ?: return false
+        return state.key == key && nowMs < state.compatUntilMs
+    }
+
+    internal fun resetReloadLoopGuard(tabId: String) {
+        reloadBurstStates.remove(tabId)
     }
 
     internal fun markVisitedHistoryUrl(tabId: String, url: String) {
@@ -313,14 +455,32 @@ class WebViewPool {
         }
     }
 
-    internal fun consumeDuplicateInitialLoad(tabId: String, url: String): Boolean {
+    internal fun markInitialLoadForTesting(
+        tabId: String,
+        url: String,
+        desktopMode: Boolean,
+        atMs: Long = System.currentTimeMillis()
+    ) {
+        if (url.isNotBlank()) {
+            recentInitialLoads[tabId] = InitialLoadRecord(url, desktopMode, atMs)
+        }
+    }
+
+    internal fun consumeDuplicateInitialLoad(
+        tabId: String,
+        url: String,
+        expectedDesktopMode: Boolean? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
         val entry = recentInitialLoads[tabId] ?: return false
-        val (storedUrl, atMs) = entry
-        if (System.currentTimeMillis() - atMs > 800L) {
+        if ((nowMs - entry.atMs) !in 0L..4000L) {
             recentInitialLoads.remove(tabId, entry)
             return false
         }
-        return if (url.isNotBlank() && HiddenLinkGuard.urlsLooselyMatch(storedUrl, url)) {
+        if (expectedDesktopMode != null && entry.desktopMode != expectedDesktopMode) {
+            return false
+        }
+        return if (url.isNotBlank() && HiddenLinkGuard.urlsLooselyMatch(entry.url, url)) {
             recentInitialLoads.remove(tabId, entry)
             true
         } else {
@@ -367,8 +527,10 @@ class WebViewPool {
         if (savedBundle != null) {
             webView.restoreState(savedBundle)
         } else if (!tab.isHome) {
+            val effectiveDesktop = appliedConfigs[tab.id]?.isDesktopMode ?: tab.isDesktopMode
             markDirectLoadUrl(tab.id, tab.url)
-            recentInitialLoads[tab.id] = tab.url to System.currentTimeMillis()
+            markActiveNavigationUrl(tab.id, tab.url)
+            recentInitialLoads[tab.id] = InitialLoadRecord(tab.url, effectiveDesktop, System.currentTimeMillis())
             webView.loadUrl(tab.url)
         }
         return webView
@@ -394,9 +556,11 @@ class WebViewPool {
         tapSnapshots.remove(tabId)
         bypassedDirectLoads.remove(tabId)
         recentInitialLoads.remove(tabId)
+        activeNavigationUrls.remove(tabId)
         extBridgeTokens.remove(tabId)
         autoHttpsUpgrades.remove(tabId)
         desktopRewriteCooldown.remove(tabId)
+        reloadBurstStates.remove(tabId)
         lastVisitedHistoryUrl.remove(tabId)
         ExtensionRuntimeBus.unregisterTabWebView(tabId)
         views.remove(tabId)?.let { wv ->
@@ -419,9 +583,11 @@ class WebViewPool {
         tapSnapshots.clear()
         bypassedDirectLoads.clear()
         recentInitialLoads.clear()
+        activeNavigationUrls.clear()
         extBridgeTokens.clear()
         autoHttpsUpgrades.clear()
         desktopRewriteCooldown.clear()
+        reloadBurstStates.clear()
         lastVisitedHistoryUrl.clear()
         views.keys.forEach { ExtensionRuntimeBus.unregisterTabWebView(it) }
         lastBackgroundPlayApplied = null
@@ -747,6 +913,7 @@ private class PullToRefreshWebContainer(context: Context) : FrameLayout(context)
     var isRefreshing: Boolean = false
     var onPullFractionChanged: (Float) -> Unit = {}
     var onRefreshTriggered: () -> Unit = {}
+    var onUserInteraction: () -> Unit = {}
 
     private var startedAtTop = false
     private var isDragging = false
@@ -778,6 +945,7 @@ private class PullToRefreshWebContainer(context: Context) : FrameLayout(context)
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                onUserInteraction()
                 isDragging = false
                 currentPullPx = 0f
                 downX = ev.x
@@ -955,6 +1123,7 @@ fun BrowserWebViewHost(
     onOpenUrlInNewTab: (String) -> Unit,
     onHiddenLinkRequested: (tabId: String, hiddenUrl: String, mainUrl: String?) -> Unit = { _, _, _ -> },
     onPageLoadError: (tabId: String, error: WebLoadError) -> Unit = { _, _ -> },
+    onReloadLoopDetected: (tabId: String, url: String) -> Unit = { _, _ -> },
     onFindMatchesUpdated: (Int, Int) -> Unit,
     onLongPressLink: (LinkContextAction) -> Unit,
     onElementPicked: (String, String, String) -> Unit,
@@ -993,6 +1162,7 @@ fun BrowserWebViewHost(
     val latestOnOpenUrlInNewTab by rememberUpdatedState(onOpenUrlInNewTab)
     val latestOnHiddenLinkRequested by rememberUpdatedState(onHiddenLinkRequested)
     val latestOnPageLoadError by rememberUpdatedState(onPageLoadError)
+    val latestOnReloadLoopDetected by rememberUpdatedState(onReloadLoopDetected)
     val latestOnInstallChromeStoreExtension by rememberUpdatedState(onInstallChromeStoreExtension)
     val latestOnVisitedHistoryUpdated by rememberUpdatedState(onVisitedHistoryUpdated)
 
@@ -1025,7 +1195,9 @@ fun BrowserWebViewHost(
                 container.pullEnabled = !tab.isHome && !tab.isElementPickerActive && !tab.hasRenderCrash
                 container.isRefreshing = pullRefreshing
                 container.onPullFractionChanged = { fraction -> pullFraction = fraction }
+                container.onUserInteraction = { pool.resetReloadLoopGuard(tab.id) }
                 container.onRefreshTriggered = {
+                    pool.resetReloadLoopGuard(tab.id)
                     pullFraction = 0f
                     pullRefreshing = true
                     latestOnPullToRefresh()
@@ -1212,7 +1384,8 @@ fun BrowserWebViewHost(
                             }
 
                             val currentSettings = latestSettings
-                            val useOkHttpDohFallback = !DohTunnelProxy.isProxyOverrideActive()
+                            val inLoopCompat = pool.isLoopCompatMode(tab.id, reqUrl)
+                            val useOkHttpDohFallback = !DohTunnelProxy.isProxyOverrideActive() && !inLoopCompat
                             if (request.isForMainFrame) {
                                 if (useOkHttpDohFallback &&
                                     DohHttpTransport.shouldInterceptWithDoh(
@@ -1328,15 +1501,14 @@ fun BrowserWebViewHost(
                             }
 
                             if (request.isForMainFrame) {
+                                val compatBypass = pool.isLoopCompatMode(tab.id, targetStr)
                                 if (scheme == "http") {
                                     val wasJustAutoUpgraded = pool.wasRecentlyAutoUpgradedHost(tab.id, targetStr)
-                                    if (request.isRedirect ||
-                                        (wasJustAutoUpgraded && currentPageUrl.startsWith("https://", ignoreCase = true))
-                                    ) {
+                                    if (wasJustAutoUpgraded || request.isRedirect) {
                                         if (wasJustAutoUpgraded) {
                                             WebSecurityPolicy.allowHttpFallbackForUrl(targetStr)
                                         }
-                                    } else if (latestSettings.httpsFirstEnabled && !isBypassed) {
+                                    } else if (latestSettings.httpsFirstEnabled && !isBypassed && !compatBypass) {
                                         val upgraded = WebSecurityPolicy.computeHttpsUpgradeUrl(
                                             rawUrl = targetStr,
                                             httpsFirstEnabled = true,
@@ -1345,6 +1517,7 @@ fun BrowserWebViewHost(
                                         if (upgraded != null) {
                                             pool.markDirectLoadUrl(tab.id, upgraded)
                                             pool.markAutoHttpsUpgrade(tab.id, upgraded)
+                                            pool.markActiveNavigationUrl(tab.id, upgraded)
                                             view?.loadUrl(upgraded)
                                             return true
                                         }
@@ -1371,7 +1544,7 @@ fun BrowserWebViewHost(
                                     return true
                                 }
 
-                                if (!request.isRedirect && !WebSecurityPolicy.isGoogleAuthUrl(targetStr)) {
+                                if (!request.isRedirect && !compatBypass && !WebSecurityPolicy.isGoogleAuthUrl(targetStr)) {
                                     val targetHost = target.host?.lowercase()?.removePrefix("www.")
                                     val override = targetHost?.let { h ->
                                         latestSiteSettings.firstOrNull { it.host.equals(h, ignoreCase = true) }
@@ -1381,6 +1554,7 @@ fun BrowserWebViewHost(
                                         val rewritten = rewriteUrlForDesktopMode(targetStr, desktopMode = true)
                                         if (rewritten != targetStr && pool.allowDesktopRewrite(tab.id, rewritten)) {
                                             pool.markDirectLoadUrl(tab.id, rewritten)
+                                            pool.markActiveNavigationUrl(tab.id, rewritten)
                                             view?.loadUrl(rewritten)
                                             return true
                                         }
@@ -1391,6 +1565,7 @@ fun BrowserWebViewHost(
                                 val targetSiteOverride = targetHost?.let { h ->
                                     latestSiteSettings.firstOrNull { it.host.equals(h, ignoreCase = true) }
                                 }
+                                pool.markActiveNavigationUrl(tab.id, targetStr)
                                 applyWebSettingsIfChanged(
                                     pool = pool,
                                     tabId = tab.id,
@@ -1409,6 +1584,16 @@ fun BrowserWebViewHost(
                         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                             val safeUrl = url ?: return
                             if (safeUrl == "about:blank" || safeUrl.startsWith("chrome-error://")) return
+                            pool.markActiveNavigationUrl(tab.id, safeUrl)
+                            val loopAction = pool.recordNavigationAndCheckLoop(tab.id, safeUrl)
+                            if (loopAction == ReloadLoopAction.STOP_LOOP) {
+                                view?.stopLoading()
+                                wv.post { latestOnReloadLoopDetected(tab.id, safeUrl) }
+                                return
+                            }
+                            val inLoopCompat = loopAction == ReloadLoopAction.ENABLE_COMPAT_BYPASS ||
+                                pool.isLoopCompatMode(tab.id, safeUrl)
+
                             seenCapturedUrls.clear()
                             pool.clearTapSnapshot(tab.id)
                             appAudioManager?.setWebAudioDspActive(tab.id, false)
@@ -1435,7 +1620,7 @@ fun BrowserWebViewHost(
                             }
                             val isCloudflarePage = isCloudflareVerificationUrl(safeUrl)
                             val isGoogleAuthPage = WebSecurityPolicy.isGoogleAuthUrl(safeUrl)
-                            if (!isCloudflarePage && !isGoogleAuthPage) {
+                            if (!isCloudflarePage && !isGoogleAuthPage && !inLoopCompat) {
                                 val token = pool.getExtensionBridgeToken(tab.id)
                                 latestExtensions.filter { it.enabled }.forEach { ext ->
                                     val js = ChromeExtensionEngine.buildInjectionPayloadForPage(
@@ -1460,6 +1645,7 @@ fun BrowserWebViewHost(
                         override fun onPageFinished(view: WebView?, url: String?) {
                             val safeUrl = url ?: return
                             if (safeUrl == "about:blank" || safeUrl.startsWith("chrome-error://")) return
+                            val inLoopCompat = pool.isLoopCompatMode(tab.id, safeUrl)
                             val pageTitle = view?.title.orEmpty()
                             val isCloudflarePage = isCloudflareVerificationUrl(safeUrl) ||
                                 pageTitle.contains("Just a moment", ignoreCase = true) ||
@@ -1481,7 +1667,8 @@ fun BrowserWebViewHost(
                                 runCatching { CookieManager.getInstance().flush() }
                             }
 
-                            if (!isCloudflarePage &&
+                            if (!inLoopCompat &&
+                                !isCloudflarePage &&
                                 !isGoogleAuthPage &&
                                 currentSettings.adBlockEnabled &&
                                 currentSettings.cosmeticFilterEnabled &&
@@ -1496,13 +1683,17 @@ fun BrowserWebViewHost(
                                 )
                             }
 
-                            if (!isCloudflarePage && !isGoogleAuthPage && (siteOverride?.forceContextMenu == true || currentSettings.forceContextMenuEnabled)) {
+                            if (!inLoopCompat &&
+                                !isCloudflarePage &&
+                                !isGoogleAuthPage &&
+                                (siteOverride?.forceContextMenu == true || currentSettings.forceContextMenuEnabled)
+                            ) {
                                 view?.evaluateJavascript(FORCE_CONTEXT_MENU_JS, null)
                             }
 
-                            if (isGoogleAuthPage) {
+                            if (!inLoopCompat && isGoogleAuthPage) {
                                 view?.evaluateJavascript(LOGIN_WATCHER_JS, null)
-                            } else if (!isCloudflarePage) {
+                            } else if (!inLoopCompat && !isCloudflarePage) {
                                 // Run matching enabled userscripts
                                 latestUserscripts
                                     .filter { it.enabled && matchesUrlPattern(safeUrl, it.urlPattern) }
@@ -1589,6 +1780,7 @@ fun BrowserWebViewHost(
                                 view?.canGoForward() == true
                             )
                             if (!isReload &&
+                                !pool.isLoopCompatMode(tab.id, safeUrl) &&
                                 !isCloudflareVerificationUrl(safeUrl) &&
                                 !WebSecurityPolicy.isGoogleAuthUrl(safeUrl) &&
                                 pool.shouldInjectForVisitedHistory(tab.id, safeUrl)
@@ -1872,16 +2064,24 @@ fun BrowserWebViewHost(
                     }
                 }
 
+                val liveUrl = webView.url?.takeIf { it.isNotBlank() && it != "about:blank" }
+                    ?: pool.getActiveNavigationUrl(tab.id)
+                    ?: tab.url
+                val liveHost = HiddenLinkGuard.extractHost(liveUrl)
+                val liveSiteOverride = liveHost?.let { host ->
+                    latestSiteSettings.firstOrNull { it.host.equals(host, ignoreCase = true) }
+                } ?: siteOverride
+
                 applyWebSettingsIfChanged(
                     pool = pool,
                     tabId = tab.id,
                     webView = webView,
                     settings = latestSettings,
-                    siteOverride = siteOverride,
+                    siteOverride = liveSiteOverride,
                     isIncognito = tab.isIncognito,
                     isDesktopMode = tab.isDesktopMode,
                     isDarkTheme = latestDark,
-                    currentUrl = tab.url
+                    currentUrl = liveUrl
                 )
 
                 if (container.childCount != 1 || container.getChildAt(0) !== webView) {
@@ -2267,6 +2467,7 @@ private fun syncAuthProfileBeforeLoad(
     tabId: String,
     targetUrl: String
 ) {
+    pool.markActiveNavigationUrl(tabId, targetUrl)
     val prev = pool.getAppliedConfig(tabId) ?: return
     val isGoogleAuth = WebSecurityPolicy.isGoogleAuthUrl(targetUrl)
     val useRealChrome = WebSecurityPolicy.usesRealGoogleWebProfile(targetUrl)
@@ -2432,20 +2633,38 @@ fun executeWebViewCommand(
         is WebViewCommand.LoadUrl -> pool.get(cmd.tabId)?.let {
             syncAuthProfileBeforeLoad(pool, it, cmd.tabId, cmd.url)
             if (!pool.consumeDuplicateInitialLoad(cmd.tabId, cmd.url)) {
+                pool.resetReloadLoopGuard(cmd.tabId)
                 pool.markDirectLoadUrl(cmd.tabId, cmd.url)
+                pool.markActiveNavigationUrl(cmd.tabId, cmd.url)
                 it.loadUrl(cmd.url)
             }
         }
         is WebViewCommand.LoadUrlBypassHiddenGuard -> pool.get(cmd.tabId)?.let {
             syncAuthProfileBeforeLoad(pool, it, cmd.tabId, cmd.url)
             if (!pool.consumeDuplicateInitialLoad(cmd.tabId, cmd.url)) {
+                pool.resetReloadLoopGuard(cmd.tabId)
                 pool.markDirectLoadUrl(cmd.tabId, cmd.url)
+                pool.markActiveNavigationUrl(cmd.tabId, cmd.url)
                 it.loadUrl(cmd.url)
             }
         }
-        is WebViewCommand.GoBack -> pool.get(cmd.tabId)?.let { if (it.canGoBack()) it.goBack() }
-        is WebViewCommand.GoForward -> pool.get(cmd.tabId)?.let { if (it.canGoForward()) it.goForward() }
-        is WebViewCommand.Reload -> pool.get(cmd.tabId)?.reload()
+        is WebViewCommand.GoBack -> pool.get(cmd.tabId)?.let {
+            if (it.canGoBack()) {
+                pool.resetReloadLoopGuard(cmd.tabId)
+                it.goBack()
+            }
+        }
+        is WebViewCommand.GoForward -> pool.get(cmd.tabId)?.let {
+            if (it.canGoForward()) {
+                pool.resetReloadLoopGuard(cmd.tabId)
+                it.goForward()
+            }
+        }
+        is WebViewCommand.Reload -> pool.get(cmd.tabId)?.let {
+            pool.resetReloadLoopGuard(cmd.tabId)
+            pool.clearDesktopRewriteCooldown(cmd.tabId)
+            it.reload()
+        }
         is WebViewCommand.StopLoading -> pool.get(cmd.tabId)?.stopLoading()
         is WebViewCommand.DestroyTab -> pool.destroy(cmd.tabId)
         is WebViewCommand.FindInPage -> pool.get(cmd.tabId)?.findAllAsync(cmd.query)
@@ -2539,10 +2758,26 @@ fun executeWebViewCommand(
         is WebViewCommand.ApplyDesktopModeAndReload -> {
             pool.get(cmd.tabId)?.let { wv ->
                 val effectiveUrl = cmd.targetUrl.ifBlank { wv.url.orEmpty() }
+                val prevConfig = pool.getAppliedConfig(cmd.tabId)
+                val desktopChanged = prevConfig != null && prevConfig.isDesktopMode != cmd.desktopMode
+                if (!desktopChanged &&
+                    cmd.targetUrl.isNotBlank() &&
+                    pool.consumeDuplicateInitialLoad(
+                        tabId = cmd.tabId,
+                        url = cmd.targetUrl,
+                        expectedDesktopMode = cmd.desktopMode
+                    )
+                ) {
+                    return@let
+                }
+
+                pool.resetReloadLoopGuard(cmd.tabId)
+                if (desktopChanged) {
+                    pool.clearDesktopRewriteCooldown(cmd.tabId)
+                }
+
                 val isGoogleAuth = WebSecurityPolicy.isGoogleAuthUrl(effectiveUrl)
                 val useRealChrome = WebSecurityPolicy.usesRealGoogleWebProfile(effectiveUrl)
-                val prevConfig = pool.getAppliedConfig(cmd.tabId)
-                val desktopChanged = prevConfig?.isDesktopMode != cmd.desktopMode
                 applyUserAgentAndHints(
                     context = wv.context,
                     ws = wv.settings,
@@ -2560,18 +2795,13 @@ fun executeWebViewCommand(
                         )
                     )
                 }
-                if (!desktopChanged &&
-                    cmd.targetUrl.isNotBlank() &&
-                    pool.consumeDuplicateInitialLoad(cmd.tabId, cmd.targetUrl)
-                ) {
-                    return@let
-                }
                 val currentUrl = wv.url.orEmpty()
                 if (cmd.targetUrl.isNotBlank() &&
                     cmd.targetUrl != HOME_URL &&
                     (cmd.targetUrl != currentUrl || currentUrl.startsWith("chrome-error://"))
                 ) {
                     pool.markDirectLoadUrl(cmd.tabId, cmd.targetUrl)
+                    pool.markActiveNavigationUrl(cmd.tabId, cmd.targetUrl)
                     wv.loadUrl(cmd.targetUrl)
                 } else {
                     wv.reload()

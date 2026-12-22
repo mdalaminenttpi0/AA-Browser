@@ -118,6 +118,9 @@ object ExtensionRuntimeBus {
     private val tabWebViews = ConcurrentHashMap<String, WeakReference<WebView>>()
     private val proxyConfigs = ConcurrentHashMap<String, ExtensionProxySpec>()
     private val dynamicDnrRulesByExt = ConcurrentHashMap<String, List<DnrRuleSpec>>()
+    private val reloadTimestampsByExt = ConcurrentHashMap<String, MutableList<Long>>()
+    @Volatile
+    private var lastRestoredSignature: String? = null
     private val enabledRulesetsByExt = ConcurrentHashMap<String, Set<String>>()
     private val dynamicScriptsByExt = ConcurrentHashMap<String, List<ExtContentScript>>()
 
@@ -203,9 +206,25 @@ object ExtensionRuntimeBus {
     }
 
     fun restorePersistedRuntimeState(context: Context, enabledExtensions: List<ExtensionEntity>) {
-        val enabledIds = enabledExtensions.filter { it.enabled }.map { it.id }.toSet()
+        val enabledList = enabledExtensions.filter { it.enabled }.sortedBy { it.id }
+        val enabledIds = enabledList.map { it.id }.toSet()
         val sp = context.getSharedPreferences("aa_ext_runtime_meta", Context.MODE_PRIVATE)
         val proxyMapJson = sp.getString("proxy_configs", null)
+        val sigBuilder = StringBuilder()
+        sigBuilder.append(enabledList.joinToString(",") { "${it.id}:${it.version}" }).append('|')
+        sigBuilder.append(proxyMapJson.orEmpty()).append('|')
+        enabledList.forEach { ext ->
+            sigBuilder.append(ext.id).append('=')
+                .append(sp.getString("dnr_dyn_${ext.id}", null).orEmpty()).append(';')
+                .append(sp.getString("dnr_sets_${ext.id}", null).orEmpty()).append(';')
+                .append(sp.getString("dyn_scripts_${ext.id}", null).orEmpty()).append('|')
+        }
+        val signature = sigBuilder.toString()
+        if (signature == lastRestoredSignature) {
+            return
+        }
+        lastRestoredSignature = signature
+
         if (!proxyMapJson.isNullOrBlank()) {
             runCatching {
                 val obj = JSONObject(proxyMapJson)
@@ -240,8 +259,7 @@ object ExtensionRuntimeBus {
         }
         refreshActiveProxy()
 
-        enabledExtensions.forEach { ext ->
-            if (!ext.enabled) return@forEach
+        enabledList.forEach { ext ->
             sp.getString("dnr_dyn_${ext.id}", null)?.let { raw ->
                 runCatching {
                     val arr = JSONArray(raw)
@@ -794,8 +812,36 @@ object ExtensionRuntimeBus {
         _hostCommands.tryEmit(ExtensionHostCommand.OpenOptionsPage(extId))
     }
 
+    internal fun allowReloadActiveTab(
+        extId: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val cleanId = extId.ifBlank { "_global" }
+        synchronized(reloadTimestampsByExt) {
+            val history = reloadTimestampsByExt.getOrPut(cleanId) { mutableListOf() }
+            history.removeAll { ts -> (nowMs - ts) !in 0L..20_000L }
+            val lastTs = history.lastOrNull()
+            if (lastTs != null && (nowMs - lastTs) in 0L until 4_000L) {
+                return false
+            }
+            if (history.size >= 3) {
+                return false
+            }
+            history.add(nowMs)
+            return true
+        }
+    }
+
+    internal fun clearReloadHistoryForTesting() {
+        synchronized(reloadTimestampsByExt) {
+            reloadTimestampsByExt.clear()
+        }
+    }
+
     fun requestReloadActiveTab(extId: String) {
-        _hostCommands.tryEmit(ExtensionHostCommand.ReloadActiveTab(extId))
+        if (allowReloadActiveTab(extId)) {
+            _hostCommands.tryEmit(ExtensionHostCommand.ReloadActiveTab(extId))
+        }
     }
 
     internal fun parseDnrRuleArray(arr: JSONArray, extId: String, extName: String): List<DnrRuleSpec> {

@@ -1236,6 +1236,7 @@ fun AABrowseApp(
                                                     viewModel.recoverFromRendererCrash(crashedTabId)
                                                 },
                                                 onPageLoadError = viewModel::onPageLoadError,
+                                                onReloadLoopDetected = viewModel::onReloadLoopStopped,
                                                 onPullToRefresh = {
                                                     viewModel.reloadPage()
                                                 },

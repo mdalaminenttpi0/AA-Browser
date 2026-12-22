@@ -127,11 +127,15 @@ class ExtensionJsBridge(
             while (keys.hasNext()) {
                 val key = keys.next()
                 val raw = obj.get(key)
-                val oldVal = if (sp.contains(key)) parseStoredValue(sp.getString(key, null)) else null
+                val existed = sp.contains(key)
+                val oldVal = if (existed) parseStoredValue(sp.getString(key, null)) else null
                 editor.putString(key, JSONObject().put("v", raw).toString())
-                val delta = JSONObject().put("newValue", raw)
-                if (oldVal != null) delta.put("oldValue", oldVal)
-                changes.put(key, delta)
+                val unchanged = existed && (oldVal?.toString() == raw.toString())
+                if (!unchanged) {
+                    val delta = JSONObject().put("newValue", raw)
+                    if (oldVal != null) delta.put("oldValue", oldVal)
+                    changes.put(key, delta)
+                }
             }
             editor.apply()
             if (changes.length() > 0) {
@@ -618,13 +622,15 @@ object ChromeExtensionEngine {
                             try {
                                 if (window.AABrowseExtBridge && bridgeToken && items) {
                                     window.AABrowseExtBridge.setStorage(bridgeToken, extId, JSON.stringify(items));
-                                    var changes = {};
-                                    Object.keys(items).forEach(function(k) {
-                                        changes[k] = { newValue: items[k] };
-                                    });
-                                    storageListeners.forEach(function(fn) {
-                                        try { fn(changes, areaName); } catch(e) {}
-                                    });
+                                    if (runtimeContext !== 'tab') {
+                                        var changes = {};
+                                        Object.keys(items).forEach(function(k) {
+                                            changes[k] = { newValue: items[k] };
+                                        });
+                                        storageListeners.forEach(function(fn) {
+                                            try { fn(changes, areaName); } catch(e) {}
+                                        });
+                                    }
                                 }
                             } catch (e) {}
                             return resolvePromiseOrCallback(undefined, cb);

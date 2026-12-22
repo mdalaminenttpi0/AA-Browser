@@ -242,6 +242,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     private val _webViewCommands = MutableSharedFlow<WebViewCommand>(extraBufferCapacity = 32)
     val webViewCommands: SharedFlow<WebViewCommand> = _webViewCommands.asSharedFlow()
+    private var lastOmniboxSubmission: Triple<String, String, Long>? = null
 
     private val _findMatchCounts = MutableStateFlow(0 to 0)
     val findMatchCounts: StateFlow<Pair<Int, Int>> = _findMatchCounts.asStateFlow()
@@ -417,6 +418,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         )
         if (upgraded != null) {
             autoUpgradedTabUrls[tabId] = upgraded
+            WebSecurityPolicy.markAutoUpgradedUrl(upgraded)
             return upgraded
         }
         autoUpgradedTabUrls.remove(tabId)
@@ -428,6 +430,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val tab = currentTab()
         val effectiveDesktop = effectiveDesktopModeFor(rawResolved, tab.isDesktopMode)
         val resolved = upgradeUrlIfHttpsFirst(tab.id, rewriteUrlForDesktopMode(rawResolved, effectiveDesktop))
+        val now = System.currentTimeMillis()
+        val prevSubmit = lastOmniboxSubmission
+        if (prevSubmit != null &&
+            prevSubmit.first == tab.id &&
+            prevSubmit.second == resolved &&
+            (now - prevSubmit.third) in 0L..350L
+        ) {
+            return
+        }
+        lastOmniboxSubmission = Triple(tab.id, resolved, now)
         updateTab(tab.id) {
             it.copy(
                 url = resolved,
@@ -821,6 +833,17 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 webError = enrichedError
             )
         }
+    }
+
+    fun onReloadLoopStopped(tabId: String, url: String) {
+        updateTab(tabId) {
+            it.copy(
+                isLoading = false,
+                progress = 0
+            )
+        }
+        val host = HiddenLinkGuard.extractHost(url) ?: "this page"
+        _snackbarMessages.tryEmit("Paused rapid auto-reload on $host")
     }
 
     fun retryWithCloudflareDoh(tabId: String) {
