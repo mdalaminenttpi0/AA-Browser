@@ -47,7 +47,8 @@ object DohTunnelProxy {
         val rewrittenRequestLine: String
     )
 
-    private const val CONNECT_TIMEOUT_MS = 2800
+    private const val CONNECT_TIMEOUT_MS = 4200
+    private const val HAPPY_EYEBALLS_STAGGER_MS = 300L
     private const val RELAY_IDLE_TIMEOUT_MS = 60_000
     private const val MAX_HEADER_BYTES = 64 * 1024
 
@@ -91,15 +92,18 @@ object DohTunnelProxy {
 
     fun getActiveExtensionProxy(): ExtensionProxySpec? = activeExtensionProxy
 
-    fun syncWithWebView(provider: DnsProvider, customUrl: String) {
-        val needProxy: Boolean
+    fun syncWithWebView(
+        provider: DnsProvider,
+        customUrl: String,
+        onReady: (() -> Unit)? = null
+    ) {
         synchronized(lock) {
             currentProvider = provider
             currentCustomUrl = customUrl
             DohHttpTransport.updateActiveConfig(provider, customUrl)
 
             val extProxy = activeExtensionProxy
-            needProxy = (provider != DnsProvider.SYSTEM) ||
+            val needProxy = (provider != DnsProvider.SYSTEM) ||
                 DohHttpTransport.hasAnyFallbackHost() ||
                 (extProxy?.isActiveFixedProxy == true)
             if (needProxy) {
@@ -107,7 +111,7 @@ object DohTunnelProxy {
             }
         }
         runOnMainThread {
-            applyProxyOverrideOnMainThread()
+            applyProxyOverrideOnMainThread(onReady)
         }
     }
 
@@ -121,7 +125,8 @@ object DohTunnelProxy {
     }
 
     @SuppressLint("RequiresFeature")
-    private fun applyProxyOverrideOnMainThread() {
+    private fun applyProxyOverrideOnMainThread(onReady: (() -> Unit)? = null) {
+        var immediateCallback = false
         synchronized(lock) {
             val needProxy = (currentProvider != DnsProvider.SYSTEM) ||
                 DohHttpTransport.hasAnyFallbackHost() ||
@@ -129,24 +134,31 @@ object DohTunnelProxy {
             if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
                 proxyApplied.set(false)
                 appliedPort = -1
-                return
+                immediateCallback = true
+                return@synchronized
             }
 
             if (!needProxy) {
                 if (proxyApplied.getAndSet(false)) {
                     appliedPort = -1
-                    runCatching {
-                        ProxyController.getInstance().clearProxyOverride(directExecutor) {}
-                    }
+                    val startedClear = runCatching {
+                        ProxyController.getInstance().clearProxyOverride(directExecutor) {
+                            onReady?.invoke()
+                        }
+                    }.isSuccess
+                    if (!startedClear) immediateCallback = true
+                } else {
+                    immediateCallback = true
                 }
-                return
+                return@synchronized
             }
 
             val port = ensureStartedLocked()
             if (port <= 0) {
                 proxyApplied.set(false)
                 appliedPort = -1
-                return
+                immediateCallback = true
+                return@synchronized
             }
 
             if (!proxyApplied.get() || appliedPort != port) {
@@ -158,14 +170,22 @@ object DohTunnelProxy {
                     .addBypassRule("*.aabrowse.local")
                     .build()
                 runCatching {
-                    ProxyController.getInstance().setProxyOverride(config, directExecutor) {}
-                    appliedPort = port
-                    proxyApplied.set(true)
+                    ProxyController.getInstance().setProxyOverride(config, directExecutor) {
+                        appliedPort = port
+                        proxyApplied.set(true)
+                        onReady?.invoke()
+                    }
                 }.onFailure {
                     proxyApplied.set(false)
                     appliedPort = -1
+                    immediateCallback = true
                 }
+            } else {
+                immediateCallback = true
             }
+        }
+        if (immediateCallback) {
+            onReady?.invoke()
         }
     }
 
@@ -493,17 +513,62 @@ object DohTunnelProxy {
     private fun connectFirstReachable(addresses: List<InetAddress>, port: Int): Socket? {
         if (addresses.isEmpty()) return null
         val ordered = (addresses.filterIsInstance<Inet4Address>() + addresses.filterNot { it is Inet4Address })
-            .take(4)
-        for (addr in ordered) {
-            val sock = Socket()
-            try {
-                sock.connect(InetSocketAddress(addr, port), CONNECT_TIMEOUT_MS)
-                return sock
-            } catch (_: Exception) {
-                runCatching { sock.close() }
+            .distinct()
+            .take(3)
+        if (ordered.size == 1) {
+            return connectSingleAddress(ordered.first(), port)
+        }
+
+        // Staggered IPv4-first connection race across top 2 addresses so a stalled edge IP fails over quickly
+        val winner = java.util.concurrent.atomic.AtomicReference<Socket?>(null)
+        val firstFinished = java.util.concurrent.CountDownLatch(1)
+        val allFinished = java.util.concurrent.CountDownLatch(2)
+
+        fun launchConnect(addr: InetAddress) {
+            workerPool.execute {
+                val sock = Socket()
+                try {
+                    sock.connect(InetSocketAddress(addr, port), CONNECT_TIMEOUT_MS)
+                    if (!winner.compareAndSet(null, sock)) {
+                        runCatching { sock.close() }
+                    } else {
+                        firstFinished.countDown()
+                    }
+                } catch (_: Exception) {
+                    runCatching { sock.close() }
+                } finally {
+                    if (allFinished.count == 1L) {
+                        firstFinished.countDown()
+                    }
+                    allFinished.countDown()
+                }
             }
         }
-        return null
+
+        launchConnect(ordered[0])
+        runCatching {
+            firstFinished.await(HAPPY_EYEBALLS_STAGGER_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
+        winner.get()?.let { return it }
+
+        launchConnect(ordered[1])
+        runCatching {
+            allFinished.await((CONNECT_TIMEOUT_MS + 500).toLong(), java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
+        winner.get()?.let { return it }
+
+        return ordered.getOrNull(2)?.let { connectSingleAddress(it, port) }
+    }
+
+    private fun connectSingleAddress(addr: InetAddress, port: Int): Socket? {
+        val sock = Socket()
+        return try {
+            sock.connect(InetSocketAddress(addr, port), CONNECT_TIMEOUT_MS)
+            sock
+        } catch (_: Exception) {
+            runCatching { sock.close() }
+            null
+        }
     }
 
     private fun relayBidirectional(client: Socket, upstream: Socket) {

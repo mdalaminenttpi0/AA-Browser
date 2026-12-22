@@ -671,15 +671,15 @@ class BrowserLogicTest {
         val defaultWebViewUa =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/AP1A.240305.019; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/133.0.6943.50 Mobile Safari/537.36"
         val uas = com.example.browser.buildBrowserUserAgents(defaultWebViewUa)
-        assertEquals("158.0.0.0", uas.chromeVersion)
-        assertEquals("158", uas.chromeMajorVersion)
+        assertEquals("133.0.6943.50", uas.chromeVersion)
+        assertEquals("133", uas.chromeMajorVersion)
         assertEquals(
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.6943.50 Safari/537.36",
             uas.desktopUserAgent
         )
         assertFalse(uas.mobileUserAgent.contains("; wv"))
         assertFalse(uas.mobileUserAgent.contains("Version/4.0"))
-        assertTrue(uas.mobileUserAgent.contains("Chrome/158.0.0.0"))
+        assertTrue(uas.mobileUserAgent.contains("Chrome/133.0.6943.50"))
 
         val futureWebViewUa =
             "Mozilla/5.0 (Linux; Android 16; Pixel 10; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/160.0.7500.12 Mobile Safari/537.36"
@@ -2145,6 +2145,69 @@ class BrowserLogicTest {
                 "t_auth",
                 "https://accounts.google.com/v3/signin/challenge?step=5",
                 nowMs = t0 + 2_000L
+            )
+        )
+    }
+
+    @Test
+    fun dohHttpTransport_promotesPreferredWorkingEndpoint() {
+        val base = listOf(
+            "https://1.1.1.1/dns-query",
+            "https://1.0.0.1/dns-query",
+            "https://8.8.8.8/resolve"
+        )
+        assertEquals(base, com.example.browser.DohHttpTransport.reorderEndpointsWithPreferred(base, null))
+        assertEquals(
+            base,
+            com.example.browser.DohHttpTransport.reorderEndpointsWithPreferred(base, "https://unknown.example/dns")
+        )
+        assertEquals(
+            listOf(
+                "https://8.8.8.8/resolve",
+                "https://1.1.1.1/dns-query",
+                "https://1.0.0.1/dns-query"
+            ),
+            com.example.browser.DohHttpTransport.reorderEndpointsWithPreferred(base, "https://8.8.8.8/resolve")
+        )
+    }
+
+    @Test
+    fun browserViewModel_classifiesTimeoutAndConnectivityFailuresForAutoDohRetry() {
+        assertTrue(
+            com.example.browser.BrowserViewModel.isTimeoutOrConnectivityFailure(
+                com.example.browser.WebLoadError(
+                    errorCode = -8,
+                    description = "net::ERR_TIMED_OUT",
+                    failingUrl = "https://trickbd.com/"
+                )
+            )
+        )
+        assertTrue(
+            com.example.browser.BrowserViewModel.isTimeoutOrConnectivityFailure(
+                com.example.browser.WebLoadError(
+                    errorCode = -1,
+                    description = "net::ERR_CONNECTION_TIMED_OUT",
+                    failingUrl = "https://trickbd.com/"
+                )
+            )
+        )
+        assertFalse(
+            com.example.browser.BrowserViewModel.isTimeoutOrConnectivityFailure(
+                com.example.browser.WebLoadError(
+                    errorCode = -2,
+                    description = "net::ERR_INTERNET_DISCONNECTED",
+                    failingUrl = "https://trickbd.com/"
+                )
+            )
+        )
+        assertFalse(
+            com.example.browser.BrowserViewModel.isTimeoutOrConnectivityFailure(
+                com.example.browser.WebLoadError(
+                    errorCode = -11,
+                    description = "SSL certificate invalid",
+                    failingUrl = "https://trickbd.com/",
+                    isSecurityError = true
+                )
             )
         )
     }

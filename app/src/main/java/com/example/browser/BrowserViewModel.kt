@@ -5,9 +5,12 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.webkit.CookieManager
 import android.webkit.WebStorage
+import android.webkit.WebViewClient
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -277,6 +280,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private var downloadPollerJob: Job? = null
     private val activeDownloadJobs = ConcurrentHashMap<Long, Job>()
     private val autoUpgradedTabUrls = ConcurrentHashMap<String, String>()
+    private val autoDohFallbackAttempted = ConcurrentHashMap.newKeySet<String>()
     private var lastRecordedHistoryUrl: Pair<String, String>? = null
 
     init {
@@ -440,6 +444,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         lastOmniboxSubmission = Triple(tab.id, resolved, now)
+        clearAutoDohAttemptsForTab(tab.id)
         updateTab(tab.id) {
             it.copy(
                 url = resolved,
@@ -622,6 +627,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
 
         _loginFormTabIds.update { it - tabId }
+        clearAutoDohAttemptsForTab(tabId)
         _webViewCommands.tryEmit(WebViewCommand.DestroyTab(tabId))
         val remaining = currentList.filterNot { it.id == tabId }
         if (remaining.isEmpty()) {
@@ -661,7 +667,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun closeAllTabs(incognitoOnly: Boolean = false) {
         val toDestroy = if (incognitoOnly) _tabs.value.filter { it.isIncognito } else _tabs.value
         _loginFormTabIds.update { it - toDestroy.map { tab -> tab.id }.toSet() }
-        toDestroy.forEach { _webViewCommands.tryEmit(WebViewCommand.DestroyTab(it.id)) }
+        toDestroy.forEach {
+            clearAutoDohAttemptsForTab(it.id)
+            _webViewCommands.tryEmit(WebViewCommand.DestroyTab(it.id))
+        }
 
         val remaining = if (incognitoOnly) _tabs.value.filterNot { it.isIncognito } else emptyList()
         if (remaining.isEmpty()) {
@@ -680,6 +689,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun goHome() {
         val tab = currentTab()
         _loginFormTabIds.update { it - tab.id }
+        clearAutoDohAttemptsForTab(tab.id)
         _webViewCommands.tryEmit(WebViewCommand.DestroyTab(tab.id))
         updateTab(tab.id) {
             it.copy(
@@ -715,6 +725,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val tab = currentTab()
         if (tab.isHome) return
         if (tab.hasRenderCrash || tab.webError != null) {
+            clearAutoDohAttemptsForTab(tab.id)
             val targetUrl = tab.webError?.failingUrl?.takeIf { it.isNotBlank() } ?: tab.url
             updateTab(tab.id) {
                 it.copy(hasRenderCrash = false, webError = null, isLoading = true, progress = 10)
@@ -725,6 +736,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (tab.isLoading) {
             _webViewCommands.tryEmit(WebViewCommand.StopLoading(tab.id))
         } else {
+            clearAutoDohAttemptsForTab(tab.id)
             _webViewCommands.tryEmit(WebViewCommand.Reload(tab.id))
         }
     }
@@ -732,6 +744,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun reloadPage() {
         val tab = currentTab()
         if (tab.isHome) return
+        clearAutoDohAttemptsForTab(tab.id)
         if (tab.hasRenderCrash || tab.webError != null) {
             val targetUrl = tab.webError?.failingUrl?.takeIf { it.isNotBlank() } ?: tab.url
             updateTab(tab.id) {
@@ -812,6 +825,47 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun onPageLoadError(tabId: String, error: WebLoadError) {
+        val failingHost = HiddenLinkGuard.extractHost(error.failingUrl)
+            ?.trim()
+            ?.lowercase()
+            ?.removePrefix("www.")
+            ?.takeIf { it.isNotBlank() }
+        val attemptKey = failingHost?.let { "$tabId|$it" }
+        val canAutoRetry = failingHost != null &&
+            attemptKey != null &&
+            isTimeoutOrConnectivityFailure(error) &&
+            !DohHttpTransport.isFallbackEnabledForHost(failingHost) &&
+            hasActiveInternetConnection() &&
+            autoDohFallbackAttempted.add(attemptKey)
+
+        if (canAutoRetry && failingHost != null) {
+            DohHttpTransport.enableFallbackForHost(failingHost)
+            val currentSettings = settings.value
+            val effectiveProvider = if (currentSettings.dnsProvider == DnsProvider.SYSTEM) {
+                DnsProvider.CLOUDFLARE
+            } else {
+                currentSettings.dnsProvider
+            }
+            updateTab(tabId) {
+                it.copy(
+                    hasRenderCrash = false,
+                    webError = null,
+                    isLoading = true,
+                    progress = 20
+                )
+            }
+            DohTunnelProxy.syncWithWebView(
+                provider = effectiveProvider,
+                customUrl = currentSettings.customDnsUrl
+            ) {
+                _webViewCommands.tryEmit(
+                    WebViewCommand.LoadUrlBypassHiddenGuard(tabId, error.failingUrl)
+                )
+            }
+            _snackbarMessages.tryEmit("Retrying $failingHost via Cloudflare IPv4 DNS...")
+            return
+        }
+
         val upgradedUrl = autoUpgradedTabUrls.remove(tabId)
         val enrichedFallback = error.httpFallbackUrl ?: if (
             upgradedUrl != null &&
@@ -835,6 +889,21 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun clearAutoDohAttemptsForTab(tabId: String) {
+        val prefix = "$tabId|"
+        autoDohFallbackAttempted.removeIf { it.startsWith(prefix) }
+    }
+
+    private fun hasActiveInternetConnection(): Boolean {
+        return runCatching {
+            val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return@runCatching true
+            val network = cm.activeNetwork ?: return@runCatching false
+            val caps = cm.getNetworkCapabilities(network) ?: return@runCatching false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }.getOrDefault(true)
+    }
+
     fun onReloadLoopStopped(tabId: String, url: String) {
         updateTab(tabId) {
             it.copy(
@@ -852,10 +921,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val host = runCatching { Uri.parse(targetUrl).host }.getOrNull() ?: tab.displayHost
         DohHttpTransport.enableFallbackForHost(host)
         val currentSettings = settings.value
-        DohTunnelProxy.syncWithWebView(
-            if (currentSettings.dnsProvider == DnsProvider.SYSTEM) DnsProvider.CLOUDFLARE else currentSettings.dnsProvider,
-            currentSettings.customDnsUrl
-        )
+        val effectiveProvider = if (currentSettings.dnsProvider == DnsProvider.SYSTEM) {
+            DnsProvider.CLOUDFLARE
+        } else {
+            currentSettings.dnsProvider
+        }
         updateTab(tabId) {
             it.copy(
                 hasRenderCrash = false,
@@ -864,10 +934,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 progress = 15
             )
         }
-        if (targetUrl.isNotBlank() && targetUrl != HOME_URL) {
-            _webViewCommands.tryEmit(WebViewCommand.LoadUrlBypassHiddenGuard(tabId, targetUrl))
-        } else {
-            _webViewCommands.tryEmit(WebViewCommand.Reload(tabId))
+        DohTunnelProxy.syncWithWebView(
+            provider = effectiveProvider,
+            customUrl = currentSettings.customDnsUrl
+        ) {
+            if (targetUrl.isNotBlank() && targetUrl != HOME_URL) {
+                _webViewCommands.tryEmit(WebViewCommand.LoadUrlBypassHiddenGuard(tabId, targetUrl))
+            } else {
+                _webViewCommands.tryEmit(WebViewCommand.Reload(tabId))
+            }
         }
         _snackbarMessages.tryEmit("Retrying via 1.1.1.1 DNS (IPv4)...")
     }
@@ -2465,6 +2540,28 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     private fun updateTab(tabId: String, transform: (BrowserTab) -> BrowserTab) {
         _tabs.update { list -> list.map { if (it.id == tabId) transform(it) else it } }
+    }
+
+    companion object {
+        internal fun isTimeoutOrConnectivityFailure(error: WebLoadError): Boolean {
+            if (error.isSecurityError) return false
+            val upper = error.description.uppercase(java.util.Locale.ROOT)
+            if (upper.contains("ERR_INTERNET_DISCONNECTED")) return false
+            if (error.errorCode == WebViewClient.ERROR_TIMEOUT ||
+                error.errorCode == WebViewClient.ERROR_HOST_LOOKUP ||
+                error.errorCode == WebViewClient.ERROR_CONNECT ||
+                error.errorCode == WebViewClient.ERROR_IO
+            ) {
+                return true
+            }
+            return upper.contains("ERR_TIMED_OUT") ||
+                upper.contains("ERR_CONNECTION_TIMED_OUT") ||
+                upper.contains("ERR_NAME_NOT_RESOLVED") ||
+                upper.contains("ERR_CONNECTION_FAILED") ||
+                upper.contains("ERR_CONNECTION_REFUSED") ||
+                upper.contains("ERR_ADDRESS_UNREACHABLE") ||
+                upper.contains("ERR_CONNECTION_RESET")
+        }
     }
 
     class Factory(private val application: Application) : ViewModelProvider.Factory {

@@ -34,13 +34,16 @@ object DohHttpTransport {
     @Volatile
     private var activeCustomUrl: String = ""
 
+    @Volatile
+    private var lastWorkingEndpoint: String? = null
+
     private val bootstrapClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .proxy(Proxy.NO_PROXY)
             .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
-            .connectTimeout(1800, TimeUnit.MILLISECONDS)
-            .readTimeout(2000, TimeUnit.MILLISECONDS)
-            .callTimeout(2500, TimeUnit.MILLISECONDS)
+            .connectTimeout(3000, TimeUnit.MILLISECONDS)
+            .readTimeout(3500, TimeUnit.MILLISECONDS)
+            .callTimeout(4200, TimeUnit.MILLISECONDS)
             .retryOnConnectionFailure(false)
             .build()
     }
@@ -56,8 +59,8 @@ object DohHttpTransport {
             .proxy(Proxy.NO_PROXY)
             .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS, ConnectionSpec.CLEARTEXT))
             .dns(customDns)
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(24, TimeUnit.SECONDS)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(28, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
             .followRedirects(false)
             .followSslRedirects(false)
@@ -66,6 +69,9 @@ object DohHttpTransport {
     }
 
     fun updateActiveConfig(provider: DnsProvider, customUrl: String) {
+        if (activeProvider != provider || activeCustomUrl != customUrl) {
+            lastWorkingEndpoint = null
+        }
         activeProvider = provider
         activeCustomUrl = customUrl
     }
@@ -265,7 +271,10 @@ object DohHttpTransport {
             }
         }
 
-        val endpoints = buildDohEndpoints(provider, customUrl)
+        val endpoints = reorderEndpointsWithPreferred(
+            endpoints = buildDohEndpoints(provider, customUrl),
+            preferred = lastWorkingEndpoint
+        )
         for (endpoint in endpoints) {
             val ipv4 = queryDohEndpoint(endpoint, cleanHost, recordType = "A")
             val resolvedIps = if (ipv4.isNotEmpty()) {
@@ -279,6 +288,7 @@ object DohHttpTransport {
                     runCatching { InetAddress.getByName(ip) }.getOrNull()
                 }
                 if (inetList.isNotEmpty()) {
+                    lastWorkingEndpoint = endpoint
                     dnsCache[cleanHost] = CachedDns(inetList, now + CACHE_TTL_MS)
                     return inetList
                 }
@@ -334,6 +344,15 @@ object DohHttpTransport {
                 }
             }
         }
+    }
+
+    internal fun reorderEndpointsWithPreferred(
+        endpoints: List<String>,
+        preferred: String?
+    ): List<String> {
+        val cleanPref = preferred?.trim()?.takeIf { it.isNotBlank() } ?: return endpoints
+        if (cleanPref !in endpoints) return endpoints
+        return listOf(cleanPref) + endpoints.filterNot { it == cleanPref }
     }
 
     private fun queryDohEndpoint(
