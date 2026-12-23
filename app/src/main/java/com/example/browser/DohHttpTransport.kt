@@ -41,9 +41,9 @@ object DohHttpTransport {
         OkHttpClient.Builder()
             .proxy(Proxy.NO_PROXY)
             .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
-            .connectTimeout(3000, TimeUnit.MILLISECONDS)
-            .readTimeout(3500, TimeUnit.MILLISECONDS)
-            .callTimeout(4200, TimeUnit.MILLISECONDS)
+            .connectTimeout(4500, TimeUnit.MILLISECONDS)
+            .readTimeout(5000, TimeUnit.MILLISECONDS)
+            .callTimeout(6500, TimeUnit.MILLISECONDS)
             .retryOnConnectionFailure(false)
             .build()
     }
@@ -59,11 +59,31 @@ object DohHttpTransport {
             .proxy(Proxy.NO_PROXY)
             .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS, ConnectionSpec.CLEARTEXT))
             .dns(customDns)
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(28, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
-            .followRedirects(false)
-            .followSslRedirects(false)
+            .connectTimeout(18, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(18, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .addNetworkInterceptor { chain ->
+                val req = chain.request()
+                val reqUrl = req.url.toString()
+                val outgoing = if (req.header("Cookie") == null) {
+                    val cmCookie = runCatching { CookieManager.getInstance().getCookie(reqUrl) }.getOrNull()
+                    if (!cmCookie.isNullOrBlank()) req.newBuilder().header("Cookie", cmCookie).build() else req
+                } else {
+                    req
+                }
+                val resp = chain.proceed(outgoing)
+                val hopCookies = resp.headers("Set-Cookie")
+                if (hopCookies.isNotEmpty()) {
+                    runCatching {
+                        val cm = CookieManager.getInstance()
+                        hopCookies.forEach { cookie -> cm.setCookie(reqUrl, cookie) }
+                        cm.flush()
+                    }
+                }
+                resp
+            }
             .retryOnConnectionFailure(true)
             .build()
     }

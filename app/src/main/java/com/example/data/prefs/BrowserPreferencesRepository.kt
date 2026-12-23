@@ -536,8 +536,18 @@ class BrowserPreferencesRepository(private val context: Context) {
         }
     }
 
+    suspend fun setAllowlistHost(host: String, allowed: Boolean) {
+        val normalized = host.trim().lowercase().removePrefix("www.")
+        if (normalized.isBlank()) return
+        context.browserDataStore.edit { prefs ->
+            val current = prefs[Keys.ALLOWLISTED_HOSTS] ?: emptySet()
+            prefs[Keys.ALLOWLISTED_HOSTS] = if (allowed) current + normalized else current - normalized
+        }
+    }
+
     suspend fun toggleAllowlistHost(host: String) {
-        val normalized = host.lowercase().removePrefix("www.")
+        val normalized = host.trim().lowercase().removePrefix("www.")
+        if (normalized.isBlank()) return
         context.browserDataStore.edit { prefs ->
             val current = prefs[Keys.ALLOWLISTED_HOSTS] ?: emptySet()
             prefs[Keys.ALLOWLISTED_HOSTS] = if (current.contains(normalized)) {
@@ -549,7 +559,8 @@ class BrowserPreferencesRepository(private val context: Context) {
     }
 
     suspend fun removeAllowlistHost(host: String) {
-        val normalized = host.lowercase().removePrefix("www.")
+        val normalized = host.trim().lowercase().removePrefix("www.")
+        if (normalized.isBlank()) return
         context.browserDataStore.edit { prefs ->
             val current = prefs[Keys.ALLOWLISTED_HOSTS] ?: emptySet()
             prefs[Keys.ALLOWLISTED_HOSTS] = current - normalized

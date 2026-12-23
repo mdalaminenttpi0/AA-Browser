@@ -2263,4 +2263,80 @@ class BrowserLogicTest {
             )
         )
     }
+
+    @Test
+    fun browserViewModel_resolveBackAction_closesChildTabToParentInsteadOfExiting() {
+        val childAtStart = com.example.browser.BrowserTab(
+            id = "child-1",
+            url = "https://accounts.google.com/signin",
+            canGoBack = false,
+            parentTabId = "parent-1"
+        )
+        assertEquals(
+            com.example.browser.BrowserViewModel.BackNavigationAction.CLOSE_CHILD_TO_PARENT,
+            com.example.browser.BrowserViewModel.resolveBackAction(childAtStart, hasParentTab = true)
+        )
+        assertEquals(
+            com.example.browser.BrowserViewModel.BackNavigationAction.GO_HOME,
+            com.example.browser.BrowserViewModel.resolveBackAction(childAtStart, hasParentTab = false)
+        )
+        assertEquals(
+            com.example.browser.BrowserViewModel.BackNavigationAction.WEB_GO_BACK,
+            com.example.browser.BrowserViewModel.resolveBackAction(childAtStart.copy(canGoBack = true), hasParentTab = true)
+        )
+        val homeTab = com.example.browser.BrowserTab(
+            id = "home-1",
+            url = com.example.browser.HOME_URL,
+            canGoBack = false
+        )
+        assertEquals(
+            com.example.browser.BrowserViewModel.BackNavigationAction.NONE,
+            com.example.browser.BrowserViewModel.resolveBackAction(homeTab, hasParentTab = false)
+        )
+    }
+
+    @Test
+    fun browserViewModel_shouldRemoveAllowlistOnSiteSettingUpsert_preservesPausedSites() {
+        assertFalse(
+            com.example.browser.BrowserViewModel.shouldRemoveAllowlistOnSiteSettingUpsert(
+                prevAllowAds = false,
+                newAllowAds = false
+            )
+        )
+        assertFalse(
+            com.example.browser.BrowserViewModel.shouldRemoveAllowlistOnSiteSettingUpsert(
+                prevAllowAds = true,
+                newAllowAds = true
+            )
+        )
+        assertTrue(
+            com.example.browser.BrowserViewModel.shouldRemoveAllowlistOnSiteSettingUpsert(
+                prevAllowAds = true,
+                newAllowAds = false
+            )
+        )
+    }
+
+    @Test
+    fun dohTunnelProxy_needsProxy_reflectsProviderAndFallbackState() {
+        assertTrue(com.example.browser.DohTunnelProxy.needsProxy(com.example.data.prefs.DnsProvider.CLOUDFLARE))
+        assertTrue(com.example.browser.DohTunnelProxy.needsProxy(com.example.data.prefs.DnsProvider.ADGUARD))
+        com.example.browser.DohHttpTransport.enableFallbackForHost("trickbd.com")
+        assertTrue(com.example.browser.DohHttpTransport.hasAnyFallbackHost())
+        assertTrue(com.example.browser.DohHttpTransport.isFallbackEnabledForHost("www.trickbd.com"))
+        assertTrue(com.example.browser.DohTunnelProxy.needsProxy(com.example.data.prefs.DnsProvider.SYSTEM))
+    }
+
+    @Test
+    fun hiddenLinkGuard_sameSiteMatchesGmailAndGoogleAccounts() {
+        assertTrue(
+            com.example.browser.HiddenLinkGuard.sameSiteRegistrableDomain(
+                "mail.google.com",
+                "accounts.google.com"
+            )
+        )
+        assertTrue(
+            com.example.browser.WebSecurityPolicy.isTrustedAuthUrl("https://accounts.google.com/v3/signin/identifier")
+        )
+    }
 }

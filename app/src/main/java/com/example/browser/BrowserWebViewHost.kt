@@ -3,6 +3,7 @@ package com.example.browser
 import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.net.http.SslError
@@ -67,6 +68,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.example.data.prefs.DnsProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlin.math.abs
 import kotlinx.coroutines.delay
@@ -140,6 +142,12 @@ internal fun safeDestroyWebView(wv: WebView, rendererAlreadyGone: Boolean = fals
 }
 
 private class BackgroundPlayWebView(context: Context) : WebView(context) {
+    init {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES
+        }
+    }
+
     @Volatile
     var isDestroyedSafely: Boolean = false
 
@@ -495,6 +503,8 @@ class WebViewPool {
         context: Context,
         tab: BrowserTab,
         backgroundPlay: Boolean,
+        dnsProvider: DnsProvider = DnsProvider.SYSTEM,
+        customDnsUrl: String = "",
         beforeInitialLoad: (WebView) -> Unit = {},
         configure: (WebView) -> Unit
     ): WebView {
@@ -533,7 +543,26 @@ class WebViewPool {
             markDirectLoadUrl(tab.id, tab.url)
             markActiveNavigationUrl(tab.id, tab.url)
             recentInitialLoads[tab.id] = InitialLoadRecord(tab.url, effectiveDesktop, System.currentTimeMillis())
-            webView.loadUrl(tab.url)
+            val waitForProxy = WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE) &&
+                DohTunnelProxy.needsProxy(dnsProvider) &&
+                !DohTunnelProxy.isProxyOverrideActive()
+            if (waitForProxy) {
+                val fired = java.util.concurrent.atomic.AtomicBoolean(false)
+                val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+                val triggerLoad = {
+                    if (fired.compareAndSet(false, true)) {
+                        mainHandler.post {
+                            if (views[tab.id] === webView) {
+                                webView.loadUrl(tab.url)
+                            }
+                        }
+                    }
+                }
+                DohTunnelProxy.syncWithWebView(dnsProvider, customDnsUrl, onReady = triggerLoad)
+                mainHandler.postDelayed(triggerLoad, 1500L)
+            } else {
+                webView.loadUrl(tab.url)
+            }
         }
         return webView
     }
@@ -1225,11 +1254,18 @@ fun BrowserWebViewHost(
                     context = container.context,
                     tab = tab,
                     backgroundPlay = latestSettings.backgroundPlayEnabled,
+                    dnsProvider = latestSettings.dnsProvider,
+                    customDnsUrl = latestSettings.customDnsUrl,
                     beforeInitialLoad = { wv ->
-                        DohTunnelProxy.syncWithWebView(
-                            latestSettings.dnsProvider,
-                            latestSettings.customDnsUrl
-                        )
+                        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE) ||
+                            !DohTunnelProxy.needsProxy(latestSettings.dnsProvider) ||
+                            DohTunnelProxy.isProxyOverrideActive()
+                        ) {
+                            DohTunnelProxy.syncWithWebView(
+                                latestSettings.dnsProvider,
+                                latestSettings.customDnsUrl
+                            )
+                        }
                         applyWebSettingsIfChanged(
                             pool = pool,
                             tabId = tab.id,
@@ -1397,7 +1433,10 @@ fun BrowserWebViewHost(
 
                             val currentSettings = latestSettings
                             val inLoopCompat = pool.isLoopCompatMode(tab.id, reqUrl)
-                            val useOkHttpDohFallback = !DohTunnelProxy.isProxyOverrideActive() && !inLoopCompat
+                            val proxyOverrideSupported = WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
+                            val useOkHttpDohFallback = !DohTunnelProxy.isProxyOverrideActive() &&
+                                !proxyOverrideSupported &&
+                                !inLoopCompat
                             if (request.isForMainFrame) {
                                 if (useOkHttpDohFallback &&
                                     !isCloudflareVerificationUrl(reqUrl) &&
@@ -1420,8 +1459,11 @@ fun BrowserWebViewHost(
                             }
 
                             val isCfSub = isCloudflareVerificationUrl(reqUrl)
+                            val activePageUrl = pool.getActiveNavigationUrl(tab.id)
+                                ?.takeIf { HiddenLinkGuard.isHttpOrHttps(it) }
+                                ?: latestTab.url
                             val pageHost = runCatching {
-                                Uri.parse(latestTab.url).host?.lowercase()?.removePrefix("www.")
+                                Uri.parse(activePageUrl).host?.lowercase()?.removePrefix("www.")
                             }.getOrNull()
                             val siteOverride = pageHost?.let { host ->
                                 latestSiteSettings.firstOrNull { it.host.equals(host, ignoreCase = true) }
@@ -1471,7 +1513,8 @@ fun BrowserWebViewHost(
                                 }
                             }
 
-                            if (!DohTunnelProxy.isProxyOverrideActive() &&
+                            if (useOkHttpDohFallback &&
+                                !isCfSub &&
                                 DohHttpTransport.shouldInterceptWithDoh(
                                     dnsProvider = currentSettings.dnsProvider,
                                     host = request.url?.host,
@@ -1502,6 +1545,16 @@ fun BrowserWebViewHost(
                                 pool.consumeDirectLoadUrl(tab.id, targetStr)
                             } else {
                                 false
+                            }
+
+                            if (scheme == "mailto" || scheme == "tel") {
+                                runCatching {
+                                    val actionIntent = Intent(Intent.ACTION_VIEW, target).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                    (view?.context ?: appContext).startActivity(actionIntent)
+                                }
+                                return true
                             }
 
                             if (WebSecurityPolicy.shouldBlockSchemeNavigation(
@@ -1993,7 +2046,7 @@ fun BrowserWebViewHost(
                                     safeDestroyWebView(tempWebView)
                                 }
                             }
-                            parentView.postDelayed(cleanupRunnable, 3000L)
+                            parentView.postDelayed(cleanupRunnable, 8000L)
 
                             tempWebView.webViewClient = object : WebViewClient() {
                                 private fun interceptPopup(rawUrl: String?, fromOverrideLoading: Boolean): Boolean {
@@ -2030,6 +2083,11 @@ fun BrowserWebViewHost(
 
                                     safeDestroyWebView(tempWebView)
                                     if (HiddenLinkGuard.isHttpOrHttps(popupUrl)) {
+                                        val popupHost = HiddenLinkGuard.extractHost(popupUrl)
+                                        val isGoogleProductNav = recentTap?.isTrap != true && (
+                                            WebSecurityPolicy.isGoogleMailHost(popupHost) ||
+                                                popupHost == "workspace.google.com"
+                                            )
                                         val tappedMain = recentTap?.mainUrl?.takeIf {
                                             HiddenLinkGuard.isHttpOrHttps(it)
                                         }
@@ -2037,7 +2095,10 @@ fun BrowserWebViewHost(
                                             !recentTap.isTrap &&
                                             tappedMain != null &&
                                             HiddenLinkGuard.urlsLooselyMatch(popupUrl, tappedMain)
-                                        if (matchesVisibleAnchor || isCloudflareVerificationUrl(popupUrl)) {
+                                        if (matchesVisibleAnchor ||
+                                            isGoogleProductNav ||
+                                            isCloudflareVerificationUrl(popupUrl)
+                                        ) {
                                             latestOnOpenUrlInNewTab(popupUrl)
                                         } else {
                                             latestOnHiddenLinkRequested(
@@ -2332,6 +2393,9 @@ private fun configureOAuthPopupWebView(
     settings: BrowserSettings,
     onClose: () -> Unit
 ) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        popupWebView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES
+    }
     val ws = popupWebView.settings
     ws.javaScriptEnabled = true
     ws.domStorageEnabled = true
@@ -2734,28 +2798,18 @@ fun executeWebViewCommand(
             pool.applyBackgroundPlayToAll(cmd.activeTabId, cmd.enabled)
         }
         is WebViewCommand.AutofillLogin -> {
-            val userEsc = JSONObject.quote(cmd.username)
-            val passEsc = JSONObject.quote(cmd.password)
-            val js = """
-                (function() {
-                    var u = $userEsc, p = $passEsc;
-                    var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
-                    function fillEl(el, val) {
-                        if (!el) return;
-                        el.focus();
-                        if (setter && setter.set) setter.set.call(el, val);
-                        else el.value = val;
-                        el.dispatchEvent(new Event('input', { bubbles: true }));
-                        el.dispatchEvent(new Event('change', { bubbles: true }));
-                    }
-                    var passEl = document.querySelector('input[type="password"]:not([disabled])');
-                    var scope = (passEl && passEl.form) ? passEl.form : document;
-                    var userEl = scope.querySelector('input[type="email"]:not([disabled]), input[autocomplete*="username" i]:not([disabled]), input[name*="user" i]:not([disabled]), input[name*="email" i]:not([disabled]), input[name*="login" i]:not([disabled]), input[type="tel"]:not([disabled]), input[type="text"]:not([disabled])');
-                    fillEl(userEl, u);
-                    fillEl(passEl, p);
-                })();
-            """.trimIndent()
-            pool.get(cmd.tabId)?.evaluateJavascript(js, null)
+            val wv = pool.get(cmd.tabId) ?: return
+            wv.onResume()
+            wv.resumeTimers()
+            val immediateJs = buildAutofillLoginJs(cmd.username, cmd.password, onlyEmpty = false)
+            wv.evaluateJavascript(immediateJs, null)
+            wv.postDelayed({
+                val bpView = wv as? BackgroundPlayWebView
+                if (bpView?.isDestroyedSafely != true) {
+                    val retryJs = buildAutofillLoginJs(cmd.username, cmd.password, onlyEmpty = true)
+                    wv.evaluateJavascript(retryJs, null)
+                }
+            }, 240L)
         }
         is WebViewCommand.DispatchExtensionMessage -> {
             val extIdEsc = JSONObject.quote(cmd.extId)
@@ -3462,19 +3516,178 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
     })();
 """.trimIndent()
 
+internal fun buildAutofillLoginJs(
+    username: String,
+    password: String,
+    onlyEmpty: Boolean = false
+): String {
+    val userEsc = JSONObject.quote(username)
+    val passEsc = JSONObject.quote(password)
+    return """
+        (function() {
+            var u = $userEsc, p = $passEsc, onlyEmpty = $onlyEmpty;
+            function collectAllInputs() {
+                var out = [];
+                var seenDocs = [];
+                function walk(root) {
+                    if (!root || seenDocs.indexOf(root) !== -1) return;
+                    seenDocs.push(root);
+                    try {
+                        var inputs = root.querySelectorAll('input');
+                        for (var i = 0; i < inputs.length; i++) {
+                            if (out.indexOf(inputs[i]) === -1) out.push(inputs[i]);
+                        }
+                        var all = root.querySelectorAll('*');
+                        for (var j = 0; j < all.length; j++) {
+                            if (all[j].shadowRoot) walk(all[j].shadowRoot);
+                        }
+                        var frames = root.querySelectorAll('iframe');
+                        for (var k = 0; k < frames.length; k++) {
+                            try {
+                                if (frames[k].contentDocument) walk(frames[k].contentDocument);
+                            } catch (_) {}
+                        }
+                    } catch (_) {}
+                }
+                walk(document);
+                return out;
+            }
+            function isUsableInput(el) {
+                if (!el || el.disabled || el.readOnly) return false;
+                var type = (el.type || 'text').toLowerCase();
+                if (type === 'hidden' || type === 'submit' || type === 'button' || type === 'checkbox' || type === 'radio' || type === 'file' || type === 'reset' || type === 'image') {
+                    return false;
+                }
+                try {
+                    var win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+                    var st = win.getComputedStyle(el);
+                    if (st.visibility === 'hidden' || st.display === 'none' || parseFloat(st.opacity || '1') === 0) return false;
+                    var r = el.getBoundingClientRect();
+                    if (r.width <= 1 || r.height <= 1) return false;
+                } catch (_) {}
+                return true;
+            }
+            function isSearchField(el) {
+                var type = (el.type || '').toLowerCase();
+                var role = (el.getAttribute('role') || '').toLowerCase();
+                if (type === 'search' || role === 'searchbox') return true;
+                var sig = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+                return /\b(search|query|keyword|q)\b/.test(sig);
+            }
+            function isPasswordField(el) {
+                var type = (el.type || '').toLowerCase();
+                var ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+                return type === 'password' || ac.indexOf('current-password') !== -1 || ac.indexOf('new-password') !== -1;
+            }
+            function scoreUserCandidate(el, passForm) {
+                if (isPasswordField(el) || isSearchField(el)) return -1;
+                var type = (el.type || 'text').toLowerCase();
+                if (type !== 'email' && type !== 'text' && type !== 'tel' && type !== 'url') return -1;
+                var score = 0;
+                if (passForm && el.form === passForm) score += 50;
+                var ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+                if (ac.indexOf('username') !== -1 || ac.indexOf('email') !== -1) score += 45;
+                if (type === 'email') score += 35;
+                var sig = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+                if (/user|email|mail|login|account|identifier|uname|uid|member|phone|mobile/.test(sig)) score += 25;
+                if (type === 'text' || type === 'tel') score += 5;
+                return score;
+            }
+            function fillEl(el, val) {
+                if (!el || !val) return;
+                if (onlyEmpty && (el.value || '').trim().length > 0) return;
+                try {
+                    var win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+                    el.focus();
+                    var proto = win.HTMLInputElement ? win.HTMLInputElement.prototype : window.HTMLInputElement.prototype;
+                    var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+                    var tracker = el._valueTracker;
+                    if (tracker && typeof tracker.setValue === 'function') {
+                        tracker.setValue('');
+                    }
+                    if (setter && setter.set) {
+                        setter.set.call(el, val);
+                    } else {
+                        el.value = val;
+                    }
+                    try {
+                        el.dispatchEvent(new win.InputEvent('input', { bubbles: true, cancelable: true, data: val, inputType: 'insertText' }));
+                    } catch (_) {
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                    }
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                    el.dispatchEvent(new Event('blur', { bubbles: true }));
+                } catch (_) {}
+            }
+
+            var usable = collectAllInputs().filter(isUsableInput);
+            var passCandidates = usable.filter(isPasswordField);
+            var passEl = passCandidates.length ? passCandidates[0] : null;
+            var passForm = passEl ? passEl.form : null;
+
+            var bestUser = null;
+            var bestScore = -1;
+            for (var i = 0; i < usable.length; i++) {
+                var candidate = usable[i];
+                if (candidate === passEl) continue;
+                var sc = scoreUserCandidate(candidate, passForm);
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    bestUser = candidate;
+                }
+            }
+            if (bestUser && u) fillEl(bestUser, u);
+            if (passEl && p) fillEl(passEl, p);
+        })();
+    """.trimIndent()
+}
+
 private val LOGIN_WATCHER_JS = """
     (function() {
-        function hasVisiblePassword() {
-            var pwds = document.querySelectorAll('input[type="password"]');
-            for (var i = 0; i < pwds.length; i++) {
-                var r = pwds[i].getBoundingClientRect();
-                if (r.width > 0 && r.height > 0) return true;
+        function hasVisibleLoginField() {
+            var seenDocs = [];
+            function walk(root) {
+                if (!root || seenDocs.indexOf(root) !== -1) return false;
+                seenDocs.push(root);
+                try {
+                    var inputs = root.querySelectorAll('input');
+                    for (var i = 0; i < inputs.length; i++) {
+                        var el = inputs[i];
+                        if (el.disabled || el.readOnly) continue;
+                        var type = (el.type || 'text').toLowerCase();
+                        var ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+                        var role = (el.getAttribute('role') || '').toLowerCase();
+                        if (type === 'search' || role === 'searchbox') continue;
+                        var sig = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+                        if (/\b(search|query|keyword|q)\b/.test(sig)) continue;
+                        var isLoginInput = type === 'password' ||
+                            type === 'email' ||
+                            ac.indexOf('password') !== -1 ||
+                            ac.indexOf('username') !== -1 ||
+                            ac.indexOf('email') !== -1 ||
+                            ((type === 'text' || type === 'tel') && /user|email|mail|login|account|identifier|uname|member|uid|phone|mobile/.test(sig));
+                        if (!isLoginInput) continue;
+                        var r = el.getBoundingClientRect();
+                        if (r.width > 0 && r.height > 0) return true;
+                    }
+                    var all = root.querySelectorAll('*');
+                    for (var j = 0; j < all.length; j++) {
+                        if (all[j].shadowRoot && walk(all[j].shadowRoot)) return true;
+                    }
+                    var frames = root.querySelectorAll('iframe');
+                    for (var k = 0; k < frames.length; k++) {
+                        try {
+                            if (frames[k].contentDocument && walk(frames[k].contentDocument)) return true;
+                        } catch (_) {}
+                    }
+                } catch (_) {}
+                return false;
             }
-            return false;
+            return walk(document);
         }
         function reportPresence() {
             if (window.AABrowseBridge && window.AABrowseBridge.onLoginFormPresence) {
-                window.AABrowseBridge.onLoginFormPresence(hasVisiblePassword());
+                window.AABrowseBridge.onLoginFormPresence(hasVisibleLoginField());
             }
         }
         reportPresence();
@@ -3782,6 +3995,10 @@ private val HIDDEN_LINK_GUARD_JS = """
                     h === 'gds.google.com' ||
                     h === 'ogs.google.com' ||
                     h === 'oauth2.googleapis.com' ||
+                    h === 'gmail.com' ||
+                    h === 'mail.google.com' ||
+                    h === 'inbox.google.com' ||
+                    h === 'workspace.google.com' ||
                     h === 'login.microsoftonline.com' ||
                     h === 'login.live.com' ||
                     h === 'appleid.apple.com' ||
@@ -3869,14 +4086,18 @@ private val HIDDEN_LINK_GUARD_JS = """
                 if (!node || node.nodeType !== 1) return false;
                 if (node === document.body || node === documentElementOrBody(node)) return false;
                 try {
+                    if (node.closest && node.closest('button, [role="button"], input, label')) {
+                        return false;
+                    }
                     var st = window.getComputedStyle(node);
+                    var rect = node.getBoundingClientRect();
                     var op = parseFloat(st.opacity || '1');
-                    if (op < 0.08 || st.visibility === 'hidden' || st.display === 'none') {
+                    if (st.visibility === 'hidden' || st.display === 'none') {
                         return true;
                     }
-                    var rect = node.getBoundingClientRect();
                     var posOverlay = (st.position === 'fixed' || st.position === 'absolute');
                     if (posOverlay && rect.width >= (window.innerWidth * 0.82) && rect.height >= (window.innerHeight * 0.65)) {
+                        if (op < 0.08) return true;
                         var hasText = ((node.innerText || '').trim().length > 0);
                         var hasContent = !!node.querySelector('img,video,svg,input,button,canvas,textarea,select');
                         if (!hasText && !hasContent) return true;

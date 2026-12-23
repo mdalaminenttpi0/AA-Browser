@@ -63,9 +63,11 @@ fun AdblockFiltersScreen(
     customRules: List<CustomAdRuleEntity>,
     cosmeticRules: List<CosmeticRuleEntity>,
     allowlistedHosts: Set<String>,
+    currentHost: String? = null,
     onAddCustomRule: (pattern: String, isWhitelist: Boolean) -> Unit,
     onDeleteCustomRule: (Long) -> Unit,
     onDeleteCosmeticRule: (Long) -> Unit,
+    onToggleAllowlistHost: (String) -> Unit = {},
     onRemoveAllowlistHost: (String) -> Unit,
     onBack: () -> Unit
 ) {
@@ -241,16 +243,12 @@ fun AdblockFiltersScreen(
                     }
                 }
 
-                if (allowlistedHosts.isNotEmpty()) {
+                val normalizedCurrentHost = currentHost?.trim()?.lowercase()?.removePrefix("www.")?.takeIf { it.isNotBlank() }
+                val isCurrentHostPaused = normalizedCurrentHost != null && allowlistedHosts.any {
+                    normalizedCurrentHost == it || normalizedCurrentHost.endsWith(".$it")
+                }
+                if (normalizedCurrentHost != null && !isCurrentHostPaused) {
                     item {
-                        Text(
-                            text = "PAUSED WEBSITES",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                    items(allowlistedHosts.toList()) { host ->
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = MaterialTheme.colorScheme.surface,
@@ -264,9 +262,73 @@ fun AdblockFiltersScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Text(text = host, style = MaterialTheme.typography.titleSmall)
-                                IconButton(onClick = { onRemoveAllowlistHost(host) }) {
-                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Re-enable adblock")
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Pause adblock on $normalizedCurrentHost",
+                                        style = MaterialTheme.typography.titleSmall
+                                    )
+                                    Text(
+                                        text = "Allow ads & trackers while browsing this site",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                TextButton(onClick = { onToggleAllowlistHost(normalizedCurrentHost) }) {
+                                    Text("Pause")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (allowlistedHosts.isNotEmpty()) {
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "ADBLOCK PAUSED (ADS ALLOWED)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Adblock & cosmetic filters are paused on these websites.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    items(allowlistedHosts.sorted()) { host ->
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(text = host, style = MaterialTheme.typography.titleSmall)
+                                    Text(
+                                        text = "Paused — ads allowed",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Switch(
+                                        checked = true,
+                                        onCheckedChange = { checked ->
+                                            if (!checked) onRemoveAllowlistHost(host)
+                                        }
+                                    )
+                                    IconButton(onClick = { onRemoveAllowlistHost(host) }) {
+                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Re-enable adblock")
+                                    }
                                 }
                             }
                         }
@@ -277,6 +339,11 @@ fun AdblockFiltersScreen(
     }
 
     if (showAddDialog) {
+        val cleanTyped = patternInput.trim().lowercase().removePrefix("www.")
+        val blocksActivePage = !isWhitelistInput && !currentHost.isNullOrBlank() &&
+            cleanTyped.isNotBlank() &&
+            (cleanTyped == currentHost.trim().lowercase().removePrefix("www.") ||
+                currentHost.trim().lowercase().removePrefix("www.").endsWith(".$cleanTyped"))
         AlertDialog(
             onDismissRequest = { showAddDialog = false },
             title = { Text("Add Adblock Filter") },
@@ -294,12 +361,19 @@ fun AdblockFiltersScreen(
                         FilterChip(
                             selected = !isWhitelistInput,
                             onClick = { isWhitelistInput = false },
-                            label = { Text("Block") }
+                            label = { Text("Block matching rule") }
                         )
                         FilterChip(
                             selected = isWhitelistInput,
                             onClick = { isWhitelistInput = true },
-                            label = { Text("Allow") }
+                            label = { Text("Allow (Exception)") }
+                        )
+                    }
+                    if (blocksActivePage) {
+                        Text(
+                            text = "Warning: \"Block\" blocks subresources matching \"$cleanTyped\" across pages. Choose \"Allow (Exception)\" or Pause site instead if you want ads allowed.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
                         )
                     }
                 }
@@ -329,6 +403,7 @@ fun AdblockFiltersScreen(
 fun SiteSettingsScreen(
     currentHost: String?,
     siteSettings: List<SiteSettingEntity>,
+    allowlistedHosts: Set<String> = emptySet(),
     defaultDesktopMode: Boolean = true,
     onUpsertSiteSetting: (SiteSettingEntity) -> Unit,
     onDeleteSiteSetting: (String) -> Unit,
@@ -398,7 +473,9 @@ fun SiteSettingsScreen(
                     if (!currentHost.isNullOrBlank()) {
                         Button(
                             onClick = {
-                                onUpsertSiteSetting(SiteSettingEntity(host = currentHost))
+                                val clean = currentHost.trim().lowercase().removePrefix("www.")
+                                val isAllowlisted = allowlistedHosts.any { clean == it || clean.endsWith(".$it") }
+                                onUpsertSiteSetting(SiteSettingEntity(host = clean, allowAds = isAllowlisted))
                             }
                         ) {
                             Text("Customize $currentHost")
@@ -437,7 +514,11 @@ fun SiteSettingsScreen(
                                     }
                                 }
                                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-                                SiteToggleRow("Disable Adblocker on site", site.allowAds) {
+                                val cleanSiteHost = site.host.trim().lowercase().removePrefix("www.")
+                                val effectiveAllowAds = site.allowAds || allowlistedHosts.any {
+                                    cleanSiteHost == it || cleanSiteHost.endsWith(".$it")
+                                }
+                                SiteToggleRow("Disable Adblocker on site", effectiveAllowAds) {
                                     onUpsertSiteSetting(site.copy(allowAds = it, updatedAt = System.currentTimeMillis()))
                                 }
                                 SiteToggleRow("Enable JavaScript", site.jsEnabled ?: true) {
@@ -476,7 +557,8 @@ fun SiteSettingsScreen(
                     onClick = {
                         val clean = hostInput.trim().lowercase().removePrefix("www.")
                         if (clean.isNotBlank()) {
-                            onUpsertSiteSetting(SiteSettingEntity(host = clean))
+                            val isAllowlisted = allowlistedHosts.any { clean == it || clean.endsWith(".$it") }
+                            onUpsertSiteSetting(SiteSettingEntity(host = clean, allowAds = isAllowlisted))
                             showAddDialog = false
                         }
                     }

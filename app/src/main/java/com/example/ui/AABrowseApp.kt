@@ -233,10 +233,24 @@ fun AABrowseApp(
         if (activeTab.isHome) emptyList()
         else {
             val host = activeTab.displayHost.lowercase().removePrefix("www.")
-            credentials.filter { cred ->
-                val ch = cred.host.lowercase().removePrefix("www.")
-                ch.isNotBlank() && (ch == host || host.endsWith(".$ch") || ch.endsWith(".$host"))
-            }
+            credentials
+                .filter { cred ->
+                    val ch = cred.host.lowercase().removePrefix("www.")
+                    ch.isNotBlank() && (
+                        ch == host ||
+                            host.endsWith(".$ch") ||
+                            ch.endsWith(".$host") ||
+                            HiddenLinkGuard.sameSiteRegistrableDomain(ch, host)
+                        )
+                }
+                .sortedByDescending { cred ->
+                    val ch = cred.host.lowercase().removePrefix("www.")
+                    when {
+                        ch == host -> 3
+                        host.endsWith(".$ch") || ch.endsWith(".$host") -> 2
+                        else -> 1
+                    }
+                }
         }
     }
 
@@ -626,12 +640,12 @@ fun AABrowseApp(
             customViewCallback = null
         }
 
-        // Back button inside browser navigates WebView back or dismisses find bar
+        // Back button inside browser navigates WebView back, returns to parent tab/Home, or dismisses find bar
         BackHandler(
             enabled = !showLaunchIntro &&
                 fullscreenVideoView == null &&
                 destination == BrowserDestination.BROWSER &&
-                (showFindBar || activeTab.isElementPickerActive || activeTab.canGoBack)
+                (showFindBar || activeTab.isElementPickerActive || !activeTab.isHome)
         ) {
             when {
                 activeTab.isElementPickerActive -> viewModel.toggleElementPicker()
@@ -640,7 +654,7 @@ fun AABrowseApp(
                     findQuery = ""
                     viewModel.clearFindInPage()
                 }
-                activeTab.canGoBack -> viewModel.goBack()
+                else -> viewModel.handleBrowserBack()
             }
         }
 
@@ -1178,7 +1192,12 @@ fun AABrowseApp(
                                                     viewModel.installExtensionFromChromeStore(extId)
                                                 },
                                                 onOpenUrlInNewTab = { url ->
-                                                    viewModel.openUrlInNewTab(url, incognito = false)
+                                                    viewModel.openUrlInNewTab(
+                                                        url = url,
+                                                        incognito = activeTab.isIncognito,
+                                                        switchToTab = true,
+                                                        parentTabId = activeTab.id
+                                                    )
                                                 },
                                                 onHiddenLinkRequested = { reqTabId, hiddenUrl, mainUrl ->
                                                     val now = System.currentTimeMillis()
@@ -1677,9 +1696,11 @@ fun AABrowseApp(
                                 customRules = customAdRules,
                                 cosmeticRules = cosmeticRules,
                                 allowlistedHosts = settings.allowlistedHosts,
+                                currentHost = if (activeTab.isHome) null else activeTab.displayHost.lowercase().removePrefix("www."),
                                 onAddCustomRule = viewModel::addCustomAdRule,
                                 onDeleteCustomRule = viewModel::deleteCustomAdRule,
                                 onDeleteCosmeticRule = viewModel::deleteCosmeticRule,
+                                onToggleAllowlistHost = viewModel::toggleAllowlistForHost,
                                 onRemoveAllowlistHost = viewModel::removeAllowlistHost,
                                 onBack = { viewModel.navigateTo(BrowserDestination.BROWSER) }
                             )
@@ -1689,6 +1710,7 @@ fun AABrowseApp(
                             SiteSettingsScreen(
                                 currentHost = if (activeTab.isHome) null else activeTab.displayHost.lowercase().removePrefix("www."),
                                 siteSettings = siteSettings,
+                                allowlistedHosts = settings.allowlistedHosts,
                                 defaultDesktopMode = settings.desktopModeDefault,
                                 onUpsertSiteSetting = viewModel::upsertSiteSetting,
                                 onDeleteSiteSetting = viewModel::deleteSiteSetting,

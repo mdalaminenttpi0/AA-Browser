@@ -385,4 +385,21 @@ class ExampleRobolectricTest {
     assertTrue(wrapper2.exists())
     wrapper2.deleteRecursively()
   }
+
+  @Test
+  fun `buildAutofillLoginJs includes React valueTracker reset, shadow DOM, iframes, and search exclusion`() {
+    val js = com.example.browser.buildAutofillLoginJs(
+      username = "user@gmail.com",
+      password = "s3cr3t\"pass",
+      onlyEmpty = false
+    )
+    assertTrue(js.contains("var u = \"user@gmail.com\""))
+    assertTrue(js.contains("onlyEmpty = false"))
+    assertTrue(js.contains("_valueTracker"))
+    assertTrue(js.contains("InputEvent"))
+    assertTrue(js.contains("shadowRoot"))
+    assertTrue(js.contains("contentDocument"))
+    assertTrue(js.contains("searchbox"))
+    assertTrue(js.contains("isUsableInput"))
+  }
 }

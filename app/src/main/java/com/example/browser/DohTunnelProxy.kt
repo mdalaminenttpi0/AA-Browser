@@ -47,7 +47,7 @@ object DohTunnelProxy {
         val rewrittenRequestLine: String
     )
 
-    private const val CONNECT_TIMEOUT_MS = 4200
+    private const val CONNECT_TIMEOUT_MS = 6500
     private const val HAPPY_EYEBALLS_STAGGER_MS = 300L
     private const val RELAY_IDLE_TIMEOUT_MS = 60_000
     private const val MAX_HEADER_BYTES = 64 * 1024
@@ -82,6 +82,11 @@ object DohTunnelProxy {
     }
 
     fun isProxyOverrideActive(): Boolean = proxyApplied.get()
+
+    fun needsProxy(provider: DnsProvider): Boolean =
+        (provider != DnsProvider.SYSTEM) ||
+            DohHttpTransport.hasAnyFallbackHost() ||
+            (activeExtensionProxy?.isActiveFixedProxy == true)
 
     fun setExtensionProxy(spec: ExtensionProxySpec?) {
         synchronized(lock) {

@@ -467,7 +467,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         persistTabs()
     }
 
-    fun openUrlInNewTab(url: String, incognito: Boolean = false, switchToTab: Boolean = true) {
+    fun openUrlInNewTab(
+        url: String,
+        incognito: Boolean = false,
+        switchToTab: Boolean = true,
+        parentTabId: String? = null
+    ) {
         val rawResolved = if (url == HOME_URL) HOME_URL else resolveInputToUrl(url, settings.value.searchEngine)
         val effectiveDesktop = effectiveDesktopModeFor(rawResolved, settings.value.desktopModeDefault)
         val newTabId = java.util.UUID.randomUUID().toString()
@@ -479,7 +484,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             isIncognito = incognito,
             isDesktopMode = effectiveDesktop,
             isLoading = resolved != HOME_URL,
-            progress = if (resolved == HOME_URL) 0 else 10
+            progress = if (resolved == HOME_URL) 0 else 10,
+            parentTabId = parentTabId
         )
         _tabs.update { it + newTab }
         if (switchToTab) {
@@ -714,6 +720,31 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun goBack() {
         val tab = currentTab()
         if (tab.canGoBack) _webViewCommands.tryEmit(WebViewCommand.GoBack(tab.id))
+    }
+
+    fun handleBrowserBack() {
+        val tab = currentTab()
+        val currentList = _tabs.value
+        val hasParent = tab.parentTabId != null && currentList.any { it.id == tab.parentTabId }
+        when (resolveBackAction(tab = tab, hasParentTab = hasParent)) {
+            BackNavigationAction.WEB_GO_BACK -> {
+                _webViewCommands.tryEmit(WebViewCommand.GoBack(tab.id))
+            }
+            BackNavigationAction.CLOSE_CHILD_TO_PARENT -> {
+                val parentId = tab.parentTabId ?: return
+                _loginFormTabIds.update { it - tab.id }
+                clearAutoDohAttemptsForTab(tab.id)
+                _webViewCommands.tryEmit(WebViewCommand.DestroyTab(tab.id))
+                val remaining = currentList.filterNot { it.id == tab.id }
+                _tabs.value = remaining
+                _activeTabId.value = if (remaining.any { it.id == parentId }) parentId else remaining.last().id
+                persistTabs()
+            }
+            BackNavigationAction.GO_HOME -> {
+                goHome()
+            }
+            BackNavigationAction.NONE -> Unit
+        }
     }
 
     fun goForward() {
@@ -1515,8 +1546,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun upsertSiteSetting(setting: SiteSettingEntity) {
         viewModelScope.launch(Dispatchers.IO) {
+            val prev = siteSettings.value.firstOrNull { it.host.equals(setting.host, ignoreCase = true) }
             repository.upsertSiteSetting(setting)
-            if (!setting.allowAds) {
+            if (setting.allowAds) {
+                prefsRepo.setAllowlistHost(setting.host, true)
+            } else if (shouldRemoveAllowlistOnSiteSettingUpsert(prevAllowAds = prev?.allowAds == true, newAllowAds = setting.allowAds)) {
                 prefsRepo.removeAllowlistHost(setting.host)
             }
             val tab = currentTab()
@@ -2313,7 +2347,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
             } else {
-                prefsRepo.toggleAllowlistHost(clean)
+                prefsRepo.setAllowlistHost(clean, true)
+                if (siteOverride != null && !siteOverride.allowAds) {
+                    launch(Dispatchers.IO) {
+                        repository.upsertSiteSetting(
+                            siteOverride.copy(allowAds = true, updatedAt = System.currentTimeMillis())
+                        )
+                    }
+                }
             }
             val tab = currentTab()
             if (!tab.isHome) _webViewCommands.tryEmit(WebViewCommand.Reload(tab.id))
@@ -2542,7 +2583,28 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _tabs.update { list -> list.map { if (it.id == tabId) transform(it) else it } }
     }
 
+    enum class BackNavigationAction {
+        WEB_GO_BACK,
+        CLOSE_CHILD_TO_PARENT,
+        GO_HOME,
+        NONE
+    }
+
     companion object {
+        internal fun resolveBackAction(tab: BrowserTab, hasParentTab: Boolean): BackNavigationAction {
+            return when {
+                tab.canGoBack -> BackNavigationAction.WEB_GO_BACK
+                hasParentTab -> BackNavigationAction.CLOSE_CHILD_TO_PARENT
+                !tab.isHome -> BackNavigationAction.GO_HOME
+                else -> BackNavigationAction.NONE
+            }
+        }
+
+        internal fun shouldRemoveAllowlistOnSiteSettingUpsert(
+            prevAllowAds: Boolean,
+            newAllowAds: Boolean
+        ): Boolean = prevAllowAds && !newAllowAds
+
         internal fun isTimeoutOrConnectivityFailure(error: WebLoadError): Boolean {
             if (error.isSecurityError) return false
             val upper = error.description.uppercase(java.util.Locale.ROOT)

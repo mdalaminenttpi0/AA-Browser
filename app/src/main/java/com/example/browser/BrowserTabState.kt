@@ -82,7 +82,8 @@ data class BrowserTab(
     val webError: WebLoadError? = null,
     val isElementPickerActive: Boolean = false,
     val isMuted: Boolean = false,
-    val lastAccessedAt: Long = System.currentTimeMillis()
+    val lastAccessedAt: Long = System.currentTimeMillis(),
+    val parentTabId: String? = null
 ) {
     val isHome: Boolean get() = url == HOME_URL || url.isBlank()
 
