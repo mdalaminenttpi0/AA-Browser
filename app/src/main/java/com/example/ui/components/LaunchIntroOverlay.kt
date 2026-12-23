@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
@@ -16,6 +17,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -60,6 +62,7 @@ fun LaunchIntroOverlay(
             context = context,
             rawResId = R.raw.launch_intro,
             targetDurationMs = LAUNCH_INTRO_PLAY_BUDGET_MS,
+            keyOutBackground = false,
             onFrame = { frame ->
                 if (!completed) {
                     currentFrame = frame
@@ -109,10 +112,11 @@ fun LaunchIntroOverlay(
         }
     }
 
-    // Full-screen edge-to-edge transparent overlay covering the entire screen during the 3s launch intro
+    // Full-screen edge-to-edge unskippable launch video overlay
     Box(
         modifier = modifier
             .fillMaxSize()
+            .background(Color(0xFF140E08))
             .clipToBounds()
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },

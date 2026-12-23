@@ -92,6 +92,17 @@ internal fun keyOutIntroRgbPixel(r: Int, g: Int, b: Int): Int {
     return (alpha shl 24) or (finalR shl 16) or (finalG shl 8) or finalB
 }
 
+internal fun yuvToOpaqueArgbPixel(yVal: Int, uVal: Int, vVal: Int): Int {
+    val c = (yVal - 16).coerceAtLeast(0)
+    val d = uVal - 128
+    val e = vVal - 128
+    val yScaled = 298 * c + 128
+    val r = ((yScaled + 409 * e) shr 8).coerceIn(0, 255)
+    val g = ((yScaled - 100 * d - 208 * e) shr 8).coerceIn(0, 255)
+    val b = ((yScaled + 516 * d) shr 8).coerceIn(0, 255)
+    return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+}
+
 internal data class DecodedIntroFrame(
     val bitmap: ImageBitmap,
     val videoWidth: Int,
@@ -172,6 +183,7 @@ internal class TransparentVideoPlayer(
     private val context: Context,
     @RawRes private val rawResId: Int,
     private val targetDurationMs: Long = 3_000L,
+    private val keyOutBackground: Boolean = false,
     private val onFrame: (DecodedIntroFrame) -> Unit,
     private val onFinished: (decodedAnyFrame: Boolean) -> Unit
 ) {
@@ -478,32 +490,46 @@ internal class TransparentVideoPlayer(
             if (vReadLen > 0) copyRow(vBuffer, vOffset, vRowBuf, vReadLen)
 
             var sx = cropLeft
-            for (ox in 0 until outWidth) {
-                val yIdx = sx * yPixelStride
-                val yVal = if (yIdx in 0 until yReadLen) (yRowBuf[yIdx].toInt() and 0xFF) else 16
-                val c = yVal - 16
-                // Fast reject very dark pixels before chroma lookup & RGB matrix math
-                if (c <= 14) {
-                    outPixels[outIdx++] = 0
+            if (!keyOutBackground) {
+                for (ox in 0 until outWidth) {
+                    val yIdx = sx * yPixelStride
+                    val yVal = if (yIdx in 0 until yReadLen) (yRowBuf[yIdx].toInt() and 0xFF) else 16
+                    val uvX = sx ushr 1
+                    val uIdx = uvX * uPixelStride
+                    val vIdx = uvX * vPixelStride
+                    val uVal = if (uIdx in 0 until uReadLen) (uRowBuf[uIdx].toInt() and 0xFF) else 128
+                    val vVal = if (vIdx in 0 until vReadLen) (vRowBuf[vIdx].toInt() and 0xFF) else 128
+                    outPixels[outIdx++] = yuvToOpaqueArgbPixel(yVal, uVal, vVal)
                     sx += step
-                    continue
                 }
+            } else {
+                for (ox in 0 until outWidth) {
+                    val yIdx = sx * yPixelStride
+                    val yVal = if (yIdx in 0 until yReadLen) (yRowBuf[yIdx].toInt() and 0xFF) else 16
+                    val c = yVal - 16
+                    // Fast reject very dark pixels before chroma lookup & RGB matrix math
+                    if (c <= 14) {
+                        outPixels[outIdx++] = 0
+                        sx += step
+                        continue
+                    }
 
-                val uvX = sx ushr 1
-                val uIdx = uvX * uPixelStride
-                val vIdx = uvX * vPixelStride
-                val uVal = if (uIdx in 0 until uReadLen) (uRowBuf[uIdx].toInt() and 0xFF) else 128
-                val vVal = if (vIdx in 0 until vReadLen) (vRowBuf[vIdx].toInt() and 0xFF) else 128
+                    val uvX = sx ushr 1
+                    val uIdx = uvX * uPixelStride
+                    val vIdx = uvX * vPixelStride
+                    val uVal = if (uIdx in 0 until uReadLen) (uRowBuf[uIdx].toInt() and 0xFF) else 128
+                    val vVal = if (vIdx in 0 until vReadLen) (vRowBuf[vIdx].toInt() and 0xFF) else 128
 
-                val d = uVal - 128
-                val e = vVal - 128
-                val yScaled = 298 * c + 128
-                val r = ((yScaled + 409 * e) shr 8).coerceIn(0, 255)
-                val g = ((yScaled - 100 * d - 208 * e) shr 8).coerceIn(0, 255)
-                val b = ((yScaled + 516 * d) shr 8).coerceIn(0, 255)
+                    val d = uVal - 128
+                    val e = vVal - 128
+                    val yScaled = 298 * c + 128
+                    val r = ((yScaled + 409 * e) shr 8).coerceIn(0, 255)
+                    val g = ((yScaled - 100 * d - 208 * e) shr 8).coerceIn(0, 255)
+                    val b = ((yScaled + 516 * d) shr 8).coerceIn(0, 255)
 
-                outPixels[outIdx++] = keyOutIntroRgbPixel(r, g, b)
-                sx += step
+                    outPixels[outIdx++] = keyOutIntroRgbPixel(r, g, b)
+                    sx += step
+                }
             }
         }
     }

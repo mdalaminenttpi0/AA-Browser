@@ -573,7 +573,12 @@ object BijoyUnicodeConverter {
                     location.search.indexOf('__cf_chl_') !== -1 ||
                     !!window._cf_chl_opt ||
                     !!document.getElementById('cf-turnstile') ||
-                    !!document.getElementById('challenge-form')) {
+                    !!document.getElementById('challenge-form') ||
+                    !!document.getElementById('challenge-stage') ||
+                    !!document.getElementById('challenge-running') ||
+                    !!document.getElementById('cf-challenge-running') ||
+                    !!document.querySelector('script[src*="/cdn-cgi/"], script[src*="challenges.cloudflare.com"], iframe[src*="challenges.cloudflare.com"], [name="cf-turnstile-response"], .cf-turnstile') ||
+                    (document.title && (document.title.indexOf('Just a moment') !== -1 || document.title.indexOf('Attention Required') !== -1 || document.title.indexOf('One more step') !== -1 || document.title.indexOf('Verify you are human') !== -1 || document.title.indexOf('Checking your browser') !== -1))) {
                     return;
                 }
                 var KNOWN_UNICODE = /(nikosh|kalpurush|solaimanlipi|siyamrupali|siyam rupali|vrinda|shonar bangla|noto sans bengali|noto serif bengali|hind siliguri|tiro bangla|lohit bengali|adorsholipi|unicode)/i;

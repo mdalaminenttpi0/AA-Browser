@@ -622,7 +622,7 @@ fun AABrowseApp(
 
     AABrowseTheme(
         settings = settings,
-        forceDarkSystemBars = false
+        forceDarkSystemBars = showLaunchIntro && !isInPictureInPictureMode
     ) {
         val sharedIconEffectPhase = rememberSharedIconEffectPhase(settings.iconEffect)
         CompositionLocalProvider(LocalIconEffectPhase provides sharedIconEffectPhase) {

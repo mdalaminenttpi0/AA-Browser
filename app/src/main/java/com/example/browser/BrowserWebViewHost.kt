@@ -107,7 +107,8 @@ internal data class AppliedWebConfig(
     val blockThirdPartyCookies: Boolean,
     val isLocalDoc: Boolean,
     val isGoogleAuthMode: Boolean = false,
-    val useRealChromeProfile: Boolean = false
+    val useRealChromeProfile: Boolean = false,
+    val isCloudflareChallenge: Boolean = false
 )
 
 private val mainTeardownHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
@@ -241,6 +242,7 @@ class WebViewPool {
     private val desktopRewriteCooldown = ConcurrentHashMap<String, DesktopRewriteRecord>()
     private val reloadBurstStates = ConcurrentHashMap<String, ReloadBurstState>()
     private val lastVisitedHistoryUrl = ConcurrentHashMap<String, String>()
+    private val activeCloudflareChallenges = ConcurrentHashMap<String, Pair<String?, Long>>()
     private var lastBackgroundPlayApplied: Boolean? = null
     internal var isAppInBackground: Boolean = false
         private set
@@ -345,11 +347,67 @@ class WebViewPool {
             ?: url.substringBefore('#').lowercase(java.util.Locale.ROOT)
     }
 
+    internal fun markCloudflareChallengeActive(
+        tabId: String,
+        pageUrl: String? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val pageRegDomain = pageUrl?.let { raw ->
+            val host = HiddenLinkGuard.extractHost(raw)
+            if (host != null &&
+                host != "cloudflare.com" &&
+                !host.endsWith(".cloudflare.com") &&
+                host != "cloudflareinsights.com" &&
+                !host.endsWith(".cloudflareinsights.com")
+            ) {
+                HiddenLinkGuard.registrableDomain(host) ?: host
+            } else {
+                null
+            }
+        }
+        val existingDomain = activeCloudflareChallenges[tabId]?.first
+        activeCloudflareChallenges[tabId] = (pageRegDomain ?: existingDomain) to nowMs
+    }
+
+    internal fun isCloudflareChallengeActive(
+        tabId: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val entry = activeCloudflareChallenges[tabId] ?: return false
+        if ((nowMs - entry.second) !in 0L..45_000L) {
+            activeCloudflareChallenges.remove(tabId, entry)
+            return false
+        }
+        return true
+    }
+
+    internal fun clearCloudflareChallengeIfDifferentDomain(tabId: String, url: String) {
+        val entry = activeCloudflareChallenges[tabId] ?: return
+        val activeRegDomain = entry.first ?: return
+        val targetHost = HiddenLinkGuard.extractHost(url) ?: return
+        if (targetHost == "cloudflare.com" ||
+            targetHost.endsWith(".cloudflare.com") ||
+            targetHost == "cloudflareinsights.com" ||
+            targetHost.endsWith(".cloudflareinsights.com")
+        ) {
+            return
+        }
+        val targetRegDomain = HiddenLinkGuard.registrableDomain(targetHost) ?: targetHost
+        if (targetRegDomain != activeRegDomain) {
+            activeCloudflareChallenges.remove(tabId, entry)
+        }
+    }
+
+    internal fun clearCloudflareChallenge(tabId: String) {
+        activeCloudflareChallenges.remove(tabId)
+    }
+
     internal fun recordNavigationAndCheckLoop(
         tabId: String,
         url: String,
         nowMs: Long = System.currentTimeMillis()
     ): ReloadLoopAction {
+        val isCfChallenge = isCloudflareVerificationUrl(url) || isCloudflareChallengeActive(tabId, nowMs)
         val key = reloadLoopKeyFor(url) ?: return ReloadLoopAction.ALLOW
         val existing = reloadBurstStates[tabId]
         if (existing != null && existing.key != key) {
@@ -363,8 +421,9 @@ class WebViewPool {
 
         val prevCompatUntil = existing?.compatUntilMs ?: 0L
         val prevCircuitUntil = existing?.circuitOpenUntilMs ?: 0L
+        val stopThreshold = if (isCfChallenge) 18 else 6
 
-        if (nowMs < prevCircuitUntil || timestamps.size >= 6) {
+        if ((!isCfChallenge && nowMs < prevCircuitUntil) || timestamps.size >= stopThreshold) {
             val openUntil = maxOf(prevCircuitUntil, nowMs + 15_000L)
             val compatUntil = maxOf(prevCompatUntil, nowMs + 60_000L)
             reloadBurstStates[tabId] = ReloadBurstState(
@@ -377,7 +436,7 @@ class WebViewPool {
         }
 
         val recentShortCount = timestamps.count { ts -> (nowMs - ts) in 0L..6_000L }
-        if (nowMs < prevCompatUntil || recentShortCount >= 3) {
+        if (nowMs < prevCompatUntil || recentShortCount >= 3 || isCfChallenge) {
             val compatUntil = maxOf(prevCompatUntil, nowMs + 60_000L)
             reloadBurstStates[tabId] = ReloadBurstState(
                 key = key,
@@ -385,7 +444,11 @@ class WebViewPool {
                 compatUntilMs = compatUntil,
                 circuitOpenUntilMs = 0L
             )
-            return ReloadLoopAction.ENABLE_COMPAT_BYPASS
+            return if (recentShortCount >= 3 || nowMs < prevCompatUntil) {
+                ReloadLoopAction.ENABLE_COMPAT_BYPASS
+            } else {
+                ReloadLoopAction.ALLOW
+            }
         }
 
         reloadBurstStates[tabId] = ReloadBurstState(
@@ -593,6 +656,7 @@ class WebViewPool {
         desktopRewriteCooldown.remove(tabId)
         reloadBurstStates.remove(tabId)
         lastVisitedHistoryUrl.remove(tabId)
+        activeCloudflareChallenges.remove(tabId)
         ExtensionRuntimeBus.unregisterTabWebView(tabId)
         views.remove(tabId)?.let { wv ->
             (wv.context.applicationContext as? com.example.AABrowseApplication)
@@ -620,6 +684,7 @@ class WebViewPool {
         desktopRewriteCooldown.clear()
         reloadBurstStates.clear()
         lastVisitedHistoryUrl.clear()
+        activeCloudflareChallenges.clear()
         views.keys.forEach { ExtensionRuntimeBus.unregisterTabWebView(it) }
         lastBackgroundPlayApplied = null
         isAppInBackground = false
@@ -1432,14 +1497,27 @@ fun BrowserWebViewHost(
                             }
 
                             val currentSettings = latestSettings
+                            val isCfUrl = isCloudflareVerificationUrl(reqUrl)
+                            val activePageUrl = pool.getActiveNavigationUrl(tab.id)
+                                ?.takeIf { HiddenLinkGuard.isHttpOrHttps(it) }
+                                ?: latestTab.url
+                            if (isCfUrl) {
+                                pool.markCloudflareChallengeActive(tab.id, activePageUrl)
+                                if (currentSettings.blockThirdPartyCookies) {
+                                    wv.post {
+                                        runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true) }
+                                    }
+                                }
+                            }
+                            val isCfTabActive = isCfUrl || pool.isCloudflareChallengeActive(tab.id)
                             val inLoopCompat = pool.isLoopCompatMode(tab.id, reqUrl)
                             val proxyOverrideSupported = WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
                             val useOkHttpDohFallback = !DohTunnelProxy.isProxyOverrideActive() &&
                                 !proxyOverrideSupported &&
-                                !inLoopCompat
+                                !inLoopCompat &&
+                                !isCfTabActive
                             if (request.isForMainFrame) {
                                 if (useOkHttpDohFallback &&
-                                    !isCloudflareVerificationUrl(reqUrl) &&
                                     DohHttpTransport.shouldInterceptWithDoh(
                                         dnsProvider = currentSettings.dnsProvider,
                                         host = request.url?.host,
@@ -1458,10 +1536,6 @@ fun BrowserWebViewHost(
                                 return null
                             }
 
-                            val isCfSub = isCloudflareVerificationUrl(reqUrl)
-                            val activePageUrl = pool.getActiveNavigationUrl(tab.id)
-                                ?.takeIf { HiddenLinkGuard.isHttpOrHttps(it) }
-                                ?: latestTab.url
                             val pageHost = runCatching {
                                 Uri.parse(activePageUrl).host?.lowercase()?.removePrefix("www.")
                             }.getOrNull()
@@ -1471,7 +1545,7 @@ fun BrowserWebViewHost(
                             val allowlisted = currentSettings.allowlistedHosts +
                                 if (siteOverride?.allowAds == true) setOf(pageHost) else emptySet()
 
-                            if (!isCfSub) {
+                            if (!isCfUrl) {
                                 val blockReason = adBlockEngine.shouldBlock(
                                     requestUrl = reqUrl,
                                     pageHost = pageHost,
@@ -1514,7 +1588,6 @@ fun BrowserWebViewHost(
                             }
 
                             if (useOkHttpDohFallback &&
-                                !isCfSub &&
                                 DohHttpTransport.shouldInterceptWithDoh(
                                     dnsProvider = currentSettings.dnsProvider,
                                     host = request.url?.host,
@@ -1567,7 +1640,13 @@ fun BrowserWebViewHost(
                             }
 
                             if (request.isForMainFrame) {
-                                val compatBypass = pool.isLoopCompatMode(tab.id, targetStr)
+                                if (isCloudflareVerificationUrl(targetStr)) {
+                                    pool.markCloudflareChallengeActive(tab.id, currentPageUrl)
+                                }
+                                val cfBypass = isCloudflareVerificationUrl(targetStr) ||
+                                    isCloudflareVerificationUrl(currentPageUrl) ||
+                                    pool.isCloudflareChallengeActive(tab.id)
+                                val compatBypass = pool.isLoopCompatMode(tab.id, targetStr) || cfBypass
                                 if (scheme == "http") {
                                     val wasJustAutoUpgraded = pool.wasRecentlyAutoUpgradedHost(tab.id, targetStr)
                                     if (wasJustAutoUpgraded || request.isRedirect) {
@@ -1590,24 +1669,26 @@ fun BrowserWebViewHost(
                                     }
                                 }
 
-                                val evaluation = HiddenLinkGuard.evaluateHiddenNavigation(
-                                    targetUrl = targetStr,
-                                    currentPageUrl = currentPageUrl,
-                                    isForMainFrame = request.isForMainFrame,
-                                    isRedirect = request.isRedirect,
-                                    hasGesture = request.hasGesture(),
-                                    isBypassedDirectLoad = isBypassed,
-                                    tapSnapshot = pool.getTapSnapshot(tab.id)
-                                )
-                                if (evaluation.intercept) {
-                                    wv.post {
-                                        latestOnHiddenLinkRequested(
-                                            tab.id,
-                                            evaluation.hiddenUrl,
-                                            evaluation.mainUrl
-                                        )
+                                if (!cfBypass) {
+                                    val evaluation = HiddenLinkGuard.evaluateHiddenNavigation(
+                                        targetUrl = targetStr,
+                                        currentPageUrl = currentPageUrl,
+                                        isForMainFrame = request.isForMainFrame,
+                                        isRedirect = request.isRedirect,
+                                        hasGesture = request.hasGesture(),
+                                        isBypassedDirectLoad = isBypassed,
+                                        tapSnapshot = pool.getTapSnapshot(tab.id)
+                                    )
+                                    if (evaluation.intercept) {
+                                        wv.post {
+                                            latestOnHiddenLinkRequested(
+                                                tab.id,
+                                                evaluation.hiddenUrl,
+                                                evaluation.mainUrl
+                                            )
+                                        }
+                                        return true
                                     }
-                                    return true
                                 }
 
                                 if (!request.isRedirect && !compatBypass && !WebSecurityPolicy.isGoogleAuthUrl(targetStr)) {
@@ -1650,6 +1731,11 @@ fun BrowserWebViewHost(
                         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                             val safeUrl = url ?: return
                             if (safeUrl == "about:blank" || safeUrl.startsWith("chrome-error://")) return
+                            if (isCloudflareVerificationUrl(safeUrl)) {
+                                pool.markCloudflareChallengeActive(tab.id, safeUrl)
+                            } else {
+                                pool.clearCloudflareChallengeIfDifferentDomain(tab.id, safeUrl)
+                            }
                             pool.markActiveNavigationUrl(tab.id, safeUrl)
                             val loopAction = pool.recordNavigationAndCheckLoop(tab.id, safeUrl)
                             if (loopAction == ReloadLoopAction.STOP_LOOP) {
@@ -1684,7 +1770,8 @@ fun BrowserWebViewHost(
                                     currentUrl = safeUrl
                                 )
                             }
-                            val isCloudflarePage = isCloudflareVerificationUrl(safeUrl)
+                            val isCloudflarePage = isCloudflareVerificationUrl(safeUrl) ||
+                                pool.isCloudflareChallengeActive(tab.id)
                             val isGoogleAuthPage = WebSecurityPolicy.isGoogleAuthUrl(safeUrl)
                             if (!isCloudflarePage && !isGoogleAuthPage && !inLoopCompat) {
                                 val token = pool.getExtensionBridgeToken(tab.id)
@@ -1713,9 +1800,17 @@ fun BrowserWebViewHost(
                             if (safeUrl == "about:blank" || safeUrl.startsWith("chrome-error://")) return
                             val inLoopCompat = pool.isLoopCompatMode(tab.id, safeUrl)
                             val pageTitle = view?.title.orEmpty()
-                            val isCloudflarePage = isCloudflareVerificationUrl(safeUrl) ||
-                                pageTitle.contains("Just a moment", ignoreCase = true) ||
-                                pageTitle.contains("Attention Required", ignoreCase = true)
+                            val hasCfTitle = pageTitle.contains("Just a moment", ignoreCase = true) ||
+                                pageTitle.contains("Attention Required", ignoreCase = true) ||
+                                pageTitle.contains("One more step", ignoreCase = true) ||
+                                pageTitle.contains("Verify you are human", ignoreCase = true) ||
+                                pageTitle.contains("Checking your browser", ignoreCase = true)
+                            if (hasCfTitle || isCloudflareVerificationUrl(safeUrl)) {
+                                pool.markCloudflareChallengeActive(tab.id, safeUrl)
+                            }
+                            val isCloudflarePage = hasCfTitle ||
+                                isCloudflareVerificationUrl(safeUrl) ||
+                                pool.isCloudflareChallengeActive(tab.id)
                             val isGoogleAuthPage = WebSecurityPolicy.isGoogleAuthUrl(safeUrl)
                             val currentSettings = latestSettings
                             val pageHost = runCatching {
@@ -1730,7 +1825,13 @@ fun BrowserWebViewHost(
                                 })
 
                             if (isCloudflarePage || isGoogleAuthPage || (pageHost != null && (pageHost == "google.com" || pageHost.endsWith(".google.com") || pageHost == "youtube.com" || pageHost.endsWith(".youtube.com")))) {
-                                runCatching { CookieManager.getInstance().flush() }
+                                runCatching {
+                                    val cm = CookieManager.getInstance()
+                                    if (isCloudflarePage && view != null) {
+                                        cm.setAcceptThirdPartyCookies(view, true)
+                                    }
+                                    cm.flush()
+                                }
                             }
 
                             if (!inLoopCompat &&
@@ -1848,6 +1949,7 @@ fun BrowserWebViewHost(
                             if (!isReload &&
                                 !pool.isLoopCompatMode(tab.id, safeUrl) &&
                                 !isCloudflareVerificationUrl(safeUrl) &&
+                                !pool.isCloudflareChallengeActive(tab.id) &&
                                 !WebSecurityPolicy.isGoogleAuthUrl(safeUrl) &&
                                 pool.shouldInjectForVisitedHistory(tab.id, safeUrl)
                             ) {
@@ -2296,6 +2398,7 @@ private fun applyWebSettingsIfChanged(
     val isLocalDoc = WebSecurityPolicy.isLocalDocumentUrl(resolvedUrl)
     val isGoogleAuth = WebSecurityPolicy.isGoogleAuthUrl(resolvedUrl)
     val useRealChrome = WebSecurityPolicy.usesRealGoogleWebProfile(resolvedUrl)
+    val isCfChallenge = isCloudflareVerificationUrl(resolvedUrl) || pool.isCloudflareChallengeActive(tabId)
     val desired = AppliedWebConfig(
         javaScriptEnabled = effectiveJs,
         isIncognito = isIncognito,
@@ -2307,7 +2410,8 @@ private fun applyWebSettingsIfChanged(
         blockThirdPartyCookies = settings.blockThirdPartyCookies,
         isLocalDoc = isLocalDoc,
         isGoogleAuthMode = isGoogleAuth,
-        useRealChromeProfile = useRealChrome
+        useRealChromeProfile = useRealChrome,
+        isCloudflareChallenge = isCfChallenge
     )
     if (pool.hasAppliedConfig(tabId, desired)) return
 
@@ -2349,7 +2453,10 @@ private fun applyWebSettingsIfChanged(
         cm.setAcceptCookie(true)
         cm.setAcceptThirdPartyCookies(
             webView,
-            !desired.blockThirdPartyCookies || desired.isGoogleAuthMode || desired.useRealChromeProfile
+            !desired.blockThirdPartyCookies ||
+                desired.isGoogleAuthMode ||
+                desired.useRealChromeProfile ||
+                desired.isCloudflareChallenge
         )
     }
 
@@ -2545,13 +2652,20 @@ private fun syncAuthProfileBeforeLoad(
     targetUrl: String
 ) {
     pool.markActiveNavigationUrl(tabId, targetUrl)
+    if (isCloudflareVerificationUrl(targetUrl)) {
+        pool.markCloudflareChallengeActive(tabId, targetUrl)
+    } else {
+        pool.clearCloudflareChallengeIfDifferentDomain(tabId, targetUrl)
+    }
     val prev = pool.getAppliedConfig(tabId) ?: return
     val isGoogleAuth = WebSecurityPolicy.isGoogleAuthUrl(targetUrl)
     val useRealChrome = WebSecurityPolicy.usesRealGoogleWebProfile(targetUrl)
     val isLocalDoc = WebSecurityPolicy.isLocalDocumentUrl(targetUrl)
+    val isCfChallenge = isCloudflareVerificationUrl(targetUrl) || pool.isCloudflareChallengeActive(tabId)
     if (prev.isGoogleAuthMode == isGoogleAuth &&
         prev.useRealChromeProfile == useRealChrome &&
-        prev.isLocalDoc == isLocalDoc
+        prev.isLocalDoc == isLocalDoc &&
+        prev.isCloudflareChallenge == isCfChallenge
     ) return
 
     webView.settings.allowFileAccess = isLocalDoc
@@ -2559,7 +2673,7 @@ private fun syncAuthProfileBeforeLoad(
     runCatching {
         CookieManager.getInstance().setAcceptThirdPartyCookies(
             webView,
-            !prev.blockThirdPartyCookies || isGoogleAuth || useRealChrome
+            !prev.blockThirdPartyCookies || isGoogleAuth || useRealChrome || isCfChallenge
         )
     }
     applyUserAgentAndHints(
@@ -2574,7 +2688,8 @@ private fun syncAuthProfileBeforeLoad(
         prev.copy(
             isGoogleAuthMode = isGoogleAuth,
             useRealChromeProfile = useRealChrome,
-            isLocalDoc = isLocalDoc
+            isLocalDoc = isLocalDoc,
+            isCloudflareChallenge = isCfChallenge
         )
     )
 }
@@ -2647,37 +2762,75 @@ private fun applyUserAgentAndHints(
 
     if (WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
         runCatching {
-            val brands = listOf(
-                UserAgentMetadata.BrandVersion.Builder()
-                    .setBrand("Google Chrome")
-                    .setMajorVersion(uas.chromeMajorVersion)
-                    .setFullVersion(uas.chromeVersion)
-                    .build(),
-                UserAgentMetadata.BrandVersion.Builder()
-                    .setBrand("Chromium")
-                    .setMajorVersion(uas.chromeMajorVersion)
-                    .setFullVersion(uas.chromeVersion)
-                    .build(),
-                UserAgentMetadata.BrandVersion.Builder()
-                    .setBrand("Not(A:Brand")
-                    .setMajorVersion("24")
-                    .setFullVersion("24.0.0.0")
-                    .build()
-            )
+            val existingMeta = runCatching { WebSettingsCompat.getUserAgentMetadata(ws) }.getOrNull()
+            val resolvedFullVer = existingMeta?.fullVersion?.takeIf { it.isNotBlank() } ?: uas.chromeVersion
+            val resolvedMajor = resolvedFullVer.substringBefore('.').takeIf { it.isNotBlank() } ?: uas.chromeMajorVersion
+            val existingBrands = existingMeta?.brandVersionList.orEmpty()
+            val brands = if (existingBrands.isNotEmpty()) {
+                var replacedWebView = false
+                val mapped = existingBrands.map { bv ->
+                    if (bv.brand.equals("Android WebView", ignoreCase = true)) {
+                        replacedWebView = true
+                        UserAgentMetadata.BrandVersion.Builder()
+                            .setBrand("Google Chrome")
+                            .setMajorVersion(bv.majorVersion.ifBlank { resolvedMajor })
+                            .setFullVersion(bv.fullVersion.ifBlank { resolvedFullVer })
+                            .build()
+                    } else {
+                        bv
+                    }
+                }
+                if (!replacedWebView && mapped.none { it.brand.equals("Google Chrome", ignoreCase = true) }) {
+                    mapped + UserAgentMetadata.BrandVersion.Builder()
+                        .setBrand("Google Chrome")
+                        .setMajorVersion(resolvedMajor)
+                        .setFullVersion(resolvedFullVer)
+                        .build()
+                } else {
+                    mapped
+                }
+            } else {
+                listOf(
+                    UserAgentMetadata.BrandVersion.Builder()
+                        .setBrand("Google Chrome")
+                        .setMajorVersion(resolvedMajor)
+                        .setFullVersion(resolvedFullVer)
+                        .build(),
+                    UserAgentMetadata.BrandVersion.Builder()
+                        .setBrand("Chromium")
+                        .setMajorVersion(resolvedMajor)
+                        .setFullVersion(resolvedFullVer)
+                        .build(),
+                    UserAgentMetadata.BrandVersion.Builder()
+                        .setBrand("Not(A:Brand")
+                        .setMajorVersion("24")
+                        .setFullVersion("24.0.0.0")
+                        .build()
+                )
+            }
             val meta = if (selection.useDesktopUa) {
                 UserAgentMetadata.Builder()
                     .setBrandVersionList(brands)
-                    .setFullVersion(uas.chromeVersion)
+                    .setFullVersion(resolvedFullVer)
                     .setPlatform("Linux")
-                    .setArchitecture("x86_64")
+                    .setPlatformVersion("")
+                    .setArchitecture("x86")
                     .setBitness(64)
                     .setMobile(false)
                     .setModel("")
+                    .setWow64(false)
                     .build()
             } else {
-                UserAgentMetadata.Builder()
+                // Preserve native Android platformVersion, model, architecture & bitness so Sec-CH-UA-*
+                // high-entropy hints match Chrome on Android without bot-spoofing anomalies
+                val builder = if (existingMeta != null) {
+                    UserAgentMetadata.Builder(existingMeta)
+                } else {
+                    UserAgentMetadata.Builder()
+                }
+                builder
                     .setBrandVersionList(brands)
-                    .setFullVersion(uas.chromeVersion)
+                    .setFullVersion(resolvedFullVer)
                     .setPlatform("Android")
                     .setMobile(true)
                     .build()
@@ -2978,8 +3131,11 @@ private val DESKTOP_MODE_JS = """
                 !!document.getElementById('challenge-form') ||
                 !!document.getElementById('cf-turnstile') ||
                 !!document.getElementById('challenge-stage') ||
-                !!document.querySelector('script[src*="challenges.cloudflare.com"], iframe[src*="challenges.cloudflare.com"]') ||
-                (document.title && (document.title.indexOf('Just a moment') !== -1 || document.title.indexOf('Attention Required') !== -1))
+                !!document.getElementById('challenge-running') ||
+                !!document.getElementById('cf-challenge-running') ||
+                !!document.querySelector('script[src*="/cdn-cgi/"], script[src*="challenges.cloudflare.com"], iframe[src*="challenges.cloudflare.com"], [name="cf-turnstile-response"], .cf-turnstile') ||
+                (document.title && (document.title.indexOf('Just a moment') !== -1 || document.title.indexOf('Attention Required') !== -1 || document.title.indexOf('One more step') !== -1 || document.title.indexOf('Verify you are human') !== -1 || document.title.indexOf('Checking your browser') !== -1)) ||
+                (document.body && (document.body.innerText || '').indexOf('Verifying you are human') !== -1)
             ) {
                 return;
             }
@@ -3204,6 +3360,9 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
     (function() {
         window.__aaBgPlay = $enabled;
         window.__aaInBg = $inBackground;
+        if (!window.__aaBgPlay && !window.__aaBgHooked) {
+            return;
+        }
         window.__aaFindMediaElements = window.__aaFindMediaElements || function() {
             var found = [];
             var seenDocs = [];
@@ -3258,8 +3417,11 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
                         !!document.getElementById('challenge-form') ||
                         !!document.getElementById('cf-turnstile') ||
                         !!document.getElementById('challenge-stage') ||
-                        !!document.querySelector('script[src*="challenges.cloudflare.com"], iframe[src*="challenges.cloudflare.com"]') ||
-                        (document.title && (document.title.indexOf('Just a moment') !== -1 || document.title.indexOf('Attention Required') !== -1));
+                        !!document.getElementById('challenge-running') ||
+                        !!document.getElementById('cf-challenge-running') ||
+                        !!document.querySelector('script[src*="/cdn-cgi/"], script[src*="challenges.cloudflare.com"], iframe[src*="challenges.cloudflare.com"], [name="cf-turnstile-response"], .cf-turnstile') ||
+                        (document.title && (document.title.indexOf('Just a moment') !== -1 || document.title.indexOf('Attention Required') !== -1 || document.title.indexOf('One more step') !== -1 || document.title.indexOf('Verify you are human') !== -1 || document.title.indexOf('Checking your browser') !== -1)) ||
+                        (document.body && (document.body.innerText || '').indexOf('Verifying you are human') !== -1);
                 };
                 if (!isCfPage()) {
                     var origHidden = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
@@ -4023,8 +4185,10 @@ private val HIDDEN_LINK_GUARD_JS = """
                     !!document.getElementById('cf-turnstile') ||
                     !!document.getElementById('challenge-stage') ||
                     !!document.getElementById('challenge-running') ||
-                    !!document.querySelector('script[src*="challenges.cloudflare.com"], iframe[src*="challenges.cloudflare.com"]') ||
-                    (document.title && (document.title.indexOf('Just a moment') !== -1 || document.title.indexOf('Attention Required') !== -1));
+                    !!document.getElementById('cf-challenge-running') ||
+                    !!document.querySelector('script[src*="/cdn-cgi/"], script[src*="challenges.cloudflare.com"], iframe[src*="challenges.cloudflare.com"], [name="cf-turnstile-response"], .cf-turnstile') ||
+                    (document.title && (document.title.indexOf('Just a moment') !== -1 || document.title.indexOf('Attention Required') !== -1 || document.title.indexOf('One more step') !== -1 || document.title.indexOf('Verify you are human') !== -1 || document.title.indexOf('Checking your browser') !== -1)) ||
+                    (document.body && (document.body.innerText || '').indexOf('Verifying you are human') !== -1);
             }
             if (isCfChallengeNow() || isTrustedAuthHost(location.hostname)) {
                 return;

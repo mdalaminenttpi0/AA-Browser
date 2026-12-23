@@ -155,8 +155,15 @@ object DohHttpTransport {
         val isFallbackHost = fallbackHosts.any { cleanHost == it || cleanHost.endsWith(".$it") }
         if (isFallbackHost) return true
         if (dnsProvider == DnsProvider.SYSTEM) return false
-        // Preserve Chromium native TLS fingerprint for Cloudflare Turnstile widget unless explicitly retried
-        if (cleanHost == "challenges.cloudflare.com") return false
+        // Preserve Chromium native TLS fingerprint for Cloudflare challenge/Turnstile/assets unless explicitly retried
+        if (cleanHost == "challenges.cloudflare.com" ||
+            cleanHost == "cloudflare.com" ||
+            cleanHost.endsWith(".cloudflare.com") ||
+            cleanHost == "cloudflareinsights.com" ||
+            cleanHost.endsWith(".cloudflareinsights.com")
+        ) {
+            return false
+        }
         // Preserve native Chromium cookies, redirects, and TLS fingerprint for Google Sign-In / Gmail / OAuth
         if (WebSecurityPolicy.isGoogleAuthAssetHost(cleanHost) ||
             cleanHost == "gmail.com" ||

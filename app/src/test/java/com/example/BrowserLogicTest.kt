@@ -448,6 +448,22 @@ class BrowserLogicTest {
     }
 
     @Test
+    fun transparentIntro_yuvToOpaqueArgbPixel_preservesOpaqueDarkAndBrightPixels() {
+        val darkPixel = com.example.ui.components.yuvToOpaqueArgbPixel(16, 128, 128)
+        assertEquals(255, darkPixel ushr 24)
+        assertEquals(0, (darkPixel ushr 16) and 0xFF)
+        assertEquals(0, (darkPixel ushr 8) and 0xFF)
+        assertEquals(0, darkPixel and 0xFF)
+
+        val warmPixel = com.example.ui.components.yuvToOpaqueArgbPixel(200, 110, 145)
+        assertEquals(255, warmPixel ushr 24)
+        val r = (warmPixel ushr 16) and 0xFF
+        val g = (warmPixel ushr 8) and 0xFF
+        val b = warmPixel and 0xFF
+        assertTrue(r > g && g > b)
+    }
+
+    @Test
     fun docxRichParser_preservesRunsAlignmentNumberingAndTables() {
         val stylesXml = """
             <?xml version="1.0" encoding="UTF-8"?>
@@ -2337,6 +2353,64 @@ class BrowserLogicTest {
         )
         assertTrue(
             com.example.browser.WebSecurityPolicy.isTrustedAuthUrl("https://accounts.google.com/v3/signin/identifier")
+        )
+    }
+
+    @Test
+    fun webViewPool_cloudflareChallengeAllowsTurnstileReloadsAndClearsOnDomainChange() {
+        val pool = com.example.browser.WebViewPool()
+        val t0 = 100_000L
+
+        pool.markCloudflareChallengeActive("cf_tab", "https://southfreak.homes/", nowMs = t0)
+        assertTrue(pool.isCloudflareChallengeActive("cf_tab", nowMs = t0 + 1_000L))
+
+        // Turnstile challenge hops on the same site must not trip the 6-hit STOP_LOOP breaker
+        for (i in 1..10) {
+            val action = pool.recordNavigationAndCheckLoop(
+                tabId = "cf_tab",
+                url = "https://southfreak.homes/?__cf_chl_rt_tk=token$i",
+                nowMs = t0 + i * 300L
+            )
+            assertTrue(action != com.example.browser.ReloadLoopAction.STOP_LOOP)
+        }
+
+        // Navigating to a subresource or same domain preserves challenge state, while another site clears it
+        pool.clearCloudflareChallengeIfDifferentDomain("cf_tab", "https://challenges.cloudflare.com/turnstile/v0/api.js")
+        assertTrue(pool.isCloudflareChallengeActive("cf_tab", nowMs = t0 + 3_500L))
+
+        pool.clearCloudflareChallengeIfDifferentDomain("cf_tab", "https://wikipedia.org/")
+        assertFalse(pool.isCloudflareChallengeActive("cf_tab", nowMs = t0 + 3_600L))
+    }
+
+    @Test
+    fun adBlockAndDoh_exemptCloudflareInsightsSubdomainsAndChallengeAssets() {
+        val engine = AdBlockEngine()
+        assertNull(
+            engine.shouldBlock(
+                requestUrl = "https://static.cloudflareinsights.com/beacon.min.js",
+                pageHost = "southfreak.homes",
+                adBlockEnabled = true,
+                allowlistedHosts = emptySet(),
+                extraBlockedPatterns = listOf("cloudflare", "beacon")
+            )
+        )
+        assertFalse(
+            com.example.browser.DohHttpTransport.shouldUseDohForRequest(
+                dnsProvider = com.example.data.prefs.DnsProvider.CLOUDFLARE,
+                host = "static.cloudflareinsights.com",
+                method = "GET",
+                hasRangeHeader = false,
+                fallbackHosts = emptySet()
+            )
+        )
+        assertFalse(
+            com.example.browser.DohHttpTransport.shouldUseDohForRequest(
+                dnsProvider = com.example.data.prefs.DnsProvider.CLOUDFLARE,
+                host = "dash.cloudflare.com",
+                method = "GET",
+                hasRangeHeader = false,
+                fallbackHosts = emptySet()
+            )
         )
     }
 }
