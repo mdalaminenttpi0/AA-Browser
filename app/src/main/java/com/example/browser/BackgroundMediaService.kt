@@ -12,6 +12,8 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.BitmapFactory
 import android.graphics.drawable.Icon
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaSession
@@ -25,6 +27,37 @@ import androidx.core.content.ContextCompat
 import com.example.AABrowseApplication
 import com.example.MainActivity
 import com.example.R
+
+internal data class MediaNotificationTarget(
+    val tab: BrowserTab,
+    val isPlaying: Boolean
+)
+
+internal fun resolveActiveMediaNotificationTarget(
+    tabs: List<BrowserTab>,
+    playingMediaTabIds: Set<String>,
+    pausedMediaTabId: String?
+): MediaNotificationTarget? {
+    val playingTab = tabs.firstOrNull { !it.isHome && !it.hasRenderCrash && playingMediaTabIds.contains(it.id) }
+    if (playingTab != null) {
+        return MediaNotificationTarget(tab = playingTab, isPlaying = true)
+    }
+    if (!pausedMediaTabId.isNullOrBlank()) {
+        val pausedTab = tabs.firstOrNull { !it.isHome && !it.hasRenderCrash && it.id == pausedMediaTabId }
+        if (pausedTab != null) {
+            return MediaNotificationTarget(tab = pausedTab, isPlaying = false)
+        }
+    }
+    return null
+}
+
+internal fun shouldKeepWebViewAliveInBackground(
+    tabId: String,
+    backgroundPlayEnabled: Boolean,
+    activeMediaTabId: String?
+): Boolean {
+    return backgroundPlayEnabled && !activeMediaTabId.isNullOrBlank() && tabId == activeMediaTabId
+}
 
 class BackgroundMediaService : Service() {
 
@@ -41,6 +74,40 @@ class BackgroundMediaService : Service() {
     private var currentDurationMs: Long = -1L
     private var lastUserControlAtMs: Long = 0L
     private var lastUserControlPlaying: Boolean = false
+    private var hasAudioFocus: Boolean = false
+    private var pausedByTransientFocusLoss: Boolean = false
+    private var audioFocusRequest: AudioFocusRequest? = null
+
+    private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                pausedByTransientFocusLoss = false
+                hasAudioFocus = false
+                if (currentIsPlaying) {
+                    applyUserPause(abandonFocus = false)
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                if (currentIsPlaying) {
+                    pausedByTransientFocusLoss = true
+                    applyUserPause(abandonFocus = false)
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                if (currentIsPlaying) {
+                    sendMediaCommand(CMD_DUCK_START)
+                }
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                hasAudioFocus = true
+                sendMediaCommand(CMD_DUCK_END)
+                if (pausedByTransientFocusLoss) {
+                    pausedByTransientFocusLoss = false
+                    applyUserPlay()
+                }
+            }
+        }
+    }
 
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -107,6 +174,11 @@ class BackgroundMediaService : Service() {
                 refreshSessionAndNotification()
             }
             ACTION_UPDATE_PROGRESS -> {
+                if (!isForegroundStarted) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                val prevPlaying = currentIsPlaying
                 if (intent.hasExtra(EXTRA_POSITION_MS)) {
                     currentPositionMs = intent.getLongExtra(EXTRA_POSITION_MS, PlaybackState.PLAYBACK_POSITION_UNKNOWN)
                 }
@@ -120,7 +192,13 @@ class BackgroundMediaService : Service() {
                         currentIsPlaying = incomingPlaying
                     }
                 }
-                if (!isForegroundStarted) {
+                if (currentIsPlaying != prevPlaying) {
+                    if (currentIsPlaying) {
+                        requestAudioFocus()
+                        acquireWakeLocks()
+                    } else {
+                        releaseWakeLocks()
+                    }
                     refreshSessionAndNotification()
                 } else {
                     updateMediaSessionState()
@@ -145,6 +223,7 @@ class BackgroundMediaService : Service() {
                     currentDurationMs = intent.getLongExtra(EXTRA_DURATION_MS, currentDurationMs)
                 }
                 if (currentIsPlaying) {
+                    requestAudioFocus()
                     acquireWakeLocks()
                 } else {
                     releaseWakeLocks()
@@ -156,6 +235,8 @@ class BackgroundMediaService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        pausedByTransientFocusLoss = false
+        abandonAudioFocus()
         releaseWakeLocks()
         stopForegroundCompat()
         stopSelf()
@@ -168,6 +249,8 @@ class BackgroundMediaService : Service() {
             runCatching { unregisterReceiver(becomingNoisyReceiver) }
             noisyReceiverRegistered = false
         }
+        pausedByTransientFocusLoss = false
+        abandonAudioFocus()
         releaseWakeLocks()
         runCatching {
             mediaSession?.isActive = false
@@ -246,15 +329,21 @@ class BackgroundMediaService : Service() {
 
     private fun applyUserPlay() {
         recordUserControl(playing = true)
+        pausedByTransientFocusLoss = false
         currentIsPlaying = true
+        requestAudioFocus()
         acquireWakeLocks()
         sendMediaCommand(CMD_PLAY)
         refreshSessionAndNotification()
     }
 
-    private fun applyUserPause() {
+    private fun applyUserPause(abandonFocus: Boolean = true) {
         recordUserControl(playing = false)
         currentIsPlaying = false
+        if (abandonFocus) {
+            pausedByTransientFocusLoss = false
+            abandonAudioFocus()
+        }
         releaseWakeLocks()
         sendMediaCommand(CMD_PAUSE)
         refreshSessionAndNotification()
@@ -262,12 +351,14 @@ class BackgroundMediaService : Service() {
 
     private fun handleStopAll() {
         recordUserControl(playing = false)
+        pausedByTransientFocusLoss = false
         currentIsPlaying = false
         val handledDirectly = (application as? AABrowseApplication)
             ?.notifyBackgroundPlayStoppedFromNotification() == true
         if (!handledDirectly) {
             sendBroadcast(Intent(ACTION_BG_PLAY_STOPPED).setPackage(packageName))
         }
+        abandonAudioFocus()
         releaseWakeLocks()
         runCatching {
             mediaSession?.setPlaybackState(
@@ -459,6 +550,10 @@ class BackgroundMediaService : Service() {
             .addAction(forwardAction)
             .addAction(stopAction)
 
+        if (!isPlaying) {
+            builder.setDeleteIntent(stopPending)
+        }
+
         runCatching {
             val largeBitmap = BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher)
             if (largeBitmap != null) {
@@ -473,6 +568,46 @@ class BackgroundMediaService : Service() {
         }
 
         return builder.build()
+    }
+
+    private fun requestAudioFocus() {
+        if (hasAudioFocus) return
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val granted = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                    .build()
+                val req = audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(attrs)
+                    .setAcceptsDelayedFocusGain(true)
+                    .setOnAudioFocusChangeListener(audioFocusChangeListener)
+                    .build().also { audioFocusRequest = it }
+                am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(
+                    audioFocusChangeListener,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN
+                ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            }
+        }.getOrDefault(false)
+        hasAudioFocus = granted
+    }
+
+    private fun abandonAudioFocus() {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(audioFocusChangeListener)
+            }
+        }
+        hasAudioFocus = false
     }
 
     private fun acquireWakeLocks() {

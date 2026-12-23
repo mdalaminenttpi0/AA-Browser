@@ -2413,4 +2413,106 @@ class BrowserLogicTest {
             )
         )
     }
+
+    @Test
+    fun backgroundMedia_ordinaryWebsitesNeverTriggerNotificationOrBackgroundKeepAlive() {
+        val homeTab = com.example.browser.BrowserTab(id = "home", url = com.example.browser.HOME_URL, title = "Home")
+        val ordinarySite = com.example.browser.BrowserTab(id = "site-1", url = "https://trickbd.com/", title = "TrickBD")
+        val tabs = listOf(homeTab, ordinarySite)
+
+        // Ordinary websites without active/paused media must NEVER resolve a notification target
+        assertNull(
+            com.example.browser.resolveActiveMediaNotificationTarget(
+                tabs = tabs,
+                playingMediaTabIds = emptySet(),
+                pausedMediaTabId = null
+            )
+        )
+
+        // Even with backgroundPlayEnabled = true, non-media websites must NOT be kept alive in background
+        assertFalse(
+            com.example.browser.shouldKeepWebViewAliveInBackground(
+                tabId = "site-1",
+                backgroundPlayEnabled = true,
+                activeMediaTabId = null
+            )
+        )
+    }
+
+    @Test
+    fun backgroundMedia_playingOrPausedMediaTabShowsNotificationAndExcludesNonMediaTabs() {
+        val homeTab = com.example.browser.BrowserTab(id = "home", url = com.example.browser.HOME_URL, title = "Home")
+        val ordinarySite = com.example.browser.BrowserTab(id = "site-1", url = "https://trickbd.com/", title = "TrickBD")
+        val videoTab = com.example.browser.BrowserTab(id = "vid-1", url = "https://m.youtube.com/watch?v=abc", title = "Music Video")
+        val crashedTab = com.example.browser.BrowserTab(id = "vid-2", url = "https://audio.example/track", title = "Audio", hasRenderCrash = true)
+        val tabs = listOf(homeTab, ordinarySite, videoTab, crashedTab)
+
+        // Playing video/audio tab resolves with isPlaying = true
+        val playingTarget = com.example.browser.resolveActiveMediaNotificationTarget(
+            tabs = tabs,
+            playingMediaTabIds = setOf("vid-1"),
+            pausedMediaTabId = null
+        )
+        assertEquals("vid-1", playingTarget?.tab?.id)
+        assertTrue(playingTarget?.isPlaying == true)
+
+        // Paused video/audio tab (e.g. from notification control) resolves with isPlaying = false
+        val pausedTarget = com.example.browser.resolveActiveMediaNotificationTarget(
+            tabs = tabs,
+            playingMediaTabIds = emptySet(),
+            pausedMediaTabId = "vid-1"
+        )
+        assertEquals("vid-1", pausedTarget?.tab?.id)
+        assertFalse(pausedTarget?.isPlaying == true)
+
+        // Home and crashed tabs are always excluded even if referenced
+        assertNull(
+            com.example.browser.resolveActiveMediaNotificationTarget(
+                tabs = tabs,
+                playingMediaTabIds = setOf("home", "vid-2"),
+                pausedMediaTabId = "home"
+            )
+        )
+
+        // Only the active media tab stays alive in background when background play is enabled
+        assertTrue(
+            com.example.browser.shouldKeepWebViewAliveInBackground(
+                tabId = "vid-1",
+                backgroundPlayEnabled = true,
+                activeMediaTabId = "vid-1"
+            )
+        )
+        assertFalse(
+            com.example.browser.shouldKeepWebViewAliveInBackground(
+                tabId = "site-1",
+                backgroundPlayEnabled = true,
+                activeMediaTabId = "vid-1"
+            )
+        )
+        assertFalse(
+            com.example.browser.shouldKeepWebViewAliveInBackground(
+                tabId = "vid-1",
+                backgroundPlayEnabled = false,
+                activeMediaTabId = "vid-1"
+            )
+        )
+    }
+
+    @Test
+    fun webViewPool_clearMediaTab_clearsMatchingTabOnly() {
+        val pool = com.example.browser.WebViewPool()
+        pool.markMediaTabActive("vid-1")
+        assertEquals("vid-1", pool.getLastMediaTabId())
+
+        pool.clearMediaTab("other-tab")
+        assertEquals("vid-1", pool.getLastMediaTabId())
+
+        pool.clearMediaTab("vid-1")
+        assertNull(pool.getLastMediaTabId())
+
+        pool.markMediaTabActive("vid-2")
+        pool.clearMediaTab(null)
+        assertNull(pool.getLastMediaTabId())
+    }
 }
+

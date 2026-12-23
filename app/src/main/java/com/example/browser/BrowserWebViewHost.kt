@@ -494,6 +494,16 @@ class WebViewPool {
         lastMediaTabId = tabId
     }
 
+    internal fun clearMediaTab(tabId: String? = null) {
+        val current = lastMediaTabId ?: return
+        if (tabId == null || current == tabId) {
+            lastMediaTabId = null
+            (views[current] as? BackgroundPlayWebView)?.keepAliveInBackground = false
+        }
+    }
+
+    internal fun getLastMediaTabId(): String? = lastMediaTabId
+
     internal fun updateTapSnapshot(tabId: String, mainUrl: String?, isTrap: Boolean) {
         tapSnapshots[tabId] = TapTargetSnapshot(
             mainUrl = mainUrl?.takeIf { it.isNotBlank() },
@@ -573,8 +583,9 @@ class WebViewPool {
     ): WebView {
         markUsed(tab.id)
         val existing = views[tab.id]
+        val keepAlive = shouldKeepWebViewAliveInBackground(tab.id, backgroundPlay, lastMediaTabId)
         if (existing != null) {
-            (existing as? BackgroundPlayWebView)?.keepAliveInBackground = backgroundPlay
+            (existing as? BackgroundPlayWebView)?.keepAliveInBackground = keepAlive
             updateActiveStates(tab.id, backgroundPlay)
             return existing
         }
@@ -586,7 +597,7 @@ class WebViewPool {
         evictOldestIfNeeded(keepTabId = tab.id, maxLive = maxLive)
 
         val webView = BackgroundPlayWebView(context).apply {
-            keepAliveInBackground = backgroundPlay
+            keepAliveInBackground = keepAlive
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -657,6 +668,9 @@ class WebViewPool {
         reloadBurstStates.remove(tabId)
         lastVisitedHistoryUrl.remove(tabId)
         activeCloudflareChallenges.remove(tabId)
+        if (lastMediaTabId == tabId) {
+            lastMediaTabId = null
+        }
         ExtensionRuntimeBus.unregisterTabWebView(tabId)
         views.remove(tabId)?.let { wv ->
             (wv.context.applicationContext as? com.example.AABrowseApplication)
@@ -686,6 +700,7 @@ class WebViewPool {
         lastVisitedHistoryUrl.clear()
         activeCloudflareChallenges.clear()
         views.keys.forEach { ExtensionRuntimeBus.unregisterTabWebView(it) }
+        lastMediaTabId = null
         lastBackgroundPlayApplied = null
         isAppInBackground = false
         val snapshot = views.values.toList()
@@ -729,7 +744,7 @@ class WebViewPool {
         isAppInBackground = true
         val mediaId = lastMediaTabId
         views.forEach { (id, wv) ->
-            val isMediaTarget = backgroundPlay && (id == mediaId || (mediaId == null && views.size == 1))
+            val isMediaTarget = shouldKeepWebViewAliveInBackground(id, backgroundPlay, mediaId)
             (wv as? BackgroundPlayWebView)?.keepAliveInBackground = isMediaTarget
             if (isMediaTarget) {
                 wv.onResume()
@@ -750,7 +765,7 @@ class WebViewPool {
         lastBackgroundPlayApplied = null
         val mediaId = lastMediaTabId
         views.forEach { (id, wv) ->
-            val isMediaTarget = backgroundPlay && (id == mediaId || (mediaId == null && views.size == 1))
+            val isMediaTarget = shouldKeepWebViewAliveInBackground(id, backgroundPlay, mediaId)
             (wv as? BackgroundPlayWebView)?.keepAliveInBackground = isMediaTarget
             if (isMediaTarget) {
                 wv.keepScreenOn = false
@@ -786,8 +801,10 @@ class WebViewPool {
 
     fun onAppForegrounded(activeTabId: String, backgroundPlay: Boolean) {
         isAppInBackground = false
-        views.values.forEach { wv ->
-            (wv as? BackgroundPlayWebView)?.keepAliveInBackground = backgroundPlay
+        val mediaId = lastMediaTabId
+        views.forEach { (id, wv) ->
+            (wv as? BackgroundPlayWebView)?.keepAliveInBackground =
+                shouldKeepWebViewAliveInBackground(id, backgroundPlay, mediaId)
             wv.resumeTimers()
             wv.evaluateJavascript("window.__aaInBg = false;", null)
         }
@@ -799,11 +816,14 @@ class WebViewPool {
     }
 
     fun stopBackgroundPlayAndPauseMedia() {
+        lastMediaTabId = null
         val stopJs = """
             (function() {
                 window.__aaBgPlay = false;
                 window.__aaInBg = false;
-                document.querySelectorAll('video, audio').forEach(function(el) {
+                window.__aaBgPaused = false;
+                var list = window.__aaFindMediaElements ? window.__aaFindMediaElements() : Array.prototype.slice.call(document.querySelectorAll('video, audio'));
+                list.forEach(function(el) {
                     el.__aaWantPlay = false;
                     try {
                         if (window.__aaOrigMediaPause) {
@@ -869,14 +889,16 @@ class WebViewPool {
     }
 
     fun applyBackgroundPlayToAll(activeTabId: String, enabled: Boolean) {
-        views.values.forEach { wv ->
-            (wv as? BackgroundPlayWebView)?.keepAliveInBackground = enabled
+        val mediaId = lastMediaTabId
+        views.forEach { (id, wv) ->
+            (wv as? BackgroundPlayWebView)?.keepAliveInBackground =
+                shouldKeepWebViewAliveInBackground(id, enabled, mediaId)
             wv.resumeTimers()
         }
         updateActiveStates(activeTabId, enabled)
-        val js = buildBackgroundPlayJs(enabled = enabled, inBackground = isAppInBackground)
-        views.values.forEach { wv ->
-            wv.evaluateJavascript(js, null)
+        views.forEach { (id, wv) ->
+            val inBgForTab = isAppInBackground && id == mediaId
+            wv.evaluateJavascript(buildBackgroundPlayJs(enabled = enabled, inBackground = inBgForTab), null)
         }
     }
 
@@ -902,28 +924,33 @@ class WebViewPool {
         backgroundPlay: Boolean
     ) {
         val visibleView = visibleTabId?.let { views[it] }
-        if (!backgroundPlay) {
+        val mediaTabId = if (backgroundPlay) lastMediaTabId else null
+        val mediaView = mediaTabId?.takeIf { it != visibleTabId }?.let { views[it] }
+        if (mediaView == null) {
             for (i in parkContainer.childCount - 1 downTo 0) {
                 val child = parkContainer.getChildAt(i)
                 if (child !== visibleView) {
                     parkContainer.removeViewAt(i)
                 }
             }
+            views.forEach { (tabId, wv) ->
+                (wv as? BackgroundPlayWebView)?.keepAliveInBackground =
+                    shouldKeepWebViewAliveInBackground(tabId, backgroundPlay, mediaTabId)
+            }
             return
         }
 
-        val liveViewSet = views.values.toHashSet()
         for (i in parkContainer.childCount - 1 downTo 0) {
             val child = parkContainer.getChildAt(i)
-            if (!liveViewSet.contains(child) || child === visibleView) {
+            if (child !== mediaView || child === visibleView) {
                 parkContainer.removeViewAt(i)
             }
         }
 
         views.forEach { (tabId, wv) ->
-            if (tabId == visibleTabId) return@forEach
-            (wv as? BackgroundPlayWebView)?.keepAliveInBackground = true
-            if (wv.parent !== parkContainer) {
+            val keepThisAlive = tabId == mediaTabId
+            (wv as? BackgroundPlayWebView)?.keepAliveInBackground = keepThisAlive
+            if (keepThisAlive && tabId != visibleTabId && wv.parent !== parkContainer) {
                 (wv.parent as? ViewGroup)?.removeView(wv)
                 wv.layoutParams = FrameLayout.LayoutParams(1, 1)
                 parkContainer.addView(wv)
@@ -1140,7 +1167,7 @@ private class AABrowseJsBridge(
     private val onElementPicked: (tabId: String, host: String, selector: String) -> Unit,
     private val onLoginSubmittedCallback: (tabId: String, pageUrl: String, username: String, password: String) -> Unit,
     private val onLoginFormPresenceCallback: (tabId: String, hasPasswordField: Boolean) -> Unit,
-    private val onMediaPlayingCallback: (tabId: String, isPlaying: Boolean) -> Unit,
+    private val onMediaPlayingCallback: (tabId: String, isPlaying: Boolean, hasControllableMedia: Boolean) -> Unit,
     private val onMediaProgressCallback: (tabId: String, isPlaying: Boolean, positionMs: Long, durationMs: Long) -> Unit,
     private val onWebAudioDspActiveCallback: (tabId: String, active: Boolean) -> Unit,
     private val onTapTargetCapturedCallback: (tabId: String, mainUrl: String?, isTrap: Boolean) -> Unit,
@@ -1166,7 +1193,12 @@ private class AABrowseJsBridge(
 
     @JavascriptInterface
     fun onMediaPlaying(isPlaying: Boolean) {
-        onMediaPlayingCallback(tabId, isPlaying)
+        onMediaPlayingCallback(tabId, isPlaying, isPlaying)
+    }
+
+    @JavascriptInterface
+    fun onMediaState(isPlaying: Boolean, hasControllableMedia: Boolean) {
+        onMediaPlayingCallback(tabId, isPlaying, hasControllableMedia)
     }
 
     @JavascriptInterface
@@ -1235,7 +1267,8 @@ fun BrowserWebViewHost(
     onElementPicked: (String, String, String) -> Unit,
     onLoginSubmitted: (String, String, String, String) -> Unit,
     onLoginFormPresence: (String, Boolean) -> Unit,
-    onMediaPlayingChanged: (String, Boolean) -> Unit = { _, _ -> },
+    onMediaPlayingChanged: (String, Boolean, Boolean) -> Unit = { _, _, _ -> },
+    onMediaCleared: (String) -> Unit = {},
     onMediaProgressChanged: (tabId: String, isPlaying: Boolean, positionMs: Long, durationMs: Long) -> Unit = { _, _, _, _ -> },
     onShowFullscreenView: (View, WebChromeClient.CustomViewCallback) -> Unit,
     onHideFullscreenView: () -> Unit,
@@ -1365,15 +1398,18 @@ fun BrowserWebViewHost(
                             onLoginFormPresenceCallback = { tId, hasPwd ->
                                 wv.post { onLoginFormPresence(tId, hasPwd) }
                             },
-                            onMediaPlayingCallback = { tId, playing ->
+                            onMediaPlayingCallback = { tId, playing, hasControllable ->
                                 wv.post {
                                     wv.keepScreenOn = playing
                                     if (playing) {
                                         pool.markMediaTabActive(tId)
                                     } else {
                                         appAudioManager?.setWebAudioDspActive(tId, false)
+                                        if (!hasControllable) {
+                                            pool.clearMediaTab(tId)
+                                        }
                                     }
-                                    onMediaPlayingChanged(tId, playing)
+                                    onMediaPlayingChanged(tId, playing, hasControllable)
                                 }
                             },
                             onMediaProgressCallback = { tId, playing, posMs, durMs ->
@@ -1750,7 +1786,8 @@ fun BrowserWebViewHost(
                             pool.clearTapSnapshot(tab.id)
                             appAudioManager?.setWebAudioDspActive(tab.id, false)
                             view?.keepScreenOn = false
-                            onMediaPlayingChanged(tab.id, false)
+                            pool.clearMediaTab(tab.id)
+                            onMediaCleared(tab.id)
                             val pageHost = runCatching {
                                 Uri.parse(safeUrl).host?.lowercase()?.removePrefix("www.")
                             }.getOrNull()
@@ -2065,7 +2102,7 @@ fun BrowserWebViewHost(
                             appAudioManager?.setWebAudioDspActive(tab.id, false)
                             pool.destroy(tab.id, rendererAlreadyGone = true)
                             wv.post {
-                                onMediaPlayingChanged(tab.id, false)
+                                onMediaCleared(tab.id)
                                 onRenderProcessCrashed(tab.id)
                             }
                             return true
@@ -3342,17 +3379,26 @@ private fun buildMuteJs(muted: Boolean): String = """
     (function() {
         var m = $muted;
         window.__aaTabMuted = m;
-        document.querySelectorAll('video, audio').forEach(function(el) {
-            el.muted = m;
+        var list = window.__aaFindMediaElements ? window.__aaFindMediaElements() : document.querySelectorAll('video, audio');
+        list.forEach(function(el) {
+            if (m) {
+                if (!el.muted) el.__aaMutedByTab = true;
+                el.muted = true;
+            } else {
+                el.__aaMutedByTab = false;
+                el.muted = false;
+            }
         });
         if (m && !window.__aaMuteHooked) {
             window.__aaMuteHooked = true;
             document.addEventListener('play', function(e) {
                 if (window.__aaTabMuted && e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO')) {
+                    if (!e.target.muted) e.target.__aaMutedByTab = true;
                     e.target.muted = true;
                 }
             }, true);
         }
+        if (window.__aaReportMediaState) window.__aaReportMediaState(true);
     })();
 """.trimIndent()
 
@@ -3388,12 +3434,40 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
                 } catch (_) {}
             }
             walkRoot(document);
+            if (window.__aaDetachedMedia && window.__aaDetachedMedia.length) {
+                for (var d = 0; d < window.__aaDetachedMedia.length; d++) {
+                    var dm = window.__aaDetachedMedia[d];
+                    if (dm && found.indexOf(dm) === -1) found.push(dm);
+                }
+            }
             return found;
+        };
+
+        window.__aaIsRealMedia = window.__aaIsRealMedia || function(el) {
+            if (!el || el.paused || el.ended) return false;
+            if (typeof el.readyState === 'number' && el.readyState < 2) return false;
+            var tabMutedActive = (window.__aaTabMuted === true && el.__aaMutedByTab === true);
+            var hasSound = (!el.muted || tabMutedActive) && (typeof el.volume !== 'number' || el.volume > 0.001);
+            if (!hasSound) return false;
+            var dur = el.duration;
+            if (typeof dur === 'number' && isFinite(dur) && dur > 0 && dur < 1.5) return false;
+            return true;
+        };
+
+        window.__aaHasBgMedia = window.__aaHasBgMedia || function() {
+            if (window.__aaBgPaused) return true;
+            var list = window.__aaFindMediaElements();
+            for (var i = 0; i < list.length; i++) {
+                var el = list[i];
+                if (window.__aaIsRealMedia(el)) return true;
+                if (el.__aaWantPlay && !el.ended && !el.__aaUserPaused) return true;
+            }
+            return false;
         };
 
         if (window.__aaBgPlay) {
             window.__aaFindMediaElements().forEach(function(el) {
-                if (!el.paused && !el.ended) {
+                if (window.__aaIsRealMedia(el)) {
                     el.__aaWantPlay = true;
                 }
             });
@@ -3430,33 +3504,33 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
                     Object.defineProperty(document, 'hidden', {
                         configurable: true,
                         get: function() {
-                            if (window.__aaBgPlay && !isCfPage()) return false;
+                            if (window.__aaBgPlay && window.__aaHasBgMedia() && !isCfPage()) return false;
                             return origHidden && origHidden.get ? origHidden.get.call(document) : false;
                         }
                     });
                     Object.defineProperty(document, 'webkitHidden', {
                         configurable: true,
                         get: function() {
-                            if (window.__aaBgPlay && !isCfPage()) return false;
+                            if (window.__aaBgPlay && window.__aaHasBgMedia() && !isCfPage()) return false;
                             return origHidden && origHidden.get ? origHidden.get.call(document) : false;
                         }
                     });
                     Object.defineProperty(document, 'visibilityState', {
                         configurable: true,
                         get: function() {
-                            if (window.__aaBgPlay && !isCfPage()) return 'visible';
+                            if (window.__aaBgPlay && window.__aaHasBgMedia() && !isCfPage()) return 'visible';
                             return origVis && origVis.get ? origVis.get.call(document) : 'visible';
                         }
                     });
                     Object.defineProperty(document, 'webkitVisibilityState', {
                         configurable: true,
                         get: function() {
-                            if (window.__aaBgPlay && !isCfPage()) return 'visible';
+                            if (window.__aaBgPlay && window.__aaHasBgMedia() && !isCfPage()) return 'visible';
                             return origVis && origVis.get ? origVis.get.call(document) : 'visible';
                         }
                     });
                     document.hasFocus = function() {
-                        if (window.__aaBgPlay && !isCfPage()) return true;
+                        if (window.__aaBgPlay && window.__aaHasBgMedia() && !isCfPage()) return true;
                         return origHasFocus ? origHasFocus.call(document) : true;
                     };
                 }
@@ -3464,12 +3538,12 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
 
             ['visibilitychange', 'webkitvisibilitychange', 'pagehide', 'freeze'].forEach(function(ev) {
                 document.addEventListener(ev, function(e) {
-                    if (window.__aaBgPlay && !window._cf_chl_opt && !document.getElementById('cf-turnstile')) {
+                    if (window.__aaBgPlay && window.__aaHasBgMedia() && !window._cf_chl_opt && !document.getElementById('cf-turnstile')) {
                         e.stopImmediatePropagation();
                     }
                 }, true);
                 window.addEventListener(ev, function(e) {
-                    if (window.__aaBgPlay && !window._cf_chl_opt && !document.getElementById('cf-turnstile')) {
+                    if (window.__aaBgPlay && window.__aaHasBgMedia() && !window._cf_chl_opt && !document.getElementById('cf-turnstile')) {
                         e.stopImmediatePropagation();
                     }
                 }, true);
@@ -3477,7 +3551,7 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
 
             ['blur', 'focusout'].forEach(function(ev) {
                 window.addEventListener(ev, function(e) {
-                    if (window.__aaBgPlay && (!e || e.target === window || e.target === document)) {
+                    if (window.__aaBgPlay && window.__aaHasBgMedia() && (!e || e.target === window || e.target === document)) {
                         e.stopImmediatePropagation();
                     }
                 }, true);
@@ -3487,9 +3561,11 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
                 document.addEventListener(ev, function(e) {
                     var el = e && e.target;
                     if (el && (el.tagName === 'VIDEO' || el.tagName === 'AUDIO')) {
-                        el.__aaWantPlay = true;
-                        el.__aaWasControlled = true;
-                        window.__aaBgPaused = false;
+                        if (window.__aaIsRealMedia(el) || !el.muted) {
+                            el.__aaWantPlay = true;
+                            el.__aaWasControlled = true;
+                            window.__aaBgPaused = false;
+                        }
                     }
                 }, true);
             });
@@ -3505,7 +3581,7 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
             window.__aaOrigMediaPause = origPause;
             HTMLMediaElement.prototype.pause = function() {
                 var sinceTap = Date.now() - (window.__aaLastUserTap || 0);
-                if (window.__aaBgPlay && !window.__aaAllowSystemPause && !this.ended) {
+                if (window.__aaBgPlay && !window.__aaAllowSystemPause && !this.ended && this.__aaWantPlay && window.__aaIsRealMedia(this)) {
                     if (window.__aaInBg || (sinceTap > 1200 && this.currentTime > 0 && !this.paused)) {
                         return;
                     }
@@ -3943,33 +4019,94 @@ private val LOGIN_WATCHER_JS = """
 
 private val MEDIA_PLAYBACK_WATCHER_JS = """
     (function() {
+        window.__aaDetachedMedia = window.__aaDetachedMedia || [];
+        function trackDetachedMedia(el) {
+            if (!el || (el.tagName !== 'VIDEO' && el.tagName !== 'AUDIO')) return;
+            if (window.__aaDetachedMedia.indexOf(el) === -1) {
+                if (window.__aaDetachedMedia.length > 16) {
+                    window.__aaDetachedMedia = window.__aaDetachedMedia.filter(function(item) {
+                        return item && !item.ended;
+                    });
+                }
+                window.__aaDetachedMedia.push(el);
+            }
+            if (!el.__aaElHooked) {
+                el.__aaElHooked = true;
+                ['play', 'playing'].forEach(function(ev) {
+                    el.addEventListener(ev, function() {
+                        if (isRealMediaElement(el) || !el.muted) {
+                            el.__aaWasControlled = true;
+                        }
+                        if (window.__aaReportMediaState) window.__aaReportMediaState(true);
+                    });
+                });
+                ['pause', 'ended', 'emptied', 'abort', 'volumechange'].forEach(function(ev) {
+                    el.addEventListener(ev, function() {
+                        if (window.__aaReportMediaState) window.__aaReportMediaState(false);
+                    });
+                });
+                el.addEventListener('seeked', function() {
+                    if (window.__aaReportMediaProgress) window.__aaReportMediaProgress();
+                });
+            }
+        }
         function getAllMedia() {
-            if (window.__aaFindMediaElements) return window.__aaFindMediaElements();
-            return Array.prototype.slice.call(document.querySelectorAll('video, audio'));
+            var list = window.__aaFindMediaElements
+                ? window.__aaFindMediaElements()
+                : Array.prototype.slice.call(document.querySelectorAll('video, audio'));
+            for (var i = 0; i < window.__aaDetachedMedia.length; i++) {
+                var dm = window.__aaDetachedMedia[i];
+                if (dm && list.indexOf(dm) === -1) list.push(dm);
+            }
+            return list;
+        }
+        function isRealMediaElement(el) {
+            if (!el || el.paused || el.ended) return false;
+            if (typeof el.readyState === 'number' && el.readyState < 2) return false;
+            var tabMutedActive = (window.__aaTabMuted === true && el.__aaMutedByTab === true);
+            var hasSound = (!el.muted || tabMutedActive) && (typeof el.volume !== 'number' || el.volume > 0.001);
+            if (!hasSound) return false;
+            var dur = el.duration;
+            if (typeof dur === 'number' && isFinite(dur) && dur > 0 && dur < 1.5) return false;
+            return true;
         }
         function isAnyMediaPlaying() {
             var els = getAllMedia();
             for (var i = 0; i < els.length; i++) {
+                if (isRealMediaElement(els[i])) return true;
+            }
+            return false;
+        }
+        function hasControllableMedia() {
+            var els = getAllMedia();
+            for (var i = 0; i < els.length; i++) {
                 var el = els[i];
-                if (!el.paused && !el.ended) return true;
+                if (isRealMediaElement(el)) return true;
+                if (el.__aaWasControlled && !el.ended && el.readyState >= 1) {
+                    var tabMutedActive = (window.__aaTabMuted === true && el.__aaMutedByTab === true);
+                    var hasSound = (!el.muted || tabMutedActive) && (typeof el.volume !== 'number' || el.volume > 0.001);
+                    var dur = el.duration;
+                    var longEnough = !(typeof dur === 'number' && isFinite(dur) && dur > 0 && dur < 1.5);
+                    if (hasSound && longEnough) return true;
+                }
             }
             return false;
         }
         function findPrimaryMedia() {
             var els = getAllMedia();
             for (var i = 0; i < els.length; i++) {
-                if (!els[i].paused && !els[i].ended) return els[i];
+                if (isRealMediaElement(els[i])) return els[i];
             }
             for (var j = 0; j < els.length; j++) {
-                if (els[j].__aaWasControlled || els[j].currentTime > 0) return els[j];
+                if (els[j].__aaWasControlled && !els[j].ended && els[j].readyState >= 1) return els[j];
             }
-            return els[0] || null;
+            return null;
         }
         window.__aaReportMediaProgress = function() {
             if (!window.AABrowseBridge || !window.AABrowseBridge.onMediaProgress) return;
             var el = findPrimaryMedia();
             if (!el) return;
-            var playing = (!el.paused && !el.ended) || isAnyMediaPlaying();
+            var playing = isRealMediaElement(el) || isAnyMediaPlaying();
             var posMs = Math.max(0, Math.round((el.currentTime || 0) * 1000));
             var durMs = (typeof el.duration === 'number' && isFinite(el.duration) && el.duration > 0)
                 ? Math.round(el.duration * 1000)
@@ -3979,14 +4116,18 @@ private val MEDIA_PLAYBACK_WATCHER_JS = """
         var pauseDebounce = null;
         window.__aaReportMediaState = function(immediate) {
             var playing = isAnyMediaPlaying();
+            var controllable = hasControllableMedia();
             if (playing) {
                 if (pauseDebounce) {
                     clearTimeout(pauseDebounce);
                     pauseDebounce = null;
                 }
-                if (window.__aaLastReportedPlaying !== true) {
+                if (window.__aaLastReportedPlaying !== true || window.__aaLastReportedControllable !== true) {
                     window.__aaLastReportedPlaying = true;
-                    if (window.AABrowseBridge && window.AABrowseBridge.onMediaPlaying) {
+                    window.__aaLastReportedControllable = true;
+                    if (window.AABrowseBridge && window.AABrowseBridge.onMediaState) {
+                        window.AABrowseBridge.onMediaState(true, true);
+                    } else if (window.AABrowseBridge && window.AABrowseBridge.onMediaPlaying) {
                         window.AABrowseBridge.onMediaPlaying(true);
                     }
                 }
@@ -3996,13 +4137,19 @@ private val MEDIA_PLAYBACK_WATCHER_JS = """
             var notifyStopped = function() {
                 pauseDebounce = null;
                 var stillPlaying = isAnyMediaPlaying();
-                if (window.__aaLastReportedPlaying !== stillPlaying) {
+                var stillControllable = hasControllableMedia();
+                if (window.__aaLastReportedPlaying !== stillPlaying || window.__aaLastReportedControllable !== stillControllable) {
                     window.__aaLastReportedPlaying = stillPlaying;
-                    if (window.AABrowseBridge && window.AABrowseBridge.onMediaPlaying) {
+                    window.__aaLastReportedControllable = stillControllable;
+                    if (window.AABrowseBridge && window.AABrowseBridge.onMediaState) {
+                        window.AABrowseBridge.onMediaState(stillPlaying, stillControllable);
+                    } else if (window.AABrowseBridge && window.AABrowseBridge.onMediaPlaying) {
                         window.AABrowseBridge.onMediaPlaying(stillPlaying);
                     }
                 }
-                window.__aaReportMediaProgress();
+                if (stillControllable) {
+                    window.__aaReportMediaProgress();
+                }
             };
             if (immediate) {
                 if (pauseDebounce) clearTimeout(pauseDebounce);
@@ -4011,21 +4158,35 @@ private val MEDIA_PLAYBACK_WATCHER_JS = """
                 pauseDebounce = setTimeout(notifyStopped, 250);
             }
         };
+        if (!window.__aaPlayHooked && window.HTMLMediaElement && HTMLMediaElement.prototype) {
+            window.__aaPlayHooked = true;
+            var origPlay = HTMLMediaElement.prototype.play;
+            HTMLMediaElement.prototype.play = function() {
+                try {
+                    trackDetachedMedia(this);
+                } catch (_) {}
+                return origPlay.apply(this, arguments);
+            };
+        }
         if (window.__aaMediaWatcherHooked) {
             window.__aaReportMediaState(true);
             return;
         }
         window.__aaMediaWatcherHooked = true;
         window.__aaLastReportedPlaying = null;
-        ['play', 'playing'].forEach(function(ev) {
+        window.__aaLastReportedControllable = null;
+        ['play', 'playing', 'loadeddata', 'canplay'].forEach(function(ev) {
             document.addEventListener(ev, function(e) {
                 var t = e && e.target;
                 if (t && (t.tagName === 'VIDEO' || t.tagName === 'AUDIO')) {
-                    window.__aaReportMediaState(true);
+                    if (isRealMediaElement(t) || (!t.muted && t.volume > 0.001)) {
+                        t.__aaWasControlled = true;
+                    }
+                    window.__aaReportMediaState(ev === 'play' || ev === 'playing');
                 }
             }, true);
         });
-        ['pause', 'ended', 'emptied', 'abort'].forEach(function(ev) {
+        ['pause', 'ended', 'emptied', 'abort', 'volumechange'].forEach(function(ev) {
             document.addEventListener(ev, function(e) {
                 var t = e && e.target;
                 if (t && (t.tagName === 'VIDEO' || t.tagName === 'AUDIO')) {
@@ -4040,6 +4201,9 @@ private val MEDIA_PLAYBACK_WATCHER_JS = """
             }
         }, true);
         window.addEventListener('yt-navigate-finish', function() {
+            setTimeout(function() { window.__aaReportMediaState(false); }, 300);
+        }, true);
+        window.addEventListener('popstate', function() {
             setTimeout(function() { window.__aaReportMediaState(false); }, 300);
         }, true);
         setInterval(function() {
