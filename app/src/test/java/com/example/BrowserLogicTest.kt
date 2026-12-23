@@ -2514,5 +2514,51 @@ class BrowserLogicTest {
         pool.clearMediaTab(null)
         assertNull(pool.getLastMediaTabId())
     }
+
+    @Test
+    fun cloudflareChallenge_titleAndDomGuards_detectChallengeAndExemptTurnstile() {
+        assertTrue(com.example.browser.isCloudflareChallengeTitle("Just a moment..."))
+        assertTrue(com.example.browser.isCloudflareChallengeTitle("Attention Required! | Cloudflare"))
+        assertTrue(com.example.browser.isCloudflareChallengeTitle("One more step"))
+        assertTrue(com.example.browser.isCloudflareChallengeTitle("Verify you are human"))
+        assertTrue(com.example.browser.isCloudflareChallengeTitle("Checking your browser before accessing"))
+        assertTrue(com.example.browser.isCloudflareChallengeTitle("Security Check"))
+        assertFalse(com.example.browser.isCloudflareChallengeTitle("TrickBD"))
+        assertFalse(com.example.browser.isCloudflareChallengeTitle("southfreak.homes"))
+        assertFalse(com.example.browser.isCloudflareChallengeTitle(""))
+        assertFalse(com.example.browser.isCloudflareChallengeTitle(null))
+
+        val adBlockCssJs = AdBlockEngine().buildCosmeticFilterScript(emptyList())
+        assertTrue(adBlockCssJs.contains("challenges.cloudflare.com"))
+        assertTrue(adBlockCssJs.contains(".cf-turnstile"))
+        assertTrue(adBlockCssJs.contains("turnstile-wrapper"))
+
+        assertTrue(com.example.browser.CF_DOM_PROBE_JS.contains("challenges.cloudflare.com"))
+        assertTrue(com.example.browser.CF_DOM_PROBE_JS.contains("window.turnstile"))
+        assertTrue(com.example.browser.CF_DOM_PROBE_JS.contains("Verifying you are human"))
+
+        assertTrue(com.example.browser.RESTORE_CF_CLEAN_ENV_JS.contains("__aaOrigWinOpen"))
+        assertTrue(com.example.browser.RESTORE_CF_CLEAN_ENV_JS.contains("__aaOrigAnchorClick"))
+        assertTrue(com.example.browser.RESTORE_CF_CLEAN_ENV_JS.contains("__aaOrigMediaPlay"))
+        assertTrue(com.example.browser.RESTORE_CF_CLEAN_ENV_JS.contains("__aaOrigMediaPause"))
+        assertTrue(com.example.browser.RESTORE_CF_CLEAN_ENV_JS.contains("__aaMediaPollTimer"))
+        assertTrue(com.example.browser.RESTORE_CF_CLEAN_ENV_JS.contains("__aaLoginMo"))
+        assertTrue(com.example.browser.RESTORE_CF_CLEAN_ENV_JS.contains("__aaDspMo"))
+        assertTrue(com.example.browser.RESTORE_CF_CLEAN_ENV_JS.contains("aa-browse-adblock-css"))
+
+        assertTrue(com.example.browser.MEDIA_PLAYBACK_WATCHER_JS.contains("isCfPage()"))
+        assertTrue(com.example.browser.MEDIA_PLAYBACK_WATCHER_JS.contains("__aaOrigMediaPlay"))
+        assertTrue(com.example.browser.MEDIA_PLAYBACK_WATCHER_JS.contains("ensureMediaPollTimer"))
+
+        assertTrue(com.example.browser.HIDDEN_LINK_GUARD_JS.contains("__aaOrigWinOpen"))
+        assertTrue(com.example.browser.HIDDEN_LINK_GUARD_JS.contains("__aaOrigAnchorClick"))
+        assertTrue(com.example.browser.HIDDEN_LINK_GUARD_JS.contains(".cf-turnstile"))
+        assertTrue(com.example.browser.HIDDEN_LINK_GUARD_JS.contains("#turnstile-wrapper"))
+
+        val bgJs = com.example.browser.buildBackgroundPlayJs(enabled = true, inBackground = false)
+        assertTrue(bgJs.contains("isCfPage()"))
+        assertTrue(bgJs.contains("__aaOrigDocTouched"))
+        assertTrue(bgJs.contains("__aaOrigMediaPause"))
+    }
 }
 

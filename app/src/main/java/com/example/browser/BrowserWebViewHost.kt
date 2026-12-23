@@ -819,12 +819,12 @@ class WebViewPool {
         lastMediaTabId = null
         val stopJs = """
             (function() {
-                window.__aaBgPlay = false;
                 window.__aaInBg = false;
                 window.__aaBgPaused = false;
                 var list = window.__aaFindMediaElements ? window.__aaFindMediaElements() : Array.prototype.slice.call(document.querySelectorAll('video, audio'));
                 list.forEach(function(el) {
                     el.__aaWantPlay = false;
+                    el.__aaUserPaused = true;
                     try {
                         if (window.__aaOrigMediaPause) {
                             window.__aaOrigMediaPause.call(el);
@@ -1539,10 +1539,16 @@ fun BrowserWebViewHost(
                                 ?: latestTab.url
                             if (isCfUrl) {
                                 pool.markCloudflareChallengeActive(tab.id, activePageUrl)
-                                if (currentSettings.blockThirdPartyCookies) {
-                                    wv.post {
-                                        runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true) }
+                                wv.post {
+                                    if ((wv as? BackgroundPlayWebView)?.isDestroyedSafely == true) return@post
+                                    if (currentSettings.blockThirdPartyCookies) {
+                                        runCatching {
+                                            val cm = CookieManager.getInstance()
+                                            cm.setAcceptThirdPartyCookies(wv, true)
+                                            cm.flush()
+                                        }
                                     }
+                                    wv.evaluateJavascript(RESTORE_CF_CLEAN_ENV_JS, null)
                                 }
                             }
                             val isCfTabActive = isCfUrl || pool.isCloudflareChallengeActive(tab.id)
@@ -1609,7 +1615,7 @@ fun BrowserWebViewHost(
                                     return adBlockEngine.createEmptyResponse(reqUrl, originHeader)
                                 }
 
-                                if (currentSettings.captureMediaEnabled) {
+                                if (!isCfTabActive && currentSettings.captureMediaEnabled) {
                                     val normalizedUrl = normalizeCapturedResourceUrl(reqUrl)
                                     if (seenCapturedUrls.size < 160 && seenCapturedUrls.add(normalizedUrl)) {
                                         val category = classifyResourceUrl(normalizedUrl)
@@ -1837,11 +1843,7 @@ fun BrowserWebViewHost(
                             if (safeUrl == "about:blank" || safeUrl.startsWith("chrome-error://")) return
                             val inLoopCompat = pool.isLoopCompatMode(tab.id, safeUrl)
                             val pageTitle = view?.title.orEmpty()
-                            val hasCfTitle = pageTitle.contains("Just a moment", ignoreCase = true) ||
-                                pageTitle.contains("Attention Required", ignoreCase = true) ||
-                                pageTitle.contains("One more step", ignoreCase = true) ||
-                                pageTitle.contains("Verify you are human", ignoreCase = true) ||
-                                pageTitle.contains("Checking your browser", ignoreCase = true)
+                            val hasCfTitle = isCloudflareChallengeTitle(pageTitle)
                             if (hasCfTitle || isCloudflareVerificationUrl(safeUrl)) {
                                 pool.markCloudflareChallengeActive(tab.id, safeUrl)
                             }
@@ -1871,92 +1873,107 @@ fun BrowserWebViewHost(
                                 }
                             }
 
-                            if (!inLoopCompat &&
-                                !isCloudflarePage &&
-                                !isGoogleAuthPage &&
-                                currentSettings.adBlockEnabled &&
-                                currentSettings.cosmeticFilterEnabled &&
-                                !isAllowlisted
-                            ) {
-                                val siteSelectors = if (pageHost != null) {
-                                    latestCosmeticRules.filter { it.host == pageHost }.map { it.cssSelector }
-                                } else emptyList()
-                                view?.evaluateJavascript(
-                                    adBlockEngine.buildCosmeticFilterScript(siteSelectors),
-                                    null
-                                )
-                            }
-
-                            if (!inLoopCompat &&
-                                !isCloudflarePage &&
-                                !isGoogleAuthPage &&
-                                (siteOverride?.forceContextMenu == true || currentSettings.forceContextMenuEnabled)
-                            ) {
-                                view?.evaluateJavascript(FORCE_CONTEXT_MENU_JS, null)
-                            }
-
-                            if (!inLoopCompat && isGoogleAuthPage) {
+                            if (isCloudflarePage) {
+                                view?.evaluateJavascript(RESTORE_CF_CLEAN_ENV_JS, null)
+                            } else if (!inLoopCompat && isGoogleAuthPage) {
                                 view?.evaluateJavascript(LOGIN_WATCHER_JS, null)
-                            } else if (!inLoopCompat && !isCloudflarePage) {
-                                // Run matching enabled userscripts
-                                latestUserscripts
-                                    .filter { it.enabled && matchesUrlPattern(safeUrl, it.urlPattern) }
-                                    .forEach { script ->
-                                        view?.evaluateJavascript(script.scriptCode, null)
-                                    }
-
-                                // Run matching enabled Chrome extensions (document_end & document_idle)
-                                val extToken = pool.getExtensionBridgeToken(tab.id)
-                                latestExtensions.filter { it.enabled }.forEach { ext ->
-                                    listOf("document_end", "document_idle").forEach { phase ->
-                                        val js = ChromeExtensionEngine.buildInjectionPayloadForPage(
-                                            ext = ext,
-                                            pageUrl = safeUrl,
-                                            targetRunAt = phase,
-                                            bridgeToken = extToken
+                            } else if (!inLoopCompat && view != null) {
+                                val runPostLoadScripts = {
+                                    if (currentSettings.adBlockEnabled &&
+                                        currentSettings.cosmeticFilterEnabled &&
+                                        !isAllowlisted
+                                    ) {
+                                        val siteSelectors = if (pageHost != null) {
+                                            latestCosmeticRules.filter { it.host == pageHost }.map { it.cssSelector }
+                                        } else emptyList()
+                                        view.evaluateJavascript(
+                                            adBlockEngine.buildCosmeticFilterScript(siteSelectors),
+                                            null
                                         )
-                                        if (!js.isNullOrBlank()) {
-                                            view?.evaluateJavascript(js, null)
+                                    }
+
+                                    if (siteOverride?.forceContextMenu == true || currentSettings.forceContextMenuEnabled) {
+                                        view.evaluateJavascript(FORCE_CONTEXT_MENU_JS, null)
+                                    }
+
+                                    // Run matching enabled userscripts
+                                    latestUserscripts
+                                        .filter { it.enabled && matchesUrlPattern(safeUrl, it.urlPattern) }
+                                        .forEach { script ->
+                                            view.evaluateJavascript(script.scriptCode, null)
+                                        }
+
+                                    // Run matching enabled Chrome extensions (document_end & document_idle)
+                                    val extToken = pool.getExtensionBridgeToken(tab.id)
+                                    latestExtensions.filter { it.enabled }.forEach { ext ->
+                                        listOf("document_end", "document_idle").forEach { phase ->
+                                            val js = ChromeExtensionEngine.buildInjectionPayloadForPage(
+                                                ext = ext,
+                                                pageUrl = safeUrl,
+                                                targetRunAt = phase,
+                                                bridgeToken = extToken
+                                            )
+                                            if (!js.isNullOrBlank()) {
+                                                view.evaluateJavascript(js, null)
+                                            }
                                         }
                                     }
-                                }
 
-                                // Scan DOM for media streams/links when captureMediaEnabled
-                                if (currentSettings.captureMediaEnabled) {
-                                    view?.evaluateJavascript(SCAN_DOM_MEDIA_JS) { jsonResult ->
-                                        val discovered = parseDiscoveredMedia(jsonResult)
-                                        if (discovered.isNotEmpty()) {
-                                            onBulkMediaDiscovered(tab.id, discovered)
+                                    // Scan DOM for media streams/links when captureMediaEnabled
+                                    if (currentSettings.captureMediaEnabled) {
+                                        view.evaluateJavascript(SCAN_DOM_MEDIA_JS) { jsonResult ->
+                                            val discovered = parseDiscoveredMedia(jsonResult)
+                                            if (discovered.isNotEmpty()) {
+                                                onBulkMediaDiscovered(tab.id, discovered)
+                                            }
                                         }
                                     }
+
+                                    if (desktopActiveModeForUrl(safeUrl, latestTab, latestSiteSettings)) {
+                                        view.evaluateJavascript(DESKTOP_MODE_JS, null)
+                                    }
+                                    if (latestTab.isMuted) {
+                                        view.evaluateJavascript(buildMuteJs(true), null)
+                                    }
+                                    view.evaluateJavascript(
+                                        buildBackgroundPlayJs(
+                                            enabled = currentSettings.backgroundPlayEnabled,
+                                            inBackground = pool.isAppInBackground
+                                        ),
+                                        null
+                                    )
+                                    if (safeUrl.startsWith("http://", true) || safeUrl.startsWith("https://", true)) {
+                                        view.evaluateJavascript(HIDDEN_LINK_GUARD_JS, null)
+                                        view.evaluateJavascript(LOGIN_WATCHER_JS, null)
+                                        view.evaluateJavascript(MEDIA_PLAYBACK_WATCHER_JS, null)
+                                        if (ChromeExtensionManager.isChromeWebStoreUrl(safeUrl)) {
+                                            view.evaluateJavascript(CHROME_WEB_STORE_HELPER_JS, null)
+                                        }
+                                        if (pageHost != null && (pageHost == "youtube.com" || pageHost.endsWith(".youtube.com") || pageHost == "youtu.be")) {
+                                            view.evaluateJavascript(YOUTUBE_COMPAT_JS, null)
+                                        }
+                                    }
+                                    view.evaluateJavascript(buildWebAudioDspJs(latestAudioEffectConfig), null)
+                                    view.evaluateJavascript(BijoyUnicodeConverter.BIJOY_WEB_DOM_CONVERTER_JS, null)
                                 }
 
-                                if (desktopActiveModeForUrl(safeUrl, latestTab, latestSiteSettings)) {
-                                    view?.evaluateJavascript(DESKTOP_MODE_JS, null)
-                                }
-                                if (latestTab.isMuted) {
-                                    view?.evaluateJavascript(buildMuteJs(true), null)
-                                }
-                                view?.evaluateJavascript(
-                                    buildBackgroundPlayJs(
-                                        enabled = currentSettings.backgroundPlayEnabled,
-                                        inBackground = pool.isAppInBackground
-                                    ),
-                                    null
-                                )
-                                if (safeUrl.startsWith("http://", true) || safeUrl.startsWith("https://", true)) {
-                                    view?.evaluateJavascript(HIDDEN_LINK_GUARD_JS, null)
-                                    view?.evaluateJavascript(LOGIN_WATCHER_JS, null)
-                                    view?.evaluateJavascript(MEDIA_PLAYBACK_WATCHER_JS, null)
-                                    if (ChromeExtensionManager.isChromeWebStoreUrl(safeUrl)) {
-                                        view?.evaluateJavascript(CHROME_WEB_STORE_HELPER_JS, null)
-                                    }
-                                    if (pageHost != null && (pageHost == "youtube.com" || pageHost.endsWith(".youtube.com") || pageHost == "youtu.be")) {
-                                        view?.evaluateJavascript(YOUTUBE_COMPAT_JS, null)
+                                view.evaluateJavascript(CF_DOM_PROBE_JS) { raw ->
+                                    val bpView = view as? BackgroundPlayWebView
+                                    if (bpView?.isDestroyedSafely == true) return@evaluateJavascript
+                                    val currentLoaded = view.url
+                                    if (!currentLoaded.isNullOrBlank() && currentLoaded != safeUrl) return@evaluateJavascript
+                                    if (decodeJsString(raw) == "1" || pool.isCloudflareChallengeActive(tab.id)) {
+                                        pool.markCloudflareChallengeActive(tab.id, safeUrl)
+                                        runCatching {
+                                            val cm = CookieManager.getInstance()
+                                            cm.setAcceptThirdPartyCookies(view, true)
+                                            cm.flush()
+                                        }
+                                        view.evaluateJavascript(RESTORE_CF_CLEAN_ENV_JS, null)
+                                    } else {
+                                        runPostLoadScripts()
                                     }
                                 }
-                                view?.evaluateJavascript(buildWebAudioDspJs(latestAudioEffectConfig), null)
-                                view?.evaluateJavascript(BijoyUnicodeConverter.BIJOY_WEB_DOM_CONVERTER_JS, null)
                             }
 
                             pool.markVisitedHistoryUrl(tab.id, safeUrl)
@@ -1984,26 +2001,36 @@ fun BrowserWebViewHost(
                                 view?.canGoForward() == true
                             )
                             if (!isReload &&
+                                view != null &&
                                 !pool.isLoopCompatMode(tab.id, safeUrl) &&
                                 !isCloudflareVerificationUrl(safeUrl) &&
+                                !isCloudflareChallengeTitle(view.title) &&
                                 !pool.isCloudflareChallengeActive(tab.id) &&
                                 !WebSecurityPolicy.isGoogleAuthUrl(safeUrl) &&
                                 pool.shouldInjectForVisitedHistory(tab.id, safeUrl)
                             ) {
-                                if (ChromeExtensionManager.isChromeWebStoreUrl(safeUrl)) {
-                                    view?.evaluateJavascript(CHROME_WEB_STORE_HELPER_JS, null)
-                                }
-                                val extToken = pool.getExtensionBridgeToken(tab.id)
-                                latestExtensions.filter { it.enabled }.forEach { ext ->
-                                    listOf("document_end", "document_idle").forEach { phase ->
-                                        val js = ChromeExtensionEngine.buildInjectionPayloadForPage(
-                                            ext = ext,
-                                            pageUrl = safeUrl,
-                                            targetRunAt = phase,
-                                            bridgeToken = extToken
-                                        )
-                                        if (!js.isNullOrBlank()) {
-                                            view?.evaluateJavascript(js, null)
+                                view.evaluateJavascript(CF_DOM_PROBE_JS) { raw ->
+                                    val bpView = view as? BackgroundPlayWebView
+                                    if (bpView?.isDestroyedSafely == true) return@evaluateJavascript
+                                    if (decodeJsString(raw) == "1" || pool.isCloudflareChallengeActive(tab.id)) {
+                                        pool.markCloudflareChallengeActive(tab.id, safeUrl)
+                                        return@evaluateJavascript
+                                    }
+                                    if (ChromeExtensionManager.isChromeWebStoreUrl(safeUrl)) {
+                                        view.evaluateJavascript(CHROME_WEB_STORE_HELPER_JS, null)
+                                    }
+                                    val extToken = pool.getExtensionBridgeToken(tab.id)
+                                    latestExtensions.filter { it.enabled }.forEach { ext ->
+                                        listOf("document_end", "document_idle").forEach { phase ->
+                                            val js = ChromeExtensionEngine.buildInjectionPayloadForPage(
+                                                ext = ext,
+                                                pageUrl = safeUrl,
+                                                targetRunAt = phase,
+                                                bridgeToken = extToken
+                                            )
+                                            if (!js.isNullOrBlank()) {
+                                                view.evaluateJavascript(js, null)
+                                            }
                                         }
                                     }
                                 }
@@ -2122,6 +2149,16 @@ fun BrowserWebViewHost(
 
                         override fun onReceivedTitle(view: WebView?, title: String?) {
                             if (!title.isNullOrBlank() && title != "about:blank") {
+                                if (isCloudflareChallengeTitle(title)) {
+                                    val activeUrl = view?.url ?: latestTab.url
+                                    pool.markCloudflareChallengeActive(tab.id, activeUrl)
+                                    if (view != null) {
+                                        runCatching {
+                                            CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
+                                        }
+                                        view.evaluateJavascript(RESTORE_CF_CLEAN_ENV_JS, null)
+                                    }
+                                }
                                 onReceivedTitle(tab.id, title)
                             }
                         }
@@ -2450,7 +2487,19 @@ private fun applyWebSettingsIfChanged(
         useRealChromeProfile = useRealChrome,
         isCloudflareChallenge = isCfChallenge
     )
-    if (pool.hasAppliedConfig(tabId, desired)) return
+    val prevApplied = pool.getAppliedConfig(tabId)
+    if (prevApplied == desired) return
+    if (prevApplied != null && prevApplied.copy(isCloudflareChallenge = desired.isCloudflareChallenge) == desired) {
+        if (desired.isCloudflareChallenge) {
+            runCatching {
+                val cm = CookieManager.getInstance()
+                cm.setAcceptCookie(true)
+                cm.setAcceptThirdPartyCookies(webView, true)
+            }
+        }
+        pool.setAppliedConfig(tabId, desired)
+        return
+    }
 
     val ws = webView.settings
     ws.javaScriptEnabled = desired.javaScriptEnabled
@@ -2776,6 +2825,26 @@ internal fun resolveEffectiveUserAgent(
     )
 }
 
+private val nativeUserAgentMetadataBaseline = java.util.Collections.synchronizedMap(
+    java.util.WeakHashMap<WebSettings, UserAgentMetadata>()
+)
+
+private val lastAppliedUaProfileBySettings = java.util.Collections.synchronizedMap(
+    java.util.WeakHashMap<WebSettings, Pair<String, Boolean>>()
+)
+
+internal fun isCloudflareChallengeTitle(title: String?): Boolean {
+    val clean = title?.trim().orEmpty()
+    if (clean.isEmpty()) return false
+    return clean.contains("Just a moment", ignoreCase = true) ||
+        clean.contains("Attention Required", ignoreCase = true) ||
+        clean.contains("One more step", ignoreCase = true) ||
+        clean.contains("Verify you are human", ignoreCase = true) ||
+        clean.contains("Checking your browser", ignoreCase = true) ||
+        clean.contains("Checking if the site connection is secure", ignoreCase = true) ||
+        clean.contains("Security Check", ignoreCase = true)
+}
+
 private fun applyUserAgentAndHints(
     context: Context,
     ws: WebSettings,
@@ -2783,6 +2852,16 @@ private fun applyUserAgentAndHints(
     forceMobileAuthProfile: Boolean = false,
     useRealChromeProfile: Boolean = false
 ) {
+    // Capture the unmodified WebView UserAgentMetadata baseline BEFORE altering userAgentString or metadata,
+    // so Desktop Mode (x86 / 64-bit / empty model) can never leak into subsequent Mobile loads.
+    if (WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA) &&
+        !nativeUserAgentMetadataBaseline.containsKey(ws)
+    ) {
+        runCatching { WebSettingsCompat.getUserAgentMetadata(ws) }.getOrNull()?.let { nativeMeta ->
+            nativeUserAgentMetadataBaseline[ws] = nativeMeta
+        }
+    }
+
     val defaultUa = runCatching { WebSettings.getDefaultUserAgent(context) }.getOrNull().orEmpty()
     val selection = resolveEffectiveUserAgent(
         defaultUa = defaultUa,
@@ -2797,12 +2876,18 @@ private fun applyUserAgentAndHints(
     ws.useWideViewPort = true
     ws.loadWithOverviewMode = true
 
+    val profileKey = selection.targetUserAgent to selection.useDesktopUa
+    if (lastAppliedUaProfileBySettings[ws] == profileKey) {
+        return
+    }
+
     if (WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
         runCatching {
-            val existingMeta = runCatching { WebSettingsCompat.getUserAgentMetadata(ws) }.getOrNull()
-            val resolvedFullVer = existingMeta?.fullVersion?.takeIf { it.isNotBlank() } ?: uas.chromeVersion
+            val baselineMeta = nativeUserAgentMetadataBaseline[ws]
+                ?: runCatching { WebSettingsCompat.getUserAgentMetadata(ws) }.getOrNull()
+            val resolvedFullVer = baselineMeta?.fullVersion?.takeIf { it.isNotBlank() } ?: uas.chromeVersion
             val resolvedMajor = resolvedFullVer.substringBefore('.').takeIf { it.isNotBlank() } ?: uas.chromeMajorVersion
-            val existingBrands = existingMeta?.brandVersionList.orEmpty()
+            val existingBrands = baselineMeta?.brandVersionList.orEmpty()
             val brands = if (existingBrands.isNotEmpty()) {
                 var replacedWebView = false
                 val mapped = existingBrands.map { bv ->
@@ -2858,10 +2943,10 @@ private fun applyUserAgentAndHints(
                     .setWow64(false)
                     .build()
             } else {
-                // Preserve native Android platformVersion, model, architecture & bitness so Sec-CH-UA-*
-                // high-entropy hints match Chrome on Android without bot-spoofing anomalies
-                val builder = if (existingMeta != null) {
-                    UserAgentMetadata.Builder(existingMeta)
+                // Always rebuild Mobile metadata from the clean native WebView baseline so Sec-CH-UA-*
+                // retains authentic Android platformVersion, model, architecture & bitness.
+                val builder = if (baselineMeta != null) {
+                    UserAgentMetadata.Builder(baselineMeta)
                 } else {
                     UserAgentMetadata.Builder()
                 }
@@ -2873,7 +2958,10 @@ private fun applyUserAgentAndHints(
                     .build()
             }
             WebSettingsCompat.setUserAgentMetadata(ws, meta)
+            lastAppliedUaProfileBySettings[ws] = profileKey
         }
+    } else {
+        lastAppliedUaProfileBySettings[ws] = profileKey
     }
 }
 
@@ -3133,6 +3221,113 @@ internal fun isCloudflareVerificationUrl(url: String): Boolean {
         lower.contains("__cf_chl_")
 }
 
+private const val CF_CHALLENGE_JS_CONDITION =
+    "(location.hostname === 'challenges.cloudflare.com' || " +
+        "location.pathname.indexOf('/cdn-cgi/') === 0 || " +
+        "location.search.indexOf('__cf_chl_') !== -1 || " +
+        "!!window._cf_chl_opt || " +
+        "!!window.turnstile || " +
+        "!!document.getElementById('challenge-form') || " +
+        "!!document.getElementById('cf-turnstile') || " +
+        "!!document.getElementById('turnstile-wrapper') || " +
+        "!!document.getElementById('challenge-stage') || " +
+        "!!document.getElementById('challenge-running') || " +
+        "!!document.getElementById('cf-challenge-running') || " +
+        "!!document.querySelector('script[src*=\"/cdn-cgi/\"], script[src*=\"challenges.cloudflare.com\"], iframe[src*=\"challenges.cloudflare.com\"], [name=\"cf-turnstile-response\"], .cf-turnstile, .cf-browser-verification') || " +
+        "(document.title && (document.title.indexOf('Just a moment') !== -1 || document.title.indexOf('Attention Required') !== -1 || document.title.indexOf('One more step') !== -1 || document.title.indexOf('Verify you are human') !== -1 || document.title.indexOf('Checking your browser') !== -1)) || " +
+        "(document.body && (document.body.innerText || '').indexOf('Verifying you are human') !== -1))"
+
+internal val CF_DOM_PROBE_JS = """
+    (function() {
+        try {
+            return $CF_CHALLENGE_JS_CONDITION ? '1' : '0';
+        } catch (_) {
+            return '0';
+        }
+    })();
+""".trimIndent()
+
+internal val RESTORE_CF_CLEAN_ENV_JS = """
+    (function() {
+        try {
+            window.__aaBgPlay = false;
+            window.__aaDesktopMode = false;
+            window.__aaHiddenGuardHooked = false;
+            window.__aaPlayHooked = false;
+            window.__aaMediaWatcherHooked = false;
+            window.__aaLoginHooked = false;
+            window.__aaBgHooked = false;
+            window.__aaWebAudioDspInstalled = false;
+            if (window.__aaMediaPollTimer) {
+                clearInterval(window.__aaMediaPollTimer);
+                window.__aaMediaPollTimer = null;
+            }
+            if (window.__aaLoginMo && typeof window.__aaLoginMo.disconnect === 'function') {
+                window.__aaLoginMo.disconnect();
+                window.__aaLoginMo = null;
+            }
+            if (window.__aaDspMo && typeof window.__aaDspMo.disconnect === 'function') {
+                window.__aaDspMo.disconnect();
+                window.__aaDspMo = null;
+            }
+            if (window.__aaOrigWinOpen) {
+                try { window.open = window.__aaOrigWinOpen; } catch (_) {}
+            }
+            if (window.__aaOrigAnchorClick && window.HTMLAnchorElement && HTMLAnchorElement.prototype) {
+                try { HTMLAnchorElement.prototype.click = window.__aaOrigAnchorClick; } catch (_) {}
+            }
+            if (window.__aaOrigMediaPlay && window.HTMLMediaElement && HTMLMediaElement.prototype) {
+                try { HTMLMediaElement.prototype.play = window.__aaOrigMediaPlay; } catch (_) {}
+            }
+            if (window.__aaOrigMediaPause && window.HTMLMediaElement && HTMLMediaElement.prototype) {
+                try { HTMLMediaElement.prototype.pause = window.__aaOrigMediaPause; } catch (_) {}
+            }
+            if (window.__aaOrigDocTouched) {
+                try {
+                    if (window.__aaOrigDocOwnHiddenDesc) {
+                        Object.defineProperty(document, 'hidden', window.__aaOrigDocOwnHiddenDesc);
+                    } else {
+                        delete document.hidden;
+                    }
+                } catch (_) {}
+                try {
+                    if (window.__aaOrigDocOwnWkHiddenDesc) {
+                        Object.defineProperty(document, 'webkitHidden', window.__aaOrigDocOwnWkHiddenDesc);
+                    } else {
+                        delete document.webkitHidden;
+                    }
+                } catch (_) {}
+                try {
+                    if (window.__aaOrigDocOwnVisDesc) {
+                        Object.defineProperty(document, 'visibilityState', window.__aaOrigDocOwnVisDesc);
+                    } else {
+                        delete document.visibilityState;
+                    }
+                } catch (_) {}
+                try {
+                    if (window.__aaOrigDocOwnWkVisDesc) {
+                        Object.defineProperty(document, 'webkitVisibilityState', window.__aaOrigDocOwnWkVisDesc);
+                    } else {
+                        delete document.webkitVisibilityState;
+                    }
+                } catch (_) {}
+                try {
+                    if (window.__aaOrigDocOwnHasFocusDesc) {
+                        Object.defineProperty(document, 'hasFocus', window.__aaOrigDocOwnHasFocusDesc);
+                    } else {
+                        delete document.hasFocus;
+                    }
+                } catch (_) {}
+                window.__aaOrigDocTouched = false;
+            }
+            ['aa-browse-adblock-css', 'aa-force-ctx'].forEach(function(id) {
+                var el = document.getElementById(id);
+                if (el && el.parentNode) el.parentNode.removeChild(el);
+            });
+        } catch (_) {}
+    })();
+""".trimIndent()
+
 private val CHROME_WEB_STORE_HELPER_JS = """
     (function() {
         try {
@@ -3161,25 +3356,13 @@ private val CHROME_WEB_STORE_HELPER_JS = """
 private val DESKTOP_MODE_JS = """
     (function() {
         try {
-            if (location.hostname === 'challenges.cloudflare.com' ||
-                location.pathname.indexOf('/cdn-cgi/') === 0 ||
-                location.search.indexOf('__cf_chl_') !== -1 ||
-                !!window._cf_chl_opt ||
-                !!document.getElementById('challenge-form') ||
-                !!document.getElementById('cf-turnstile') ||
-                !!document.getElementById('challenge-stage') ||
-                !!document.getElementById('challenge-running') ||
-                !!document.getElementById('cf-challenge-running') ||
-                !!document.querySelector('script[src*="/cdn-cgi/"], script[src*="challenges.cloudflare.com"], iframe[src*="challenges.cloudflare.com"], [name="cf-turnstile-response"], .cf-turnstile') ||
-                (document.title && (document.title.indexOf('Just a moment') !== -1 || document.title.indexOf('Attention Required') !== -1 || document.title.indexOf('One more step') !== -1 || document.title.indexOf('Verify you are human') !== -1 || document.title.indexOf('Checking your browser') !== -1)) ||
-                (document.body && (document.body.innerText || '').indexOf('Verifying you are human') !== -1)
-            ) {
+            if ($CF_CHALLENGE_JS_CONDITION) {
                 return;
             }
             window.__aaDesktopMode = true;
             var applyingVp = false;
             function applyDesktopViewport() {
-                if (!window.__aaDesktopMode || applyingVp) return;
+                if (!window.__aaDesktopMode || applyingVp || $CF_CHALLENGE_JS_CONDITION) return;
                 applyingVp = true;
                 try {
                     var head = document.head || document.documentElement;
@@ -3209,6 +3392,10 @@ private val DESKTOP_MODE_JS = """
                 var target = document.head || document.documentElement;
                 if (window.MutationObserver && target) {
                     var mo = new MutationObserver(function() {
+                        if ($CF_CHALLENGE_JS_CONDITION) {
+                            try { mo.disconnect(); } catch (_) {}
+                            return;
+                        }
                         if (window.__aaDesktopMode && !applyingVp) applyDesktopViewport();
                     });
                     mo.observe(target, { childList: true, subtree: false, attributes: true, attributeFilter: ['content'] });
@@ -3272,13 +3459,20 @@ private fun parseDiscoveredMedia(raw: String?): List<CapturedResource> {
 
 private val FORCE_CONTEXT_MENU_JS = """
     (function() {
+        if ($CF_CHALLENGE_JS_CONDITION) return;
         var s = document.getElementById('aa-force-ctx') || document.createElement('style');
         s.id = 'aa-force-ctx';
         s.textContent = '* { -webkit-user-select: text !important; user-select: text !important; -webkit-touch-callout: default !important; }';
         (document.head || document.documentElement).appendChild(s);
         window.oncontextmenu = null;
         document.oncontextmenu = null;
-        document.addEventListener('contextmenu', function(e) { e.stopPropagation(); }, true);
+        if (!window.__aaForceCtxHooked) {
+            window.__aaForceCtxHooked = true;
+            document.addEventListener('contextmenu', function(e) {
+                if ($CF_CHALLENGE_JS_CONDITION) return;
+                e.stopPropagation();
+            }, true);
+        }
     })();
 """.trimIndent()
 
@@ -3402,8 +3596,15 @@ private fun buildMuteJs(muted: Boolean): String = """
     })();
 """.trimIndent()
 
-private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = false): String = """
+internal fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = false): String = """
     (function() {
+        var isCfPage = function() {
+            return $CF_CHALLENGE_JS_CONDITION;
+        };
+        if (isCfPage()) {
+            window.__aaBgPlay = false;
+            return;
+        }
         window.__aaBgPlay = $enabled;
         window.__aaInBg = $inBackground;
         if (!window.__aaBgPlay && !window.__aaBgHooked) {
@@ -3469,6 +3670,7 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
             window.__aaFindMediaElements().forEach(function(el) {
                 if (window.__aaIsRealMedia(el)) {
                     el.__aaWantPlay = true;
+                    el.__aaWasControlled = true;
                 }
             });
         }
@@ -3483,21 +3685,13 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
                 }, true);
             });
             try {
-                var isCfPage = function() {
-                    return location.hostname === 'challenges.cloudflare.com' ||
-                        location.pathname.indexOf('/cdn-cgi/') === 0 ||
-                        location.search.indexOf('__cf_chl_') !== -1 ||
-                        !!window._cf_chl_opt ||
-                        !!document.getElementById('challenge-form') ||
-                        !!document.getElementById('cf-turnstile') ||
-                        !!document.getElementById('challenge-stage') ||
-                        !!document.getElementById('challenge-running') ||
-                        !!document.getElementById('cf-challenge-running') ||
-                        !!document.querySelector('script[src*="/cdn-cgi/"], script[src*="challenges.cloudflare.com"], iframe[src*="challenges.cloudflare.com"], [name="cf-turnstile-response"], .cf-turnstile') ||
-                        (document.title && (document.title.indexOf('Just a moment') !== -1 || document.title.indexOf('Attention Required') !== -1 || document.title.indexOf('One more step') !== -1 || document.title.indexOf('Verify you are human') !== -1 || document.title.indexOf('Checking your browser') !== -1)) ||
-                        (document.body && (document.body.innerText || '').indexOf('Verifying you are human') !== -1);
-                };
                 if (!isCfPage()) {
+                    window.__aaOrigDocOwnHiddenDesc = Object.getOwnPropertyDescriptor(document, 'hidden') || null;
+                    window.__aaOrigDocOwnWkHiddenDesc = Object.getOwnPropertyDescriptor(document, 'webkitHidden') || null;
+                    window.__aaOrigDocOwnVisDesc = Object.getOwnPropertyDescriptor(document, 'visibilityState') || null;
+                    window.__aaOrigDocOwnWkVisDesc = Object.getOwnPropertyDescriptor(document, 'webkitVisibilityState') || null;
+                    window.__aaOrigDocOwnHasFocusDesc = Object.getOwnPropertyDescriptor(document, 'hasFocus') || null;
+                    window.__aaOrigDocTouched = true;
                     var origHidden = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
                     var origVis = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState');
                     var origHasFocus = Document.prototype.hasFocus;
@@ -3538,12 +3732,12 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
 
             ['visibilitychange', 'webkitvisibilitychange', 'pagehide', 'freeze'].forEach(function(ev) {
                 document.addEventListener(ev, function(e) {
-                    if (window.__aaBgPlay && window.__aaHasBgMedia() && !window._cf_chl_opt && !document.getElementById('cf-turnstile')) {
+                    if (window.__aaBgPlay && window.__aaHasBgMedia() && !isCfPage()) {
                         e.stopImmediatePropagation();
                     }
                 }, true);
                 window.addEventListener(ev, function(e) {
-                    if (window.__aaBgPlay && window.__aaHasBgMedia() && !window._cf_chl_opt && !document.getElementById('cf-turnstile')) {
+                    if (window.__aaBgPlay && window.__aaHasBgMedia() && !isCfPage()) {
                         e.stopImmediatePropagation();
                     }
                 }, true);
@@ -3551,7 +3745,7 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
 
             ['blur', 'focusout'].forEach(function(ev) {
                 window.addEventListener(ev, function(e) {
-                    if (window.__aaBgPlay && window.__aaHasBgMedia() && (!e || e.target === window || e.target === document)) {
+                    if (window.__aaBgPlay && window.__aaHasBgMedia() && !isCfPage() && (!e || e.target === window || e.target === document)) {
                         e.stopImmediatePropagation();
                     }
                 }, true);
@@ -3559,6 +3753,7 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
 
             ['play', 'playing'].forEach(function(ev) {
                 document.addEventListener(ev, function(e) {
+                    if (isCfPage()) return;
                     var el = e && e.target;
                     if (el && (el.tagName === 'VIDEO' || el.tagName === 'AUDIO')) {
                         if (window.__aaIsRealMedia(el) || !el.muted) {
@@ -3571,6 +3766,7 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
             });
 
             document.addEventListener('ended', function(e) {
+                if (isCfPage()) return;
                 var el = e && e.target;
                 if (el && (el.tagName === 'VIDEO' || el.tagName === 'AUDIO')) {
                     el.__aaWantPlay = false;
@@ -3580,6 +3776,7 @@ private fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fals
             var origPause = HTMLMediaElement.prototype.pause;
             window.__aaOrigMediaPause = origPause;
             HTMLMediaElement.prototype.pause = function() {
+                if (isCfPage()) return origPause.apply(this, arguments);
                 var sinceTap = Date.now() - (window.__aaLastUserTap || 0);
                 if (window.__aaBgPlay && !window.__aaAllowSystemPause && !this.ended && this.__aaWantPlay && window.__aaIsRealMedia(this)) {
                     if (window.__aaInBg || (sinceTap > 1200 && this.currentTime > 0 && !this.paused)) {
@@ -3882,6 +4079,10 @@ internal fun buildAutofillLoginJs(
 
 private val LOGIN_WATCHER_JS = """
     (function() {
+        function isCfPage() {
+            return $CF_CHALLENGE_JS_CONDITION;
+        }
+        if (isCfPage()) return;
         function hasVisibleLoginField() {
             var seenDocs = [];
             function walk(root) {
@@ -3924,6 +4125,7 @@ private val LOGIN_WATCHER_JS = """
             return walk(document);
         }
         function reportPresence() {
+            if (isCfPage()) return;
             if (window.AABrowseBridge && window.AABrowseBridge.onLoginFormPresence) {
                 window.AABrowseBridge.onLoginFormPresence(hasVisibleLoginField());
             }
@@ -4006,19 +4208,29 @@ private val LOGIN_WATCHER_JS = """
         if (window.MutationObserver && document.body) {
             var obsTimer = null;
             var mo = new MutationObserver(function() {
+                if (isCfPage()) {
+                    try { mo.disconnect(); } catch (_) {}
+                    window.__aaLoginMo = null;
+                    return;
+                }
                 if (obsTimer) return;
                 obsTimer = setTimeout(function() {
                     obsTimer = null;
                     reportPresence();
                 }, 450);
             });
+            window.__aaLoginMo = mo;
             mo.observe(document.body, { childList: true, subtree: true });
         }
     })();
 """.trimIndent()
 
-private val MEDIA_PLAYBACK_WATCHER_JS = """
+internal val MEDIA_PLAYBACK_WATCHER_JS = """
     (function() {
+        function isCfPage() {
+            return $CF_CHALLENGE_JS_CONDITION;
+        }
+        if (isCfPage()) return;
         window.__aaDetachedMedia = window.__aaDetachedMedia || [];
         function trackDetachedMedia(el) {
             if (!el || (el.tagName !== 'VIDEO' && el.tagName !== 'AUDIO')) return;
@@ -4072,10 +4284,14 @@ private val MEDIA_PLAYBACK_WATCHER_JS = """
         }
         function isAnyMediaPlaying() {
             var els = getAllMedia();
+            var found = false;
             for (var i = 0; i < els.length; i++) {
-                if (isRealMediaElement(els[i])) return true;
+                if (isRealMediaElement(els[i])) {
+                    els[i].__aaWasControlled = true;
+                    found = true;
+                }
             }
-            return false;
+            return found;
         }
         function hasControllableMedia() {
             var els = getAllMedia();
@@ -4103,6 +4319,7 @@ private val MEDIA_PLAYBACK_WATCHER_JS = """
             return null;
         }
         window.__aaReportMediaProgress = function() {
+            if (isCfPage()) return;
             if (!window.AABrowseBridge || !window.AABrowseBridge.onMediaProgress) return;
             var el = findPrimaryMedia();
             if (!el) return;
@@ -4115,6 +4332,7 @@ private val MEDIA_PLAYBACK_WATCHER_JS = """
         };
         var pauseDebounce = null;
         window.__aaReportMediaState = function(immediate) {
+            if (isCfPage()) return;
             var playing = isAnyMediaPlaying();
             var controllable = hasControllableMedia();
             if (playing) {
@@ -4158,17 +4376,41 @@ private val MEDIA_PLAYBACK_WATCHER_JS = """
                 pauseDebounce = setTimeout(notifyStopped, 250);
             }
         };
+        function ensureMediaPollTimer() {
+            if (window.__aaMediaPollTimer || isCfPage()) return;
+            window.__aaMediaPollTimer = setInterval(function() {
+                if (isCfPage()) {
+                    clearInterval(window.__aaMediaPollTimer);
+                    window.__aaMediaPollTimer = null;
+                    return;
+                }
+                if (isAnyMediaPlaying()) {
+                    if (window.__aaLastReportedPlaying !== true) {
+                        window.__aaReportMediaState(true);
+                    } else {
+                        window.__aaReportMediaProgress();
+                    }
+                }
+            }, 1200);
+        }
         if (!window.__aaPlayHooked && window.HTMLMediaElement && HTMLMediaElement.prototype) {
             window.__aaPlayHooked = true;
             var origPlay = HTMLMediaElement.prototype.play;
+            window.__aaOrigMediaPlay = origPlay;
             HTMLMediaElement.prototype.play = function() {
                 try {
-                    trackDetachedMedia(this);
+                    if (!isCfPage()) {
+                        trackDetachedMedia(this);
+                        ensureMediaPollTimer();
+                    }
                 } catch (_) {}
                 return origPlay.apply(this, arguments);
             };
         }
         if (window.__aaMediaWatcherHooked) {
+            if (getAllMedia().length > 0) {
+                ensureMediaPollTimer();
+            }
             window.__aaReportMediaState(true);
             return;
         }
@@ -4177,8 +4419,10 @@ private val MEDIA_PLAYBACK_WATCHER_JS = """
         window.__aaLastReportedControllable = null;
         ['play', 'playing', 'loadeddata', 'canplay'].forEach(function(ev) {
             document.addEventListener(ev, function(e) {
+                if (isCfPage()) return;
                 var t = e && e.target;
                 if (t && (t.tagName === 'VIDEO' || t.tagName === 'AUDIO')) {
+                    ensureMediaPollTimer();
                     if (isRealMediaElement(t) || (!t.muted && t.volume > 0.001)) {
                         t.__aaWasControlled = true;
                     }
@@ -4188,6 +4432,7 @@ private val MEDIA_PLAYBACK_WATCHER_JS = """
         });
         ['pause', 'ended', 'emptied', 'abort', 'volumechange'].forEach(function(ev) {
             document.addEventListener(ev, function(e) {
+                if (isCfPage()) return;
                 var t = e && e.target;
                 if (t && (t.tagName === 'VIDEO' || t.tagName === 'AUDIO')) {
                     window.__aaReportMediaState(false);
@@ -4195,26 +4440,23 @@ private val MEDIA_PLAYBACK_WATCHER_JS = """
             }, true);
         });
         document.addEventListener('seeked', function(e) {
+            if (isCfPage()) return;
             var t = e && e.target;
             if (t && (t.tagName === 'VIDEO' || t.tagName === 'AUDIO')) {
                 window.__aaReportMediaProgress();
             }
         }, true);
         window.addEventListener('yt-navigate-finish', function() {
+            if (isCfPage()) return;
             setTimeout(function() { window.__aaReportMediaState(false); }, 300);
         }, true);
         window.addEventListener('popstate', function() {
+            if (isCfPage()) return;
             setTimeout(function() { window.__aaReportMediaState(false); }, 300);
         }, true);
-        setInterval(function() {
-            if (isAnyMediaPlaying()) {
-                if (window.__aaLastReportedPlaying !== true) {
-                    window.__aaReportMediaState(true);
-                } else {
-                    window.__aaReportMediaProgress();
-                }
-            }
-        }, 1200);
+        if (getAllMedia().length > 0) {
+            ensureMediaPollTimer();
+        }
         window.__aaReportMediaState(true);
     })();
 """.trimIndent()
@@ -4307,7 +4549,7 @@ private val YOUTUBE_COMPAT_JS = """
     })();
 """.trimIndent()
 
-private val HIDDEN_LINK_GUARD_JS = """
+internal val HIDDEN_LINK_GUARD_JS = """
     (function() {
         try {
             function isTrustedAuthHost(host) {
@@ -4341,18 +4583,7 @@ private val HIDDEN_LINK_GUARD_JS = """
                 return false;
             }
             function isCfChallengeNow() {
-                return location.hostname === 'challenges.cloudflare.com' ||
-                    location.pathname.indexOf('/cdn-cgi/') === 0 ||
-                    location.search.indexOf('__cf_chl_') !== -1 ||
-                    !!window._cf_chl_opt ||
-                    !!document.getElementById('challenge-form') ||
-                    !!document.getElementById('cf-turnstile') ||
-                    !!document.getElementById('challenge-stage') ||
-                    !!document.getElementById('challenge-running') ||
-                    !!document.getElementById('cf-challenge-running') ||
-                    !!document.querySelector('script[src*="/cdn-cgi/"], script[src*="challenges.cloudflare.com"], iframe[src*="challenges.cloudflare.com"], [name="cf-turnstile-response"], .cf-turnstile') ||
-                    (document.title && (document.title.indexOf('Just a moment') !== -1 || document.title.indexOf('Attention Required') !== -1 || document.title.indexOf('One more step') !== -1 || document.title.indexOf('Verify you are human') !== -1 || document.title.indexOf('Checking your browser') !== -1)) ||
-                    (document.body && (document.body.innerText || '').indexOf('Verifying you are human') !== -1);
+                return $CF_CHALLENGE_JS_CONDITION;
             }
             if (isCfChallengeNow() || isTrustedAuthHost(location.hostname)) {
                 return;
@@ -4415,6 +4646,11 @@ private val HIDDEN_LINK_GUARD_JS = """
                 if (node === document.body || node === documentElementOrBody(node)) return false;
                 try {
                     if (node.closest && node.closest('button, [role="button"], input, label')) {
+                        return false;
+                    }
+                    if ((node.matches && node.matches('.cf-turnstile, #cf-turnstile, #challenge-stage, #challenge-form, #turnstile-wrapper, iframe[src*="challenges.cloudflare.com"]')) ||
+                        (node.closest && node.closest('.cf-turnstile, #cf-turnstile, #challenge-stage, #challenge-form, #turnstile-wrapper')) ||
+                        (node.querySelector && node.querySelector('.cf-turnstile, #cf-turnstile, #challenge-stage, #challenge-form, #turnstile-wrapper, iframe[src*="challenges.cloudflare.com"]'))) {
                         return false;
                     }
                     var st = window.getComputedStyle(node);
@@ -4527,6 +4763,7 @@ private val HIDDEN_LINK_GUARD_JS = """
             }, true);
 
             var origOpen = window.open;
+            window.__aaOrigWinOpen = origOpen;
             window.open = function(url, target, features) {
                 if (isCfChallengeNow()) return origOpen.apply(window, arguments);
                 var tap = getRecentTap();
@@ -4583,6 +4820,7 @@ private val HIDDEN_LINK_GUARD_JS = """
             };
 
             var origAnchorClick = HTMLAnchorElement.prototype.click;
+            window.__aaOrigAnchorClick = origAnchorClick;
             HTMLAnchorElement.prototype.click = function() {
                 if (isCfChallengeNow()) return origAnchorClick.apply(this, arguments);
                 var resolved = resolveHttpUrl(this.href || this.getAttribute('href'));
@@ -4610,6 +4848,10 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
     val payloadJson = AudioDspMath.toWebAudioPayloadJson(config)
     return """
         (function() {
+            function isCfPage() {
+                return $CF_CHALLENGE_JS_CONDITION;
+            }
+            if (isCfPage()) return;
             var cfg = $payloadJson;
             window.__aaDspConfig = cfg;
 
@@ -5018,12 +5260,18 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
             if (window.MutationObserver && document.documentElement) {
                 var dspTimer = null;
                 var obs = new MutationObserver(function() {
+                    if (isCfPage()) {
+                        try { obs.disconnect(); } catch (_) {}
+                        window.__aaDspMo = null;
+                        return;
+                    }
                     if (dspTimer) return;
                     dspTimer = setTimeout(function() {
                         dspTimer = null;
                         scanAllMedia();
                     }, 350);
                 });
+                window.__aaDspMo = obs;
                 obs.observe(document.documentElement, { childList: true, subtree: true });
             }
 
