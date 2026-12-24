@@ -108,7 +108,11 @@ internal data class AppliedWebConfig(
     val isLocalDoc: Boolean,
     val isGoogleAuthMode: Boolean = false,
     val useRealChromeProfile: Boolean = false,
-    val isCloudflareChallenge: Boolean = false
+    val isCloudflareChallenge: Boolean = false,
+    val isCloudflareMobileFallback: Boolean = false,
+    val allowDesktopForGoogleAuth: Boolean = false,
+    val isDesktopLoopMobileFallback: Boolean = false,
+    val isCloudflareWidgetActive: Boolean = false
 )
 
 private val mainTeardownHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
@@ -122,23 +126,21 @@ internal fun safeDestroyWebView(wv: WebView, rendererAlreadyGone: Boolean = fals
         it.isDestroyedSafely = true
         it.keepAliveInBackground = false
     }
-    val performTeardown = {
+    // Always defer view detachment, stopLoading/onPause, and destroy() off any active
+    // Chromium callback or Compose commit frame so native WebView teardown never crashes.
+    mainTeardownHandler.post {
         runCatching { (wv.parent as? ViewGroup)?.removeView(wv) }
+        runCatching { wv.removeJavascriptInterface("AABrowseBridge") }
+        runCatching { wv.removeJavascriptInterface("AABrowseExtBridge") }
         runCatching { wv.webChromeClient = null }
         if (!rendererAlreadyGone) {
             runCatching { wv.stopLoading() }
             runCatching { wv.onPause() }
         }
         runCatching { wv.removeAllViews() }
-        // Defer destroy() until the current WebViewClient/IPC callback stack finishes unwinding
         mainTeardownHandler.post {
             runCatching { wv.destroy() }
         }
-    }
-    if (Looper.myLooper() == Looper.getMainLooper()) {
-        performTeardown()
-    } else {
-        mainTeardownHandler.post { performTeardown() }
     }
 }
 
@@ -225,7 +227,10 @@ class WebViewPool {
         val key: String,
         val timestamps: MutableList<Long>,
         val compatUntilMs: Long = 0L,
-        val circuitOpenUntilMs: Long = 0L
+        val circuitOpenUntilMs: Long = 0L,
+        val crossDomainTimestamps: MutableList<Long> = mutableListOf(),
+        val crossDomainCompatUntilMs: Long = 0L,
+        val crossDomainCircuitUntilMs: Long = 0L
     )
 
     private val views = mutableStateMapOf<String, WebView>()
@@ -243,6 +248,14 @@ class WebViewPool {
     private val reloadBurstStates = ConcurrentHashMap<String, ReloadBurstState>()
     private val lastVisitedHistoryUrl = ConcurrentHashMap<String, String>()
     private val activeCloudflareChallenges = ConcurrentHashMap<String, Pair<String?, Long>>()
+    private val cloudflareMobileFallbackDomains = ConcurrentHashMap<String, Pair<String, Long>>()
+    private val cloudflareWidgetDomains = ConcurrentHashMap<String, Pair<String, Long>>()
+    private val cfOneShotMobileReloadDomains = ConcurrentHashMap<String, Pair<String, Long>>()
+    private val cfCleanEnvLastRestoredAt = ConcurrentHashMap<String, Long>()
+    private val desktopGoogleMailTabs = ConcurrentHashMap<String, Long>()
+    private val desktopLoopMobileFallbackDomains = ConcurrentHashMap<String, Pair<String, Long>>()
+    private val lastRendererAutoRecoverMs = ConcurrentHashMap<String, Long>()
+    private val pendingForegroundRestoreTabs = ConcurrentHashMap.newKeySet<String>()
     private var lastBackgroundPlayApplied: Boolean? = null
     internal var isAppInBackground: Boolean = false
         private set
@@ -402,6 +415,181 @@ class WebViewPool {
         activeCloudflareChallenges.remove(tabId)
     }
 
+    private fun cloudflareHostKey(url: String?): String? {
+        val host = HiddenLinkGuard.extractHost(url) ?: return null
+        if (host == "cloudflare.com" ||
+            host.endsWith(".cloudflare.com") ||
+            host == "cloudflareinsights.com" ||
+            host.endsWith(".cloudflareinsights.com")
+        ) {
+            return null
+        }
+        return HiddenLinkGuard.registrableDomain(host) ?: host
+    }
+
+    internal fun markCloudflareMobileFallback(
+        tabId: String,
+        url: String?,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val key = cloudflareHostKey(url) ?: activeCloudflareChallenges[tabId]?.first ?: return
+        cloudflareMobileFallbackDomains[tabId] = key to nowMs
+    }
+
+    internal fun isCloudflareMobileFallbackActive(
+        tabId: String,
+        url: String?,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val entry = cloudflareMobileFallbackDomains[tabId] ?: return false
+        if ((nowMs - entry.second) !in 0L..120_000L) {
+            cloudflareMobileFallbackDomains.remove(tabId, entry)
+            return false
+        }
+        val host = HiddenLinkGuard.extractHost(url)
+        if (host != null &&
+            (host == "cloudflare.com" || host.endsWith(".cloudflare.com") ||
+                host == "cloudflareinsights.com" || host.endsWith(".cloudflareinsights.com"))
+        ) {
+            return true
+        }
+        val key = cloudflareHostKey(url) ?: return true
+        return key == entry.first
+    }
+
+    internal fun clearCloudflareMobileFallback(tabId: String) {
+        cloudflareMobileFallbackDomains.remove(tabId)
+        cloudflareWidgetDomains.remove(tabId)
+        cfOneShotMobileReloadDomains.remove(tabId)
+        cfCleanEnvLastRestoredAt.remove(tabId)
+    }
+
+    internal fun markCloudflareWidgetActive(
+        tabId: String,
+        url: String?,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val key = cloudflareHostKey(url) ?: activeCloudflareChallenges[tabId]?.first ?: return
+        cloudflareWidgetDomains[tabId] = key to nowMs
+    }
+
+    internal fun isCloudflareWidgetActive(
+        tabId: String,
+        url: String?,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val entry = cloudflareWidgetDomains[tabId] ?: return false
+        if ((nowMs - entry.second) !in 0L..120_000L) {
+            cloudflareWidgetDomains.remove(tabId, entry)
+            return false
+        }
+        val host = HiddenLinkGuard.extractHost(url)
+        if (host != null &&
+            (host == "cloudflare.com" || host.endsWith(".cloudflare.com") ||
+                host == "cloudflareinsights.com" || host.endsWith(".cloudflareinsights.com"))
+        ) {
+            return true
+        }
+        val key = cloudflareHostKey(url) ?: return true
+        return key == entry.first
+    }
+
+    internal fun consumeOneShotCfMobileReload(
+        tabId: String,
+        url: String?,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val key = cloudflareHostKey(url) ?: activeCloudflareChallenges[tabId]?.first ?: return false
+        val existing = cfOneShotMobileReloadDomains[tabId]
+        if (existing != null && existing.first == key && (nowMs - existing.second) in 0L..60_000L) {
+            return false
+        }
+        cfOneShotMobileReloadDomains[tabId] = key to nowMs
+        return true
+    }
+
+    internal fun tryConsumeCfCleanEnvRestore(
+        tabId: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val prev = cfCleanEnvLastRestoredAt[tabId]
+        if (prev != null && (nowMs - prev) in 0L..1_500L) {
+            return false
+        }
+        cfCleanEnvLastRestoredAt[tabId] = nowMs
+        return true
+    }
+
+    internal fun resetCfCleanEnvRestoreThrottle(tabId: String) {
+        cfCleanEnvLastRestoredAt.remove(tabId)
+    }
+
+    internal fun syncDesktopGoogleMailSession(
+        tabId: String,
+        url: String?,
+        desktopRequested: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        if (!desktopRequested) {
+            desktopGoogleMailTabs.remove(tabId)
+            return
+        }
+        if (WebSecurityPolicy.isGoogleMailUrl(url) || WebSecurityPolicy.isGoogleMailAuthContinueUrl(url)) {
+            desktopGoogleMailTabs[tabId] = nowMs
+        } else if (WebSecurityPolicy.isGoogleAuthUrl(url)) {
+            val prev = desktopGoogleMailTabs[tabId]
+            if (prev != null && (nowMs - prev) !in 0L..300_000L) {
+                desktopGoogleMailTabs.remove(tabId, prev)
+            }
+        } else if (!url.isNullOrBlank() && WebSecurityPolicy.isRemoteWebOrigin(url)) {
+            desktopGoogleMailTabs.remove(tabId)
+        }
+    }
+
+    internal fun isDesktopGoogleMailSessionActive(
+        tabId: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val atMs = desktopGoogleMailTabs[tabId] ?: return false
+        if ((nowMs - atMs) !in 0L..300_000L) {
+            desktopGoogleMailTabs.remove(tabId, atMs)
+            return false
+        }
+        return true
+    }
+
+    internal fun markDesktopLoopMobileFallback(
+        tabId: String,
+        url: String?,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val key = url?.let { reloadLoopKeyFor(it) }?.removePrefix("auth:")
+            ?.let { HiddenLinkGuard.registrableDomain(it) ?: it }
+            ?: "global"
+        desktopLoopMobileFallbackDomains[tabId] = key to nowMs
+        desktopGoogleMailTabs.remove(tabId)
+    }
+
+    internal fun isDesktopLoopMobileFallbackActive(
+        tabId: String,
+        url: String?,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val entry = desktopLoopMobileFallbackDomains[tabId] ?: return false
+        if ((nowMs - entry.second) !in 0L..120_000L) {
+            desktopLoopMobileFallbackDomains.remove(tabId, entry)
+            return false
+        }
+        val currentKey = url?.let { reloadLoopKeyFor(it) }?.removePrefix("auth:")
+            ?.let { HiddenLinkGuard.registrableDomain(it) ?: it }
+            ?: return true
+        return entry.first == "global" || entry.first == currentKey
+    }
+
+    internal fun clearDesktopLoopMobileFallback(tabId: String) {
+        desktopLoopMobileFallbackDomains.remove(tabId)
+    }
+
     internal fun recordNavigationAndCheckLoop(
         tabId: String,
         url: String,
@@ -410,52 +598,108 @@ class WebViewPool {
         val isCfChallenge = isCloudflareVerificationUrl(url) || isCloudflareChallengeActive(tabId, nowMs)
         val key = reloadLoopKeyFor(url) ?: return ReloadLoopAction.ALLOW
         val existing = reloadBurstStates[tabId]
-        if (existing != null && existing.key != key) {
-            val nextState = ReloadBurstState(key = key, timestamps = mutableListOf(nowMs))
+
+        val crossTimestamps = existing?.crossDomainTimestamps?.toMutableList() ?: mutableListOf()
+        crossTimestamps.removeAll { ts -> (nowMs - ts) !in 0L..15_000L }
+        var crossCompatUntil = existing?.crossDomainCompatUntilMs ?: 0L
+        var crossCircuitUntil = existing?.crossDomainCircuitUntilMs ?: 0L
+
+        if (existing == null || existing.key != key) {
+            crossTimestamps.add(nowMs)
+            val cross12sCount = crossTimestamps.count { ts -> (nowMs - ts) in 0L..12_000L }
+            val cross15sCount = crossTimestamps.size
+            if (!isCfChallenge && (nowMs < crossCircuitUntil || cross15sCount >= 12)) {
+                crossCircuitUntil = maxOf(crossCircuitUntil, nowMs + 15_000L)
+                crossCompatUntil = maxOf(crossCompatUntil, nowMs + 60_000L)
+                markDesktopLoopMobileFallback(tabId, url, nowMs)
+                reloadBurstStates[tabId] = ReloadBurstState(
+                    key = key,
+                    timestamps = mutableListOf(nowMs),
+                    crossDomainTimestamps = crossTimestamps,
+                    crossDomainCompatUntilMs = crossCompatUntil,
+                    crossDomainCircuitUntilMs = crossCircuitUntil
+                )
+                return ReloadLoopAction.STOP_LOOP
+            }
+            if (!isCfChallenge && (nowMs < crossCompatUntil || cross12sCount >= 6)) {
+                crossCompatUntil = maxOf(crossCompatUntil, nowMs + 60_000L)
+                markDesktopLoopMobileFallback(tabId, url, nowMs)
+                reloadBurstStates[tabId] = ReloadBurstState(
+                    key = key,
+                    timestamps = mutableListOf(nowMs),
+                    compatUntilMs = crossCompatUntil,
+                    crossDomainTimestamps = crossTimestamps,
+                    crossDomainCompatUntilMs = crossCompatUntil,
+                    crossDomainCircuitUntilMs = 0L
+                )
+                return ReloadLoopAction.ENABLE_COMPAT_BYPASS
+            }
+            val nextState = ReloadBurstState(
+                key = key,
+                timestamps = mutableListOf(nowMs),
+                crossDomainTimestamps = crossTimestamps,
+                crossDomainCompatUntilMs = crossCompatUntil,
+                crossDomainCircuitUntilMs = crossCircuitUntil
+            )
             reloadBurstStates[tabId] = nextState
             return ReloadLoopAction.ALLOW
         }
-        val timestamps = existing?.timestamps?.toMutableList() ?: mutableListOf()
-        timestamps.removeAll { ts -> (nowMs - ts) !in 0L..8_000L }
+
+        val windowMs = if (isCfChallenge) 25_000L else 8_000L
+        val timestamps = existing.timestamps.toMutableList()
+        timestamps.removeAll { ts -> (nowMs - ts) !in 0L..windowMs }
         timestamps.add(nowMs)
 
-        val prevCompatUntil = existing?.compatUntilMs ?: 0L
-        val prevCircuitUntil = existing?.circuitOpenUntilMs ?: 0L
-        val stopThreshold = if (isCfChallenge) 18 else 6
+        val prevCompatUntil = existing.compatUntilMs
+        val prevCircuitUntil = existing.circuitOpenUntilMs
+        val stopThreshold = if (isCfChallenge) 12 else 6
 
-        if ((!isCfChallenge && nowMs < prevCircuitUntil) || timestamps.size >= stopThreshold) {
-            val openUntil = maxOf(prevCircuitUntil, nowMs + 15_000L)
+        if (nowMs < prevCircuitUntil || nowMs < crossCircuitUntil || timestamps.size >= stopThreshold) {
+            val openUntil = maxOf(prevCircuitUntil, nowMs + if (isCfChallenge) 20_000L else 15_000L)
             val compatUntil = maxOf(prevCompatUntil, nowMs + 60_000L)
             reloadBurstStates[tabId] = ReloadBurstState(
                 key = key,
                 timestamps = timestamps,
                 compatUntilMs = compatUntil,
-                circuitOpenUntilMs = openUntil
+                circuitOpenUntilMs = openUntil,
+                crossDomainTimestamps = crossTimestamps,
+                crossDomainCompatUntilMs = crossCompatUntil,
+                crossDomainCircuitUntilMs = crossCircuitUntil
             )
             return ReloadLoopAction.STOP_LOOP
         }
 
-        val recentShortCount = timestamps.count { ts -> (nowMs - ts) in 0L..6_000L }
-        if (nowMs < prevCompatUntil || recentShortCount >= 3 || isCfChallenge) {
-            val compatUntil = maxOf(prevCompatUntil, nowMs + 60_000L)
+        val recentShortCount = if (isCfChallenge) {
+            timestamps.count { ts -> (nowMs - ts) in 0L..20_000L }
+        } else {
+            timestamps.count { ts -> (nowMs - ts) in 0L..6_000L }
+        }
+        val compatThreshold = if (isCfChallenge) 4 else 3
+        if (nowMs < prevCompatUntil || nowMs < crossCompatUntil || recentShortCount >= compatThreshold) {
+            val compatUntil = maxOf(prevCompatUntil, crossCompatUntil, nowMs + 60_000L)
+            if (isCfChallenge && recentShortCount >= compatThreshold) {
+                markCloudflareMobileFallback(tabId, url, nowMs)
+            }
             reloadBurstStates[tabId] = ReloadBurstState(
                 key = key,
                 timestamps = timestamps,
                 compatUntilMs = compatUntil,
-                circuitOpenUntilMs = 0L
+                circuitOpenUntilMs = 0L,
+                crossDomainTimestamps = crossTimestamps,
+                crossDomainCompatUntilMs = crossCompatUntil,
+                crossDomainCircuitUntilMs = 0L
             )
-            return if (recentShortCount >= 3 || nowMs < prevCompatUntil) {
-                ReloadLoopAction.ENABLE_COMPAT_BYPASS
-            } else {
-                ReloadLoopAction.ALLOW
-            }
+            return ReloadLoopAction.ENABLE_COMPAT_BYPASS
         }
 
         reloadBurstStates[tabId] = ReloadBurstState(
             key = key,
             timestamps = timestamps,
             compatUntilMs = 0L,
-            circuitOpenUntilMs = 0L
+            circuitOpenUntilMs = 0L,
+            crossDomainTimestamps = crossTimestamps,
+            crossDomainCompatUntilMs = crossCompatUntil,
+            crossDomainCircuitUntilMs = crossCircuitUntil
         )
         return ReloadLoopAction.ALLOW
     }
@@ -467,7 +711,7 @@ class WebViewPool {
     ): Boolean {
         val key = reloadLoopKeyFor(url) ?: return false
         val state = reloadBurstStates[tabId] ?: return false
-        return state.key == key && nowMs < state.compatUntilMs
+        return (state.key == key && nowMs < state.compatUntilMs) || nowMs < state.crossDomainCompatUntilMs
     }
 
     internal fun resetReloadLoopGuard(tabId: String) {
@@ -638,6 +882,7 @@ class WebViewPool {
                 webView.loadUrl(tab.url)
             }
         }
+        pendingForegroundRestoreTabs.remove(tab.id)
         return webView
     }
 
@@ -668,6 +913,14 @@ class WebViewPool {
         reloadBurstStates.remove(tabId)
         lastVisitedHistoryUrl.remove(tabId)
         activeCloudflareChallenges.remove(tabId)
+        cloudflareMobileFallbackDomains.remove(tabId)
+        cloudflareWidgetDomains.remove(tabId)
+        cfOneShotMobileReloadDomains.remove(tabId)
+        cfCleanEnvLastRestoredAt.remove(tabId)
+        desktopGoogleMailTabs.remove(tabId)
+        desktopLoopMobileFallbackDomains.remove(tabId)
+        lastRendererAutoRecoverMs.remove(tabId)
+        pendingForegroundRestoreTabs.remove(tabId)
         if (lastMediaTabId == tabId) {
             lastMediaTabId = null
         }
@@ -677,6 +930,58 @@ class WebViewPool {
                 ?.audioEffectManager
                 ?.setWebAudioDspActive(tabId, false)
             teardownWebView(wv, rendererAlreadyGone = rendererAlreadyGone)
+        }
+    }
+
+    internal fun shouldAutoRecoverFromRendererExit(
+        tabId: String,
+        didCrash: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (didCrash) return false
+        val prevAt = lastRendererAutoRecoverMs[tabId]
+        if (prevAt != null && (nowMs - prevAt) in 0L..15_000L) {
+            return false
+        }
+        lastRendererAutoRecoverMs[tabId] = nowMs
+        return true
+    }
+
+    internal fun markPendingForegroundRestore(tabId: String) {
+        if (tabId.isNotBlank()) {
+            pendingForegroundRestoreTabs.add(tabId)
+        }
+    }
+
+    internal fun consumePendingForegroundRestore(tabId: String): Boolean {
+        return pendingForegroundRestoreTabs.remove(tabId)
+    }
+
+    internal fun evictDeadRendererTab(tabId: String, preserveStateForRestore: Boolean) {
+        lastUsedOrder.remove(tabId)
+        appliedConfigs.remove(tabId)
+        activeStateTrack.remove(tabId)
+        tapSnapshots.remove(tabId)
+        bypassedDirectLoads.remove(tabId)
+        recentInitialLoads.remove(tabId)
+        if (lastMediaTabId == tabId) {
+            lastMediaTabId = null
+        }
+        ExtensionRuntimeBus.unregisterTabWebView(tabId)
+        views.remove(tabId)?.let { wv ->
+            (wv.context.applicationContext as? com.example.AABrowseApplication)
+                ?.audioEffectManager
+                ?.setWebAudioDspActive(tabId, false)
+            if (preserveStateForRestore) {
+                val bundle = Bundle()
+                runCatching { wv.saveState(bundle) }
+                if (!bundle.isEmpty) {
+                    savedStates[tabId] = bundle
+                }
+            } else {
+                savedStates.remove(tabId)
+            }
+            teardownWebView(wv, rendererAlreadyGone = true)
         }
     }
 
@@ -699,6 +1004,14 @@ class WebViewPool {
         reloadBurstStates.clear()
         lastVisitedHistoryUrl.clear()
         activeCloudflareChallenges.clear()
+        cloudflareMobileFallbackDomains.clear()
+        cloudflareWidgetDomains.clear()
+        cfOneShotMobileReloadDomains.clear()
+        cfCleanEnvLastRestoredAt.clear()
+        desktopGoogleMailTabs.clear()
+        desktopLoopMobileFallbackDomains.clear()
+        lastRendererAutoRecoverMs.clear()
+        pendingForegroundRestoreTabs.clear()
         views.keys.forEach { ExtensionRuntimeBus.unregisterTabWebView(it) }
         lastMediaTabId = null
         lastBackgroundPlayApplied = null
@@ -754,7 +1067,8 @@ class WebViewPool {
                 }
                 wv.evaluateJavascript(buildBackgroundPlayJs(enabled = true, inBackground = true), null)
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+                // Keep bound without waiving during transient pauses (dialogs, sheets, app switch)
+                wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, false)
             }
         }
     }
@@ -764,6 +1078,11 @@ class WebViewPool {
         activeStateTrack.clear()
         lastBackgroundPlayApplied = null
         val mediaId = lastMediaTabId
+        if (!backgroundPlay || mediaId == null) {
+            // Proactively save and tear down excess idle background tabs so the shared renderer
+            // does not get OOM-killed (code -1) while backgrounded.
+            trimInactiveTabs(keepTabId = lastUsedOrder.lastOrNull(), keepRecentCount = 2)
+        }
         views.forEach { (id, wv) ->
             val isMediaTarget = shouldKeepWebViewAliveInBackground(id, backgroundPlay, mediaId)
             (wv as? BackgroundPlayWebView)?.keepAliveInBackground = isMediaTarget
@@ -793,7 +1112,7 @@ class WebViewPool {
                     wv.pauseTimers()
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+                    wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, false)
                 }
             }
         }
@@ -1273,6 +1592,7 @@ fun BrowserWebViewHost(
     onShowFullscreenView: (View, WebChromeClient.CustomViewCallback) -> Unit,
     onHideFullscreenView: () -> Unit,
     onRenderProcessCrashed: (String) -> Unit,
+    onRenderProcessAutoRecovered: (String) -> Unit = {},
     onPullToRefresh: () -> Unit = {},
     isHostedActive: Boolean = true,
     modifier: Modifier = Modifier
@@ -1304,6 +1624,7 @@ fun BrowserWebViewHost(
     val latestOnReloadLoopDetected by rememberUpdatedState(onReloadLoopDetected)
     val latestOnInstallChromeStoreExtension by rememberUpdatedState(onInstallChromeStoreExtension)
     val latestOnVisitedHistoryUpdated by rememberUpdatedState(onVisitedHistoryUpdated)
+    val latestOnRenderProcessAutoRecovered by rememberUpdatedState(onRenderProcessAutoRecovered)
 
     var pullFraction by remember(activeTab.id) { mutableFloatStateOf(0f) }
     var pullRefreshing by remember(activeTab.id) { mutableStateOf(false) }
@@ -1472,19 +1793,21 @@ fun BrowserWebViewHost(
                     }
 
                     wv.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
-                        val lowerUrl = url.lowercase()
+                        val safeUrl = url?.trim()?.takeIf { it.isNotEmpty() } ?: return@setDownloadListener
+                        val safeMime = mimeType.orEmpty()
+                        val lowerUrl = safeUrl.lowercase()
                         if (lowerUrl.endsWith(".crx") ||
-                            mimeType.equals("application/x-chrome-extension", ignoreCase = true) ||
+                            safeMime.equals("application/x-chrome-extension", ignoreCase = true) ||
                             lowerUrl.contains("clients2.google.com/service/update2/crx")
                         ) {
-                            onInstallCrxUrl(url)
+                            runCatching { onInstallCrxUrl(safeUrl) }
                         } else {
-                            onDownloadRequested(url, userAgent, contentDisposition, mimeType)
+                            runCatching { onDownloadRequested(safeUrl, userAgent, contentDisposition, safeMime) }
                         }
                     }
 
                     wv.setOnLongClickListener { view ->
-                        val hit = (view as WebView).hitTestResult
+                        val hit = (view as? WebView)?.hitTestResult ?: return@setOnLongClickListener false
                         when (hit.type) {
                             WebView.HitTestResult.SRC_ANCHOR_TYPE,
                             WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE -> {
@@ -1538,17 +1861,21 @@ fun BrowserWebViewHost(
                                 ?.takeIf { HiddenLinkGuard.isHttpOrHttps(it) }
                                 ?: latestTab.url
                             if (isCfUrl) {
+                                if (reqUrl.contains("://challenges.cloudflare.com", ignoreCase = true)) {
+                                    pool.markCloudflareWidgetActive(tab.id, activePageUrl)
+                                }
                                 pool.markCloudflareChallengeActive(tab.id, activePageUrl)
+                                val shouldRestoreNow = pool.tryConsumeCfCleanEnvRestore(tab.id)
                                 wv.post {
                                     if ((wv as? BackgroundPlayWebView)?.isDestroyedSafely == true) return@post
-                                    if (currentSettings.blockThirdPartyCookies) {
-                                        runCatching {
-                                            val cm = CookieManager.getInstance()
-                                            cm.setAcceptThirdPartyCookies(wv, true)
-                                            cm.flush()
-                                        }
+                                    runCatching {
+                                        val cm = CookieManager.getInstance()
+                                        cm.setAcceptCookie(true)
+                                        cm.setAcceptThirdPartyCookies(wv, true)
                                     }
-                                    wv.evaluateJavascript(RESTORE_CF_CLEAN_ENV_JS, null)
+                                    if (shouldRestoreNow) {
+                                        wv.evaluateJavascript(RESTORE_CF_CLEAN_ENV_JS, null)
+                                    }
                                 }
                             }
                             val isCfTabActive = isCfUrl || pool.isCloudflareChallengeActive(tab.id)
@@ -1682,11 +2009,21 @@ fun BrowserWebViewHost(
                             }
 
                             if (request.isForMainFrame) {
+                                val targetHost = target.host?.lowercase()?.removePrefix("www.")
+                                val targetSiteOverride = targetHost?.let { h ->
+                                    latestSiteSettings.firstOrNull { it.host.equals(h, ignoreCase = true) }
+                                }
+                                val targetWantsDesktop = targetSiteOverride?.desktopMode ?: latestTab.isDesktopMode
                                 if (isCloudflareVerificationUrl(targetStr)) {
                                     pool.markCloudflareChallengeActive(tab.id, currentPageUrl)
+                                    if (targetWantsDesktop) {
+                                        pool.markCloudflareMobileFallback(tab.id, targetStr)
+                                    }
                                 }
-                                val cfBypass = isCloudflareVerificationUrl(targetStr) ||
+                                val cfExplicitBypass = isCloudflareVerificationUrl(targetStr) ||
                                     isCloudflareVerificationUrl(currentPageUrl) ||
+                                    isCloudflareChallengeTitle(view?.title)
+                                val cfBypass = cfExplicitBypass ||
                                     pool.isCloudflareChallengeActive(tab.id)
                                 val compatBypass = pool.isLoopCompatMode(tab.id, targetStr) || cfBypass
                                 if (scheme == "http") {
@@ -1705,13 +2042,17 @@ fun BrowserWebViewHost(
                                             pool.markDirectLoadUrl(tab.id, upgraded)
                                             pool.markAutoHttpsUpgrade(tab.id, upgraded)
                                             pool.markActiveNavigationUrl(tab.id, upgraded)
-                                            view?.loadUrl(upgraded)
+                                            wv.post {
+                                                if ((wv as? BackgroundPlayWebView)?.isDestroyedSafely != true) {
+                                                    wv.loadUrl(upgraded)
+                                                }
+                                            }
                                             return true
                                         }
                                     }
                                 }
 
-                                if (!cfBypass) {
+                                if (!cfExplicitBypass) {
                                     val evaluation = HiddenLinkGuard.evaluateHiddenNavigation(
                                         targetUrl = targetStr,
                                         currentPageUrl = currentPageUrl,
@@ -1733,27 +2074,26 @@ fun BrowserWebViewHost(
                                     }
                                 }
 
-                                if (!request.isRedirect && !compatBypass && !WebSecurityPolicy.isGoogleAuthUrl(targetStr)) {
-                                    val targetHost = target.host?.lowercase()?.removePrefix("www.")
-                                    val override = targetHost?.let { h ->
-                                        latestSiteSettings.firstOrNull { it.host.equals(h, ignoreCase = true) }
-                                    }
-                                    val desktopActive = override?.desktopMode ?: latestTab.isDesktopMode
-                                    if (desktopActive) {
+                                if (!isBypassed && !request.isRedirect && !compatBypass &&
+                                    !pool.isCloudflareMobileFallbackActive(tab.id, targetStr) &&
+                                    !pool.isDesktopLoopMobileFallbackActive(tab.id, targetStr) &&
+                                    !WebSecurityPolicy.isGoogleAuthUrl(targetStr)
+                                ) {
+                                    if (targetWantsDesktop) {
                                         val rewritten = rewriteUrlForDesktopMode(targetStr, desktopMode = true)
                                         if (rewritten != targetStr && pool.allowDesktopRewrite(tab.id, rewritten)) {
                                             pool.markDirectLoadUrl(tab.id, rewritten)
                                             pool.markActiveNavigationUrl(tab.id, rewritten)
-                                            view?.loadUrl(rewritten)
+                                            wv.post {
+                                                if ((wv as? BackgroundPlayWebView)?.isDestroyedSafely != true) {
+                                                    wv.loadUrl(rewritten)
+                                                }
+                                            }
                                             return true
                                         }
                                     }
                                 }
 
-                                val targetHost = target.host?.lowercase()?.removePrefix("www.")
-                                val targetSiteOverride = targetHost?.let { h ->
-                                    latestSiteSettings.firstOrNull { it.host.equals(h, ignoreCase = true) }
-                                }
                                 pool.markActiveNavigationUrl(tab.id, targetStr)
                                 applyWebSettingsIfChanged(
                                     pool = pool,
@@ -1770,9 +2110,33 @@ fun BrowserWebViewHost(
                             return false
                         }
 
+                        override fun onLoadResource(view: WebView?, url: String?) {
+                            super.onLoadResource(view, url)
+                            if ((view as? BackgroundPlayWebView)?.isDestroyedSafely == true) return
+                            val safeUrl = url ?: return
+                            if (isCloudflareVerificationUrl(safeUrl)) {
+                                val pageUrl = view?.url ?: pool.getActiveNavigationUrl(tab.id) ?: latestTab.url
+                                if (safeUrl.contains("://challenges.cloudflare.com", ignoreCase = true)) {
+                                    pool.markCloudflareWidgetActive(tab.id, pageUrl)
+                                }
+                                pool.markCloudflareChallengeActive(tab.id, pageUrl)
+                                if (view != null) {
+                                    runCatching {
+                                        val cm = CookieManager.getInstance()
+                                        cm.setAcceptCookie(true)
+                                        cm.setAcceptThirdPartyCookies(view, true)
+                                    }
+                                    if (pool.tryConsumeCfCleanEnvRestore(tab.id)) {
+                                        view.evaluateJavascript(RESTORE_CF_CLEAN_ENV_JS, null)
+                                    }
+                                }
+                            }
+                        }
+
                         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                             val safeUrl = url ?: return
                             if (safeUrl == "about:blank" || safeUrl.startsWith("chrome-error://")) return
+                            pool.resetCfCleanEnvRestoreThrottle(tab.id)
                             if (isCloudflareVerificationUrl(safeUrl)) {
                                 pool.markCloudflareChallengeActive(tab.id, safeUrl)
                             } else {
@@ -1781,8 +2145,13 @@ fun BrowserWebViewHost(
                             pool.markActiveNavigationUrl(tab.id, safeUrl)
                             val loopAction = pool.recordNavigationAndCheckLoop(tab.id, safeUrl)
                             if (loopAction == ReloadLoopAction.STOP_LOOP) {
-                                view?.stopLoading()
-                                wv.post { latestOnReloadLoopDetected(tab.id, safeUrl) }
+                                wv.post {
+                                    if ((wv as? BackgroundPlayWebView)?.isDestroyedSafely != true) {
+                                        wv.evaluateJavascript("try{window.stop();}catch(_){}", null)
+                                        wv.stopLoading()
+                                    }
+                                    latestOnReloadLoopDetected(tab.id, safeUrl)
+                                }
                                 return
                             }
                             val inLoopCompat = loopAction == ReloadLoopAction.ENABLE_COMPAT_BYPASS ||
@@ -1815,8 +2184,21 @@ fun BrowserWebViewHost(
                             }
                             val isCloudflarePage = isCloudflareVerificationUrl(safeUrl) ||
                                 pool.isCloudflareChallengeActive(tab.id)
+                            if ((isCloudflarePage || pool.isCloudflareWidgetActive(tab.id, safeUrl)) && view != null) {
+                                runCatching {
+                                    val cm = CookieManager.getInstance()
+                                    cm.setAcceptCookie(true)
+                                    cm.setAcceptThirdPartyCookies(view, true)
+                                }
+                            }
                             val isGoogleAuthPage = WebSecurityPolicy.isGoogleAuthUrl(safeUrl)
                             if (!isCloudflarePage && !isGoogleAuthPage && !inLoopCompat) {
+                                if (desktopActiveModeForUrl(safeUrl, latestTab, latestSiteSettings) &&
+                                    !pool.isCloudflareMobileFallbackActive(tab.id, safeUrl) &&
+                                    !pool.isDesktopLoopMobileFallbackActive(tab.id, safeUrl)
+                                ) {
+                                    view?.evaluateJavascript(DESKTOP_MODE_JS, null)
+                                }
                                 val token = pool.getExtensionBridgeToken(tab.id)
                                 latestExtensions.filter { it.enabled }.forEach { ext ->
                                     val js = ChromeExtensionEngine.buildInjectionPayloadForPage(
@@ -1847,8 +2229,10 @@ fun BrowserWebViewHost(
                             if (hasCfTitle || isCloudflareVerificationUrl(safeUrl)) {
                                 pool.markCloudflareChallengeActive(tab.id, safeUrl)
                             }
-                            val isCloudflarePage = hasCfTitle ||
-                                isCloudflareVerificationUrl(safeUrl) ||
+                            val isExplicitCfInterstitial = hasCfTitle || isCloudflareVerificationUrl(safeUrl)
+                            val isCfWidgetSession = pool.isCloudflareWidgetActive(tab.id, safeUrl)
+                            val isCloudflareCookieSession = isExplicitCfInterstitial ||
+                                isCfWidgetSession ||
                                 pool.isCloudflareChallengeActive(tab.id)
                             val isGoogleAuthPage = WebSecurityPolicy.isGoogleAuthUrl(safeUrl)
                             val currentSettings = latestSettings
@@ -1863,22 +2247,37 @@ fun BrowserWebViewHost(
                                     pageHost == it || pageHost.endsWith(".$it")
                                 })
 
-                            if (isCloudflarePage || isGoogleAuthPage || (pageHost != null && (pageHost == "google.com" || pageHost.endsWith(".google.com") || pageHost == "youtube.com" || pageHost.endsWith(".youtube.com")))) {
+                            if (isCloudflareCookieSession || isGoogleAuthPage || (pageHost != null && (pageHost == "google.com" || pageHost.endsWith(".google.com") || pageHost == "youtube.com" || pageHost.endsWith(".youtube.com")))) {
                                 runCatching {
                                     val cm = CookieManager.getInstance()
-                                    if (isCloudflarePage && view != null) {
+                                    if (isCloudflareCookieSession && view != null) {
                                         cm.setAcceptThirdPartyCookies(view, true)
                                     }
                                     cm.flush()
                                 }
                             }
 
-                            if (isCloudflarePage) {
+                            if (isExplicitCfInterstitial) {
                                 view?.evaluateJavascript(RESTORE_CF_CLEAN_ENV_JS, null)
+                                if (view != null && triggerCloudflareMobileFallbackIfDesktop(
+                                        pool = pool,
+                                        tabId = tab.id,
+                                        webView = view,
+                                        pageUrl = safeUrl,
+                                        settings = currentSettings,
+                                        siteOverride = siteOverride,
+                                        isIncognito = latestTab.isIncognito,
+                                        isDesktopMode = latestTab.isDesktopMode,
+                                        isDarkTheme = latestDark,
+                                        allowReload = true
+                                    )
+                                ) {
+                                    return
+                                }
                             } else if (!inLoopCompat && isGoogleAuthPage) {
                                 view?.evaluateJavascript(LOGIN_WATCHER_JS, null)
                             } else if (!inLoopCompat && view != null) {
-                                val runPostLoadScripts = {
+                                val runPostLoadScripts = { widgetPresent: Boolean ->
                                     if (currentSettings.adBlockEnabled &&
                                         currentSettings.cosmeticFilterEnabled &&
                                         !isAllowlisted
@@ -1892,77 +2291,91 @@ fun BrowserWebViewHost(
                                         )
                                     }
 
-                                    if (siteOverride?.forceContextMenu == true || currentSettings.forceContextMenuEnabled) {
-                                        view.evaluateJavascript(FORCE_CONTEXT_MENU_JS, null)
-                                    }
-
-                                    // Run matching enabled userscripts
-                                    latestUserscripts
-                                        .filter { it.enabled && matchesUrlPattern(safeUrl, it.urlPattern) }
-                                        .forEach { script ->
-                                            view.evaluateJavascript(script.scriptCode, null)
+                                    if (!widgetPresent) {
+                                        if (siteOverride?.forceContextMenu == true || currentSettings.forceContextMenuEnabled) {
+                                            view.evaluateJavascript(FORCE_CONTEXT_MENU_JS, null)
                                         }
 
-                                    // Run matching enabled Chrome extensions (document_end & document_idle)
-                                    val extToken = pool.getExtensionBridgeToken(tab.id)
-                                    latestExtensions.filter { it.enabled }.forEach { ext ->
-                                        listOf("document_end", "document_idle").forEach { phase ->
-                                            val js = ChromeExtensionEngine.buildInjectionPayloadForPage(
-                                                ext = ext,
-                                                pageUrl = safeUrl,
-                                                targetRunAt = phase,
-                                                bridgeToken = extToken
-                                            )
-                                            if (!js.isNullOrBlank()) {
-                                                view.evaluateJavascript(js, null)
+                                        // Run matching enabled userscripts
+                                        latestUserscripts
+                                            .filter { it.enabled && matchesUrlPattern(safeUrl, it.urlPattern) }
+                                            .forEach { script ->
+                                                view.evaluateJavascript(script.scriptCode, null)
+                                            }
+
+                                        // Run matching enabled Chrome extensions (document_end & document_idle)
+                                        val extToken = pool.getExtensionBridgeToken(tab.id)
+                                        latestExtensions.filter { it.enabled }.forEach { ext ->
+                                            listOf("document_end", "document_idle").forEach { phase ->
+                                                val js = ChromeExtensionEngine.buildInjectionPayloadForPage(
+                                                    ext = ext,
+                                                    pageUrl = safeUrl,
+                                                    targetRunAt = phase,
+                                                    bridgeToken = extToken
+                                                )
+                                                if (!js.isNullOrBlank()) {
+                                                    view.evaluateJavascript(js, null)
+                                                }
                                             }
                                         }
-                                    }
 
-                                    // Scan DOM for media streams/links when captureMediaEnabled
-                                    if (currentSettings.captureMediaEnabled) {
-                                        view.evaluateJavascript(SCAN_DOM_MEDIA_JS) { jsonResult ->
-                                            val discovered = parseDiscoveredMedia(jsonResult)
-                                            if (discovered.isNotEmpty()) {
-                                                onBulkMediaDiscovered(tab.id, discovered)
+                                        // Scan DOM for media streams/links when captureMediaEnabled
+                                        if (currentSettings.captureMediaEnabled) {
+                                            view.evaluateJavascript(SCAN_DOM_MEDIA_JS) { jsonResult ->
+                                                val discovered = parseDiscoveredMedia(jsonResult)
+                                                if (discovered.isNotEmpty()) {
+                                                    onBulkMediaDiscovered(tab.id, discovered)
+                                                }
                                             }
                                         }
-                                    }
 
-                                    if (desktopActiveModeForUrl(safeUrl, latestTab, latestSiteSettings)) {
-                                        view.evaluateJavascript(DESKTOP_MODE_JS, null)
-                                    }
-                                    if (latestTab.isMuted) {
-                                        view.evaluateJavascript(buildMuteJs(true), null)
-                                    }
-                                    view.evaluateJavascript(
-                                        buildBackgroundPlayJs(
-                                            enabled = currentSettings.backgroundPlayEnabled,
-                                            inBackground = pool.isAppInBackground
-                                        ),
-                                        null
-                                    )
-                                    if (safeUrl.startsWith("http://", true) || safeUrl.startsWith("https://", true)) {
-                                        view.evaluateJavascript(HIDDEN_LINK_GUARD_JS, null)
-                                        view.evaluateJavascript(LOGIN_WATCHER_JS, null)
-                                        view.evaluateJavascript(MEDIA_PLAYBACK_WATCHER_JS, null)
-                                        if (ChromeExtensionManager.isChromeWebStoreUrl(safeUrl)) {
-                                            view.evaluateJavascript(CHROME_WEB_STORE_HELPER_JS, null)
+                                        if (desktopActiveModeForUrl(safeUrl, latestTab, latestSiteSettings) &&
+                                            !pool.isCloudflareMobileFallbackActive(tab.id, safeUrl) &&
+                                            !pool.isDesktopLoopMobileFallbackActive(tab.id, safeUrl) &&
+                                            !isCloudflareCookieSession
+                                        ) {
+                                            view.evaluateJavascript(DESKTOP_MODE_JS, null)
                                         }
-                                        if (pageHost != null && (pageHost == "youtube.com" || pageHost.endsWith(".youtube.com") || pageHost == "youtu.be")) {
-                                            view.evaluateJavascript(YOUTUBE_COMPAT_JS, null)
+                                        if (latestTab.isMuted) {
+                                            view.evaluateJavascript(buildMuteJs(true), null)
                                         }
+                                        view.evaluateJavascript(
+                                            buildBackgroundPlayJs(
+                                                enabled = currentSettings.backgroundPlayEnabled,
+                                                inBackground = pool.isAppInBackground
+                                            ),
+                                            null
+                                        )
+                                        if (safeUrl.startsWith("http://", true) || safeUrl.startsWith("https://", true)) {
+                                            view.evaluateJavascript(HIDDEN_LINK_GUARD_JS, null)
+                                            view.evaluateJavascript(LOGIN_WATCHER_JS, null)
+                                            view.evaluateJavascript(MEDIA_PLAYBACK_WATCHER_JS, null)
+                                            if (ChromeExtensionManager.isChromeWebStoreUrl(safeUrl)) {
+                                                view.evaluateJavascript(CHROME_WEB_STORE_HELPER_JS, null)
+                                            }
+                                            if (pageHost != null && (pageHost == "youtube.com" || pageHost.endsWith(".youtube.com") || pageHost == "youtu.be")) {
+                                                view.evaluateJavascript(YOUTUBE_COMPAT_JS, null)
+                                            }
+                                        }
+                                        view.evaluateJavascript(buildWebAudioDspJs(latestAudioEffectConfig), null)
+                                        view.evaluateJavascript(BijoyUnicodeConverter.BIJOY_WEB_DOM_CONVERTER_JS, null)
                                     }
-                                    view.evaluateJavascript(buildWebAudioDspJs(latestAudioEffectConfig), null)
-                                    view.evaluateJavascript(BijoyUnicodeConverter.BIJOY_WEB_DOM_CONVERTER_JS, null)
                                 }
 
                                 view.evaluateJavascript(CF_DOM_PROBE_JS) { raw ->
                                     val bpView = view as? BackgroundPlayWebView
                                     if (bpView?.isDestroyedSafely == true) return@evaluateJavascript
                                     val currentLoaded = view.url
-                                    if (!currentLoaded.isNullOrBlank() && currentLoaded != safeUrl) return@evaluateJavascript
-                                    if (decodeJsString(raw) == "1" || pool.isCloudflareChallengeActive(tab.id)) {
+                                    val loadedHost = HiddenLinkGuard.extractHost(currentLoaded)
+                                    if (!currentLoaded.isNullOrBlank() &&
+                                        loadedHost != null &&
+                                        pageHost != null &&
+                                        loadedHost != pageHost &&
+                                        !HiddenLinkGuard.sameSiteRegistrableDomain(loadedHost, pageHost)
+                                    ) {
+                                        return@evaluateJavascript
+                                    }
+                                    if (decodeJsString(raw) == "1") {
                                         pool.markCloudflareChallengeActive(tab.id, safeUrl)
                                         runCatching {
                                             val cm = CookieManager.getInstance()
@@ -1970,8 +2383,50 @@ fun BrowserWebViewHost(
                                             cm.flush()
                                         }
                                         view.evaluateJavascript(RESTORE_CF_CLEAN_ENV_JS, null)
+                                        triggerCloudflareMobileFallbackIfDesktop(
+                                            pool = pool,
+                                            tabId = tab.id,
+                                            webView = view,
+                                            pageUrl = safeUrl,
+                                            settings = currentSettings,
+                                            siteOverride = siteOverride,
+                                            isIncognito = latestTab.isIncognito,
+                                            isDesktopMode = latestTab.isDesktopMode,
+                                            isDarkTheme = latestDark,
+                                            allowReload = true
+                                        )
                                     } else {
-                                        runPostLoadScripts()
+                                        view.evaluateJavascript(CF_WIDGET_PROBE_JS) { widgetRaw ->
+                                            val bpView2 = view as? BackgroundPlayWebView
+                                            if (bpView2?.isDestroyedSafely == true) return@evaluateJavascript
+                                            val hasTurnstile = decodeJsString(widgetRaw) == "1" ||
+                                                pool.isCloudflareWidgetActive(tab.id, safeUrl)
+                                            if (hasTurnstile) {
+                                                pool.markCloudflareWidgetActive(tab.id, safeUrl)
+                                                runCatching {
+                                                    val cm = CookieManager.getInstance()
+                                                    cm.setAcceptThirdPartyCookies(view, true)
+                                                    cm.flush()
+                                                }
+                                                view.evaluateJavascript(RESTORE_CF_CLEAN_ENV_JS, null)
+                                                if (triggerCloudflareMobileFallbackIfDesktop(
+                                                        pool = pool,
+                                                        tabId = tab.id,
+                                                        webView = view,
+                                                        pageUrl = safeUrl,
+                                                        settings = currentSettings,
+                                                        siteOverride = siteOverride,
+                                                        isIncognito = latestTab.isIncognito,
+                                                        isDesktopMode = latestTab.isDesktopMode,
+                                                        isDarkTheme = latestDark,
+                                                        allowReload = true
+                                                    )
+                                                ) {
+                                                    return@evaluateJavascript
+                                                }
+                                            }
+                                            runPostLoadScripts(hasTurnstile)
+                                        }
                                     }
                                 }
                             }
@@ -2005,14 +2460,13 @@ fun BrowserWebViewHost(
                                 !pool.isLoopCompatMode(tab.id, safeUrl) &&
                                 !isCloudflareVerificationUrl(safeUrl) &&
                                 !isCloudflareChallengeTitle(view.title) &&
-                                !pool.isCloudflareChallengeActive(tab.id) &&
                                 !WebSecurityPolicy.isGoogleAuthUrl(safeUrl) &&
                                 pool.shouldInjectForVisitedHistory(tab.id, safeUrl)
                             ) {
                                 view.evaluateJavascript(CF_DOM_PROBE_JS) { raw ->
                                     val bpView = view as? BackgroundPlayWebView
                                     if (bpView?.isDestroyedSafely == true) return@evaluateJavascript
-                                    if (decodeJsString(raw) == "1" || pool.isCloudflareChallengeActive(tab.id)) {
+                                    if (decodeJsString(raw) == "1") {
                                         pool.markCloudflareChallengeActive(tab.id, safeUrl)
                                         return@evaluateJavascript
                                     }
@@ -2126,7 +2580,23 @@ fun BrowserWebViewHost(
                                 safeDestroyWebView(view, rendererAlreadyGone = true)
                                 return true
                             }
+                            val didCrash = detail?.didCrash() == true
                             appAudioManager?.setWebAudioDspActive(tab.id, false)
+                            if (pool.shouldAutoRecoverFromRendererExit(tab.id, didCrash = didCrash)) {
+                                pool.evictDeadRendererTab(tab.id, preserveStateForRestore = true)
+                                if (pool.isAppInBackground) {
+                                    pool.markPendingForegroundRestore(tab.id)
+                                    wv.post {
+                                        onMediaCleared(tab.id)
+                                    }
+                                } else {
+                                    wv.post {
+                                        onMediaCleared(tab.id)
+                                        latestOnRenderProcessAutoRecovered(tab.id)
+                                    }
+                                }
+                                return true
+                            }
                             pool.destroy(tab.id, rendererAlreadyGone = true)
                             wv.post {
                                 onMediaCleared(tab.id)
@@ -2148,6 +2618,7 @@ fun BrowserWebViewHost(
                         }
 
                         override fun onReceivedTitle(view: WebView?, title: String?) {
+                            if ((view as? BackgroundPlayWebView)?.isDestroyedSafely == true) return
                             if (!title.isNullOrBlank() && title != "about:blank") {
                                 if (isCloudflareChallengeTitle(title)) {
                                     val activeUrl = view?.url ?: latestTab.url
@@ -2156,7 +2627,9 @@ fun BrowserWebViewHost(
                                         runCatching {
                                             CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
                                         }
-                                        view.evaluateJavascript(RESTORE_CF_CLEAN_ENV_JS, null)
+                                        if (pool.tryConsumeCfCleanEnvRestore(tab.id)) {
+                                            view.evaluateJavascript(RESTORE_CF_CLEAN_ENV_JS, null)
+                                        }
                                     }
                                 }
                                 onReceivedTitle(tab.id, title)
@@ -2212,88 +2685,219 @@ fun BrowserWebViewHost(
                                 (now - it.capturedAtMs) in 0L..HiddenLinkGuard.TAP_MATCH_WINDOW_MS
                             }
 
-                            val tempWebView = WebView(parentView.context).apply {
+                            val tempWebView = BackgroundPlayWebView(parentView.context).apply {
                                 this.settings.javaScriptEnabled = false
                             }
-                            var handled = false
+                            var routingHandled = false
+                            var activeAuthSession: AuthPopupSession? = null
                             val cleanupRunnable = Runnable {
-                                if (!handled) {
-                                    handled = true
+                                if (!routingHandled) {
+                                    routingHandled = true
                                     safeDestroyWebView(tempWebView)
                                 }
                             }
                             parentView.postDelayed(cleanupRunnable, 8000L)
 
-                            tempWebView.webViewClient = object : WebViewClient() {
-                                private fun interceptPopup(rawUrl: String?, fromOverrideLoading: Boolean): Boolean {
-                                    if (handled) return true
-                                    val popupUrl = rawUrl?.trim() ?: return false
-                                    if (popupUrl == "about:blank" || popupUrl.isEmpty()) return false
-                                    handled = true
-                                    parentView.removeCallbacks(cleanupRunnable)
+                            tempWebView.webChromeClient = object : WebChromeClient() {
+                                override fun onProgressChanged(v: WebView?, newProgress: Int) {
+                                    val session = activeAuthSession ?: return
+                                    if (session.isDisposed || session.isRendererGone) return
+                                    session.progress = newProgress
+                                    session.canGoBack = v?.canGoBack() == true
+                                }
 
-                                    val isTrustedAuth = recentTap?.isTrap != true &&
-                                        WebSecurityPolicy.isTrustedAuthUrl(popupUrl)
-                                    if (isTrustedAuth) {
-                                        val session = AuthPopupSession(
-                                            webView = tempWebView,
-                                            initialUrl = popupUrl
-                                        )
-                                        configureOAuthPopupWebView(
-                                            popupWebView = tempWebView,
-                                            session = session,
-                                            settings = latestSettings,
-                                            onClose = {
-                                                if (activeAuthPopup === session) {
-                                                    activeAuthPopup = null
+                                override fun onReceivedTitle(v: WebView?, title: String?) {
+                                    val session = activeAuthSession ?: return
+                                    if (session.isDisposed || session.isRendererGone) return
+                                    if (!title.isNullOrBlank() && title != "about:blank") {
+                                        session.currentTitle = title
+                                    }
+                                }
+
+                                override fun onGeolocationPermissionsShowPrompt(
+                                    origin: String?,
+                                    callback: GeolocationPermissions.Callback?
+                                ) {
+                                    callback?.invoke(origin, false, false)
+                                }
+
+                                override fun onCloseWindow(window: WebView?) {
+                                    routingHandled = true
+                                    parentView.removeCallbacks(cleanupRunnable)
+                                    runCatching { CookieManager.getInstance().flush() }
+                                    val session = activeAuthSession
+                                    mainTeardownHandler.post {
+                                        if (session != null && activeAuthPopup === session) {
+                                            activeAuthPopup = null
+                                        }
+                                        safeDestroyWebView(tempWebView)
+                                    }
+                                }
+                            }
+
+                            tempWebView.webViewClient = object : WebViewClient() {
+                                private fun handlePopupNavigation(rawUrl: String?, fromOverrideLoading: Boolean): Boolean {
+                                    val existingSession = activeAuthSession
+                                    if (existingSession != null) {
+                                        if (existingSession.isDisposed || existingSession.isRendererGone) return true
+                                        val targetStr = rawUrl?.trim() ?: return false
+                                        if (!fromOverrideLoading) return false
+                                        val targetUri = runCatching { Uri.parse(targetStr) }.getOrNull()
+                                        val scheme = targetUri?.scheme?.lowercase()
+                                        if (scheme == "mailto" || scheme == "tel") {
+                                            runCatching {
+                                                val intent = Intent(Intent.ACTION_VIEW, targetUri).apply {
+                                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                                 }
+                                                (tempWebView.context ?: appContext).startActivity(intent)
                                             }
-                                        )
-                                        activeAuthPopup = session
-                                        if (!fromOverrideLoading) {
-                                            tempWebView.loadUrl(popupUrl)
                                             return true
                                         }
+                                        if (WebSecurityPolicy.shouldBlockSchemeNavigation(
+                                                targetUrl = targetStr,
+                                                currentPageUrl = tempWebView.url ?: existingSession.currentUrl,
+                                                isAppInitiatedLoad = false
+                                            )
+                                        ) {
+                                            return true
+                                        }
+                                        existingSession.currentUrl = targetStr
+                                        applyUserAgentAndHints(
+                                            context = tempWebView.context,
+                                            ws = tempWebView.settings,
+                                            isDesktopMode = false,
+                                            forceMobileAuthProfile = WebSecurityPolicy.isGoogleAuthUrl(targetStr),
+                                            useRealChromeProfile = WebSecurityPolicy.usesRealGoogleWebProfile(targetStr)
+                                        )
                                         return false
                                     }
 
-                                    safeDestroyWebView(tempWebView)
-                                    if (HiddenLinkGuard.isHttpOrHttps(popupUrl)) {
-                                        val popupHost = HiddenLinkGuard.extractHost(popupUrl)
-                                        val isGoogleProductNav = recentTap?.isTrap != true && (
-                                            WebSecurityPolicy.isGoogleMailHost(popupHost) ||
-                                                popupHost == "workspace.google.com"
+                                    if (routingHandled) return true
+                                    val popupUrl = rawUrl?.trim() ?: return false
+                                    if (popupUrl.isEmpty() || popupUrl.equals("about:blank", ignoreCase = true)) {
+                                        return false
+                                    }
+                                    routingHandled = true
+                                    parentView.removeCallbacks(cleanupRunnable)
+
+                                    when (resolvePopupDisposition(popupUrl = popupUrl, recentTap = recentTap)) {
+                                        PopupDisposition.TRUSTED_AUTH_OVERLAY -> {
+                                            val session = AuthPopupSession(
+                                                webView = tempWebView,
+                                                initialUrl = popupUrl
                                             )
-                                        val tappedMain = recentTap?.mainUrl?.takeIf {
-                                            HiddenLinkGuard.isHttpOrHttps(it)
+                                            activeAuthSession = session
+                                            prepareOAuthPopupSettings(
+                                                popupWebView = tempWebView,
+                                                initialUrl = popupUrl,
+                                                settings = latestSettings
+                                            )
+                                            parentView.post {
+                                                if (!session.isDisposed && !session.isRendererGone) {
+                                                    activeAuthPopup = session
+                                                    if (!fromOverrideLoading) {
+                                                        runCatching { tempWebView.loadUrl(popupUrl) }
+                                                    }
+                                                }
+                                            }
+                                            return false
                                         }
-                                        val matchesVisibleAnchor = recentTap != null &&
-                                            !recentTap.isTrap &&
-                                            tappedMain != null &&
-                                            HiddenLinkGuard.urlsLooselyMatch(popupUrl, tappedMain)
-                                        if (matchesVisibleAnchor ||
-                                            isGoogleProductNav ||
-                                            isCloudflareVerificationUrl(popupUrl)
-                                        ) {
-                                            latestOnOpenUrlInNewTab(popupUrl)
-                                        } else {
-                                            latestOnHiddenLinkRequested(
-                                                tab.id,
-                                                popupUrl,
-                                                if (recentTap?.isTrap == true) null else tappedMain
-                                            )
+                                        PopupDisposition.OPEN_NEW_TAB -> {
+                                            safeDestroyWebView(tempWebView)
+                                            parentView.post { latestOnOpenUrlInNewTab(popupUrl) }
+                                            return true
+                                        }
+                                        PopupDisposition.PROMPT_HIDDEN_LINK -> {
+                                            safeDestroyWebView(tempWebView)
+                                            val tappedMain = recentTap?.mainUrl?.takeIf {
+                                                HiddenLinkGuard.isHttpOrHttps(it)
+                                            }
+                                            parentView.post {
+                                                latestOnHiddenLinkRequested(
+                                                    tab.id,
+                                                    popupUrl,
+                                                    if (recentTap?.isTrap == true) null else tappedMain
+                                                )
+                                            }
+                                            return true
+                                        }
+                                        PopupDisposition.IGNORE -> {
+                                            safeDestroyWebView(tempWebView)
+                                            val parsed = runCatching { Uri.parse(popupUrl) }.getOrNull()
+                                            val scheme = parsed?.scheme?.lowercase()
+                                            if (scheme == "mailto" || scheme == "tel") {
+                                                runCatching {
+                                                    val intent = Intent(Intent.ACTION_VIEW, parsed).apply {
+                                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                    }
+                                                    appContext.startActivity(intent)
+                                                }
+                                            }
+                                            return true
                                         }
                                     }
-                                    return true
                                 }
 
                                 override fun shouldOverrideUrlLoading(
                                     v: WebView?,
                                     request: WebResourceRequest?
-                                ): Boolean = interceptPopup(request?.url?.toString(), fromOverrideLoading = true)
+                                ): Boolean {
+                                    val existingSession = activeAuthSession
+                                    if (existingSession != null) {
+                                        val targetStr = request?.url?.toString() ?: return false
+                                        if (!request.isForMainFrame) return false
+                                        return handlePopupNavigation(targetStr, fromOverrideLoading = true)
+                                    }
+                                    return handlePopupNavigation(request?.url?.toString(), fromOverrideLoading = true)
+                                }
 
                                 override fun onPageStarted(v: WebView?, url: String?, favicon: Bitmap?) {
-                                    interceptPopup(url, fromOverrideLoading = false)
+                                    val existingSession = activeAuthSession
+                                    if (existingSession == null) {
+                                        handlePopupNavigation(url, fromOverrideLoading = false)
+                                        return
+                                    }
+                                    if (existingSession.isDisposed || existingSession.isRendererGone) return
+                                    val safeUrl = url ?: return
+                                    if (safeUrl == "about:blank") return
+                                    existingSession.currentUrl = safeUrl
+                                    existingSession.canGoBack = v?.canGoBack() == true
+                                    applyUserAgentAndHints(
+                                        context = tempWebView.context,
+                                        ws = tempWebView.settings,
+                                        isDesktopMode = false,
+                                        forceMobileAuthProfile = WebSecurityPolicy.isGoogleAuthUrl(safeUrl),
+                                        useRealChromeProfile = WebSecurityPolicy.usesRealGoogleWebProfile(safeUrl)
+                                    )
+                                }
+
+                                override fun onPageFinished(v: WebView?, url: String?) {
+                                    val existingSession = activeAuthSession ?: return
+                                    if (existingSession.isDisposed || existingSession.isRendererGone) return
+                                    val safeUrl = url ?: return
+                                    if (safeUrl == "about:blank") return
+                                    existingSession.currentUrl = safeUrl
+                                    existingSession.currentTitle = v?.title.orEmpty()
+                                    existingSession.canGoBack = v?.canGoBack() == true
+                                    runCatching { CookieManager.getInstance().flush() }
+                                }
+
+                                override fun onReceivedSslError(
+                                    v: WebView?,
+                                    handler: SslErrorHandler?,
+                                    error: SslError?
+                                ) {
+                                    handler?.cancel()
+                                }
+
+                                @RequiresApi(Build.VERSION_CODES.O_MR1)
+                                override fun onSafeBrowsingHit(
+                                    v: WebView?,
+                                    request: WebResourceRequest?,
+                                    threatType: Int,
+                                    callback: SafeBrowsingResponse?
+                                ) {
+                                    callback?.backToSafety(true)
                                 }
 
                                 @RequiresApi(Build.VERSION_CODES.O)
@@ -2301,9 +2905,20 @@ fun BrowserWebViewHost(
                                     v: WebView?,
                                     detail: RenderProcessGoneDetail?
                                 ): Boolean {
-                                    handled = true
+                                    routingHandled = true
                                     parentView.removeCallbacks(cleanupRunnable)
-                                    safeDestroyWebView(v ?: tempWebView, rendererAlreadyGone = true)
+                                    val session = activeAuthSession
+                                    if (session != null) {
+                                        session.markRendererGone()
+                                        mainTeardownHandler.post {
+                                            if (activeAuthPopup === session) {
+                                                activeAuthPopup = null
+                                            }
+                                            safeDestroyWebView(v ?: tempWebView, rendererAlreadyGone = true)
+                                        }
+                                    } else {
+                                        safeDestroyWebView(v ?: tempWebView, rendererAlreadyGone = true)
+                                    }
                                     return true
                                 }
                             }
@@ -2343,6 +2958,9 @@ fun BrowserWebViewHost(
                     )
                     container.addView(webView)
                 }
+            },
+            onRelease = { container ->
+                runCatching { container.removeAllViews() }
             }
         )
 
@@ -2466,13 +3084,25 @@ private fun applyWebSettingsIfChanged(
     currentUrl: String = ""
 ) {
     val effectiveJs = siteOverride?.jsEnabled ?: settings.javaScriptEnabled
-    val effectiveDesktop = siteOverride?.desktopMode ?: isDesktopMode
-    val forceDark = isDarkTheme && settings.forceDarkWebContent
     val resolvedUrl = currentUrl.ifBlank { webView.url.orEmpty() }
+    val baseDesktop = (siteOverride?.desktopMode ?: isDesktopMode)
+    val cfMobileFallback = pool.isCloudflareMobileFallbackActive(tabId, resolvedUrl)
+    val desktopLoopMobileFallback = pool.isDesktopLoopMobileFallbackActive(tabId, resolvedUrl)
+    pool.syncDesktopGoogleMailSession(
+        tabId = tabId,
+        url = resolvedUrl,
+        desktopRequested = baseDesktop && !cfMobileFallback && !desktopLoopMobileFallback
+    )
+    val effectiveDesktop = baseDesktop && !cfMobileFallback && !desktopLoopMobileFallback
+    val forceDark = isDarkTheme && settings.forceDarkWebContent
     val isLocalDoc = WebSecurityPolicy.isLocalDocumentUrl(resolvedUrl)
     val isGoogleAuth = WebSecurityPolicy.isGoogleAuthUrl(resolvedUrl)
+    val allowDesktopGoogleAuth = effectiveDesktop && isGoogleAuth &&
+        (WebSecurityPolicy.isGoogleMailAuthContinueUrl(resolvedUrl) ||
+            pool.isDesktopGoogleMailSessionActive(tabId))
     val useRealChrome = WebSecurityPolicy.usesRealGoogleWebProfile(resolvedUrl)
     val isCfChallenge = isCloudflareVerificationUrl(resolvedUrl) || pool.isCloudflareChallengeActive(tabId)
+    val isCfWidget = pool.isCloudflareWidgetActive(tabId, resolvedUrl)
     val desired = AppliedWebConfig(
         javaScriptEnabled = effectiveJs,
         isIncognito = isIncognito,
@@ -2485,12 +3115,23 @@ private fun applyWebSettingsIfChanged(
         isLocalDoc = isLocalDoc,
         isGoogleAuthMode = isGoogleAuth,
         useRealChromeProfile = useRealChrome,
-        isCloudflareChallenge = isCfChallenge
+        isCloudflareChallenge = isCfChallenge,
+        isCloudflareMobileFallback = cfMobileFallback,
+        allowDesktopForGoogleAuth = allowDesktopGoogleAuth,
+        isDesktopLoopMobileFallback = desktopLoopMobileFallback,
+        isCloudflareWidgetActive = isCfWidget
     )
     val prevApplied = pool.getAppliedConfig(tabId)
     if (prevApplied == desired) return
-    if (prevApplied != null && prevApplied.copy(isCloudflareChallenge = desired.isCloudflareChallenge) == desired) {
-        if (desired.isCloudflareChallenge) {
+    if (prevApplied != null &&
+        !desired.isCloudflareMobileFallback &&
+        !desired.isDesktopLoopMobileFallback &&
+        prevApplied.copy(
+            isCloudflareChallenge = desired.isCloudflareChallenge,
+            isCloudflareWidgetActive = desired.isCloudflareWidgetActive
+        ) == desired
+    ) {
+        if (desired.isCloudflareChallenge || desired.isCloudflareWidgetActive) {
             runCatching {
                 val cm = CookieManager.getInstance()
                 cm.setAcceptCookie(true)
@@ -2542,7 +3183,8 @@ private fun applyWebSettingsIfChanged(
             !desired.blockThirdPartyCookies ||
                 desired.isGoogleAuthMode ||
                 desired.useRealChromeProfile ||
-                desired.isCloudflareChallenge
+                desired.isCloudflareChallenge ||
+                desired.isCloudflareWidgetActive
         )
     }
 
@@ -2565,7 +3207,8 @@ private fun applyWebSettingsIfChanged(
         ws = ws,
         isDesktopMode = desired.isDesktopMode,
         forceMobileAuthProfile = desired.isGoogleAuthMode,
-        useRealChromeProfile = desired.useRealChromeProfile
+        useRealChromeProfile = desired.useRealChromeProfile,
+        allowDesktopForGoogleAuth = desired.allowDesktopForGoogleAuth
     )
 
     if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
@@ -2579,12 +3222,49 @@ private fun applyWebSettingsIfChanged(
     pool.setAppliedConfig(tabId, desired)
 }
 
+internal enum class PopupDisposition {
+    TRUSTED_AUTH_OVERLAY,
+    OPEN_NEW_TAB,
+    PROMPT_HIDDEN_LINK,
+    IGNORE
+}
+
+internal fun resolvePopupDisposition(
+    popupUrl: String,
+    recentTap: TapTargetSnapshot?
+): PopupDisposition {
+    val cleanUrl = popupUrl.trim()
+    if (cleanUrl.isEmpty() || cleanUrl.equals("about:blank", ignoreCase = true)) {
+        return PopupDisposition.IGNORE
+    }
+    if (recentTap?.isTrap != true && WebSecurityPolicy.isTrustedAuthUrl(cleanUrl)) {
+        return PopupDisposition.TRUSTED_AUTH_OVERLAY
+    }
+    if (!HiddenLinkGuard.isHttpOrHttps(cleanUrl)) {
+        return PopupDisposition.IGNORE
+    }
+    val popupHost = HiddenLinkGuard.extractHost(cleanUrl)
+    val isGoogleProductNav = recentTap?.isTrap != true && (
+        WebSecurityPolicy.isGoogleMailHost(popupHost) ||
+            popupHost == "workspace.google.com"
+        )
+    val tappedMain = recentTap?.mainUrl?.takeIf { HiddenLinkGuard.isHttpOrHttps(it) }
+    val matchesVisibleAnchor = recentTap != null &&
+        !recentTap.isTrap &&
+        tappedMain != null &&
+        HiddenLinkGuard.urlsLooselyMatch(cleanUrl, tappedMain)
+    return if (matchesVisibleAnchor || isGoogleProductNav || isCloudflareVerificationUrl(cleanUrl)) {
+        PopupDisposition.OPEN_NEW_TAB
+    } else {
+        PopupDisposition.PROMPT_HIDDEN_LINK
+    }
+}
+
 @SuppressLint("SetJavaScriptEnabled")
-private fun configureOAuthPopupWebView(
+private fun prepareOAuthPopupSettings(
     popupWebView: WebView,
-    session: AuthPopupSession,
-    settings: BrowserSettings,
-    onClose: () -> Unit
+    initialUrl: String,
+    settings: BrowserSettings
 ) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
         popupWebView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES
@@ -2632,103 +3312,52 @@ private fun configureOAuthPopupWebView(
         context = popupWebView.context,
         ws = ws,
         isDesktopMode = false,
-        forceMobileAuthProfile = WebSecurityPolicy.isGoogleAuthUrl(session.currentUrl),
-        useRealChromeProfile = WebSecurityPolicy.usesRealGoogleWebProfile(session.currentUrl)
+        forceMobileAuthProfile = WebSecurityPolicy.isGoogleAuthUrl(initialUrl),
+        useRealChromeProfile = WebSecurityPolicy.usesRealGoogleWebProfile(initialUrl)
     )
+}
 
-    popupWebView.webViewClient = object : WebViewClient() {
-        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-            val targetStr = request?.url?.toString() ?: return false
-            if (WebSecurityPolicy.shouldBlockSchemeNavigation(
-                    targetUrl = targetStr,
-                    currentPageUrl = view?.url ?: session.currentUrl,
-                    isAppInitiatedLoad = false
-                )
-            ) {
-                return true
-            }
-            if (request.isForMainFrame) {
-                session.currentUrl = targetStr
-                applyUserAgentAndHints(
-                    context = popupWebView.context,
-                    ws = popupWebView.settings,
-                    isDesktopMode = false,
-                    forceMobileAuthProfile = WebSecurityPolicy.isGoogleAuthUrl(targetStr),
-                    useRealChromeProfile = WebSecurityPolicy.usesRealGoogleWebProfile(targetStr)
-                )
-            }
-            return false
-        }
-
-        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-            val safeUrl = url ?: return
-            if (safeUrl == "about:blank") return
-            session.currentUrl = safeUrl
-            session.canGoBack = view?.canGoBack() == true
-            applyUserAgentAndHints(
-                context = popupWebView.context,
-                ws = popupWebView.settings,
-                isDesktopMode = false,
-                forceMobileAuthProfile = WebSecurityPolicy.isGoogleAuthUrl(safeUrl),
-                useRealChromeProfile = WebSecurityPolicy.usesRealGoogleWebProfile(safeUrl)
-            )
-        }
-
-        override fun onPageFinished(view: WebView?, url: String?) {
-            val safeUrl = url ?: return
-            if (safeUrl == "about:blank") return
-            session.currentUrl = safeUrl
-            session.currentTitle = view?.title.orEmpty()
-            session.canGoBack = view?.canGoBack() == true
-            runCatching { CookieManager.getInstance().flush() }
-        }
-
-        override fun onReceivedSslError(
-            view: WebView?,
-            handler: SslErrorHandler?,
-            error: SslError?
-        ) {
-            handler?.cancel()
-        }
-
-        @RequiresApi(Build.VERSION_CODES.O_MR1)
-        override fun onSafeBrowsingHit(
-            view: WebView?,
-            request: WebResourceRequest?,
-            threatType: Int,
-            callback: SafeBrowsingResponse?
-        ) {
-            callback?.backToSafety(true)
-        }
-
-        @RequiresApi(Build.VERSION_CODES.O)
-        override fun onRenderProcessGone(
-            view: WebView?,
-            detail: RenderProcessGoneDetail?
-        ): Boolean {
-            session.markRendererGone()
-            mainTeardownHandler.post { onClose() }
-            return true
+private fun triggerCloudflareMobileFallbackIfDesktop(
+    pool: WebViewPool,
+    tabId: String,
+    webView: WebView,
+    pageUrl: String,
+    settings: BrowserSettings,
+    siteOverride: SiteSettingEntity?,
+    isIncognito: Boolean,
+    isDesktopMode: Boolean,
+    isDarkTheme: Boolean,
+    allowReload: Boolean
+): Boolean {
+    val tabWantsDesktop = siteOverride?.desktopMode ?: isDesktopMode
+    if (!tabWantsDesktop) return false
+    val alreadyActive = pool.isCloudflareMobileFallbackActive(tabId, pageUrl)
+    if (!alreadyActive) {
+        pool.markCloudflareMobileFallback(tabId, pageUrl)
+    }
+    applyWebSettingsIfChanged(
+        pool = pool,
+        tabId = tabId,
+        webView = webView,
+        settings = settings,
+        siteOverride = siteOverride,
+        isIncognito = isIncognito,
+        isDesktopMode = isDesktopMode,
+        isDarkTheme = isDarkTheme,
+        currentUrl = pageUrl
+    )
+    if (!allowReload || !pool.consumeOneShotCfMobileReload(tabId, pageUrl)) {
+        return false
+    }
+    val cleanTarget = stripCloudflareChallengeQueryParams(pageUrl)
+    pool.markDirectLoadUrl(tabId, cleanTarget)
+    pool.markActiveNavigationUrl(tabId, cleanTarget)
+    webView.post {
+        if ((webView as? BackgroundPlayWebView)?.isDestroyedSafely != true) {
+            webView.loadUrl(cleanTarget)
         }
     }
-
-    popupWebView.webChromeClient = object : WebChromeClient() {
-        override fun onProgressChanged(view: WebView?, newProgress: Int) {
-            session.progress = newProgress
-            session.canGoBack = view?.canGoBack() == true
-        }
-
-        override fun onReceivedTitle(view: WebView?, title: String?) {
-            if (!title.isNullOrBlank() && title != "about:blank") {
-                session.currentTitle = title
-            }
-        }
-
-        override fun onCloseWindow(window: WebView?) {
-            runCatching { CookieManager.getInstance().flush() }
-            mainTeardownHandler.post { onClose() }
-        }
-    }
+    return true
 }
 
 private fun syncAuthProfileBeforeLoad(
@@ -2748,10 +3377,26 @@ private fun syncAuthProfileBeforeLoad(
     val useRealChrome = WebSecurityPolicy.usesRealGoogleWebProfile(targetUrl)
     val isLocalDoc = WebSecurityPolicy.isLocalDocumentUrl(targetUrl)
     val isCfChallenge = isCloudflareVerificationUrl(targetUrl) || pool.isCloudflareChallengeActive(tabId)
+    val isCfWidget = pool.isCloudflareWidgetActive(tabId, targetUrl)
+    val cfMobileFallback = pool.isCloudflareMobileFallbackActive(tabId, targetUrl)
+    val desktopLoopMobileFallback = pool.isDesktopLoopMobileFallbackActive(tabId, targetUrl)
+    pool.syncDesktopGoogleMailSession(
+        tabId = tabId,
+        url = targetUrl,
+        desktopRequested = prev.isDesktopMode && !cfMobileFallback && !desktopLoopMobileFallback
+    )
+    val effectiveDesktop = prev.isDesktopMode && !cfMobileFallback && !desktopLoopMobileFallback
+    val allowDesktopGoogleAuth = effectiveDesktop && isGoogleAuth &&
+        (WebSecurityPolicy.isGoogleMailAuthContinueUrl(targetUrl) ||
+            pool.isDesktopGoogleMailSessionActive(tabId))
     if (prev.isGoogleAuthMode == isGoogleAuth &&
         prev.useRealChromeProfile == useRealChrome &&
         prev.isLocalDoc == isLocalDoc &&
-        prev.isCloudflareChallenge == isCfChallenge
+        prev.isCloudflareChallenge == isCfChallenge &&
+        prev.isCloudflareWidgetActive == isCfWidget &&
+        prev.isCloudflareMobileFallback == cfMobileFallback &&
+        prev.isDesktopLoopMobileFallback == desktopLoopMobileFallback &&
+        prev.allowDesktopForGoogleAuth == allowDesktopGoogleAuth
     ) return
 
     webView.settings.allowFileAccess = isLocalDoc
@@ -2759,15 +3404,16 @@ private fun syncAuthProfileBeforeLoad(
     runCatching {
         CookieManager.getInstance().setAcceptThirdPartyCookies(
             webView,
-            !prev.blockThirdPartyCookies || isGoogleAuth || useRealChrome || isCfChallenge
+            !prev.blockThirdPartyCookies || isGoogleAuth || useRealChrome || isCfChallenge || isCfWidget
         )
     }
     applyUserAgentAndHints(
         context = webView.context,
         ws = webView.settings,
-        isDesktopMode = prev.isDesktopMode,
+        isDesktopMode = effectiveDesktop,
         forceMobileAuthProfile = isGoogleAuth,
-        useRealChromeProfile = useRealChrome
+        useRealChromeProfile = useRealChrome,
+        allowDesktopForGoogleAuth = allowDesktopGoogleAuth
     )
     pool.setAppliedConfig(
         tabId,
@@ -2775,7 +3421,11 @@ private fun syncAuthProfileBeforeLoad(
             isGoogleAuthMode = isGoogleAuth,
             useRealChromeProfile = useRealChrome,
             isLocalDoc = isLocalDoc,
-            isCloudflareChallenge = isCfChallenge
+            isCloudflareChallenge = isCfChallenge,
+            isCloudflareWidgetActive = isCfWidget,
+            isCloudflareMobileFallback = cfMobileFallback,
+            isDesktopLoopMobileFallback = desktopLoopMobileFallback,
+            allowDesktopForGoogleAuth = allowDesktopGoogleAuth
         )
     )
 }
@@ -2809,14 +3459,18 @@ internal fun resolveEffectiveUserAgent(
     defaultUa: String,
     isDesktopMode: Boolean,
     forceMobileAuthProfile: Boolean,
-    useRealChromeProfile: Boolean
+    useRealChromeProfile: Boolean,
+    forceMobileCloudflareFallback: Boolean = false,
+    allowDesktopForGoogleAuth: Boolean = false
 ): EffectiveUserAgentSelection {
     val uas = if (useRealChromeProfile || forceMobileAuthProfile) {
         buildGoogleAuthUserAgents(defaultUa)
     } else {
         buildBrowserUserAgents(defaultUa)
     }
-    val useDesktopUa = isDesktopMode && !forceMobileAuthProfile
+    val useDesktopUa = isDesktopMode &&
+        (!forceMobileAuthProfile || allowDesktopForGoogleAuth) &&
+        !forceMobileCloudflareFallback
     val targetUa = if (useDesktopUa) uas.desktopUserAgent else uas.mobileUserAgent
     return EffectiveUserAgentSelection(
         userAgents = uas,
@@ -2850,13 +3504,13 @@ private fun applyUserAgentAndHints(
     ws: WebSettings,
     isDesktopMode: Boolean,
     forceMobileAuthProfile: Boolean = false,
-    useRealChromeProfile: Boolean = false
+    useRealChromeProfile: Boolean = false,
+    allowDesktopForGoogleAuth: Boolean = false
 ) {
+    val supportsUaMetadata = WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)
     // Capture the unmodified WebView UserAgentMetadata baseline BEFORE altering userAgentString or metadata,
     // so Desktop Mode (x86 / 64-bit / empty model) can never leak into subsequent Mobile loads.
-    if (WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA) &&
-        !nativeUserAgentMetadataBaseline.containsKey(ws)
-    ) {
+    if (supportsUaMetadata && !nativeUserAgentMetadataBaseline.containsKey(ws)) {
         runCatching { WebSettingsCompat.getUserAgentMetadata(ws) }.getOrNull()?.let { nativeMeta ->
             nativeUserAgentMetadataBaseline[ws] = nativeMeta
         }
@@ -2867,21 +3521,33 @@ private fun applyUserAgentAndHints(
         defaultUa = defaultUa,
         isDesktopMode = isDesktopMode,
         forceMobileAuthProfile = forceMobileAuthProfile,
-        useRealChromeProfile = useRealChromeProfile
+        useRealChromeProfile = useRealChromeProfile,
+        allowDesktopForGoogleAuth = allowDesktopForGoogleAuth
     )
     val uas = selection.userAgents
-    if (ws.userAgentString != selection.targetUserAgent) {
-        ws.userAgentString = selection.targetUserAgent
+    // Avoid User-Agent vs Sec-CH-UA ("Android WebView") mismatch on older WebViews lacking USER_AGENT_METADATA
+    val resolvedUaString = if (!selection.useDesktopUa &&
+        !forceMobileAuthProfile &&
+        !useRealChromeProfile &&
+        !supportsUaMetadata &&
+        defaultUa.isNotBlank()
+    ) {
+        defaultUa
+    } else {
+        selection.targetUserAgent
+    }
+    if (ws.userAgentString != resolvedUaString) {
+        ws.userAgentString = resolvedUaString
     }
     ws.useWideViewPort = true
     ws.loadWithOverviewMode = true
 
-    val profileKey = selection.targetUserAgent to selection.useDesktopUa
+    val profileKey = resolvedUaString to selection.useDesktopUa
     if (lastAppliedUaProfileBySettings[ws] == profileKey) {
         return
     }
 
-    if (WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
+    if (supportsUaMetadata) {
         runCatching {
             val baselineMeta = nativeUserAgentMetadataBaseline[ws]
                 ?: runCatching { WebSettingsCompat.getUserAgentMetadata(ws) }.getOrNull()
@@ -3057,9 +3723,11 @@ fun executeWebViewCommand(
         }
         is WebViewCommand.PrintPage -> {
             pool.get(cmd.tabId)?.let { wv ->
-                val pm = context.getSystemService(Context.PRINT_SERVICE) as? PrintManager
-                val adapter = wv.createPrintDocumentAdapter(cmd.jobName)
-                pm?.print(cmd.jobName, adapter, PrintAttributes.Builder().build())
+                runCatching {
+                    val pm = context.getSystemService(Context.PRINT_SERVICE) as? PrintManager
+                    val adapter = wv.createPrintDocumentAdapter(cmd.jobName)
+                    pm?.print(cmd.jobName, adapter, PrintAttributes.Builder().build())
+                }
             }
         }
         is WebViewCommand.ForceVideoFullscreen -> {
@@ -3117,18 +3785,25 @@ fun executeWebViewCommand(
                 }
 
                 pool.resetReloadLoopGuard(cmd.tabId)
+                pool.clearCloudflareMobileFallback(cmd.tabId)
+                pool.clearDesktopLoopMobileFallback(cmd.tabId)
                 if (desktopChanged) {
                     pool.clearDesktopRewriteCooldown(cmd.tabId)
                 }
 
+                pool.syncDesktopGoogleMailSession(cmd.tabId, effectiveUrl, cmd.desktopMode)
                 val isGoogleAuth = WebSecurityPolicy.isGoogleAuthUrl(effectiveUrl)
+                val allowDesktopGoogleAuth = cmd.desktopMode && isGoogleAuth &&
+                    (WebSecurityPolicy.isGoogleMailAuthContinueUrl(effectiveUrl) ||
+                        pool.isDesktopGoogleMailSessionActive(cmd.tabId))
                 val useRealChrome = WebSecurityPolicy.usesRealGoogleWebProfile(effectiveUrl)
                 applyUserAgentAndHints(
                     context = wv.context,
                     ws = wv.settings,
                     isDesktopMode = cmd.desktopMode,
                     forceMobileAuthProfile = isGoogleAuth,
-                    useRealChromeProfile = useRealChrome
+                    useRealChromeProfile = useRealChrome,
+                    allowDesktopForGoogleAuth = allowDesktopGoogleAuth
                 )
                 prevConfig?.let { prev ->
                     pool.setAppliedConfig(
@@ -3136,18 +3811,23 @@ fun executeWebViewCommand(
                         prev.copy(
                             isDesktopMode = cmd.desktopMode,
                             isGoogleAuthMode = isGoogleAuth,
-                            useRealChromeProfile = useRealChrome
+                            useRealChromeProfile = useRealChrome,
+                            isCloudflareMobileFallback = false,
+                            isDesktopLoopMobileFallback = false,
+                            allowDesktopForGoogleAuth = allowDesktopGoogleAuth
                         )
                     )
                 }
                 val currentUrl = wv.url.orEmpty()
-                if (cmd.targetUrl.isNotBlank() &&
-                    cmd.targetUrl != HOME_URL &&
-                    (cmd.targetUrl != currentUrl || currentUrl.startsWith("chrome-error://"))
-                ) {
-                    pool.markDirectLoadUrl(cmd.tabId, cmd.targetUrl)
-                    pool.markActiveNavigationUrl(cmd.tabId, cmd.targetUrl)
-                    wv.loadUrl(cmd.targetUrl)
+                val loadTarget = when {
+                    cmd.targetUrl.isNotBlank() && cmd.targetUrl != HOME_URL -> cmd.targetUrl
+                    currentUrl.isNotBlank() && currentUrl != HOME_URL && currentUrl != "about:blank" -> currentUrl
+                    else -> ""
+                }
+                if (loadTarget.isNotBlank()) {
+                    pool.markDirectLoadUrl(cmd.tabId, loadTarget)
+                    pool.markActiveNavigationUrl(cmd.tabId, loadTarget)
+                    wv.loadUrl(loadTarget)
                 } else {
                     wv.reload()
                 }
@@ -3217,30 +3897,61 @@ internal fun buildGoogleAuthUserAgents(defaultUa: String): BrowserUserAgents {
 internal fun isCloudflareVerificationUrl(url: String): Boolean {
     val lower = url.lowercase()
     return lower.contains("://challenges.cloudflare.com") ||
-        lower.contains("/cdn-cgi/") ||
+        lower.contains("/cdn-cgi/challenge-platform/") ||
+        lower.contains("/cdn-cgi/l/chk_") ||
+        lower.contains("/cdn-cgi/bm/") ||
         lower.contains("__cf_chl_")
 }
 
-private const val CF_CHALLENGE_JS_CONDITION =
+internal fun stripCloudflareChallengeQueryParams(url: String): String {
+    val qIdx = url.indexOf('?')
+    if (qIdx == -1) return url
+    val hashIdx = url.indexOf('#', startIndex = qIdx)
+    val base = url.substring(0, qIdx)
+    val query = if (hashIdx >= 0) url.substring(qIdx + 1, hashIdx) else url.substring(qIdx + 1)
+    val fragment = if (hashIdx >= 0) url.substring(hashIdx) else ""
+    val kept = query.split('&').filter { param ->
+        val key = param.substringBefore('=').lowercase(java.util.Locale.ROOT)
+        key.isNotEmpty() && !key.startsWith("__cf_chl_")
+    }
+    return if (kept.isEmpty()) base + fragment else "$base?${kept.joinToString("&")}$fragment"
+}
+
+private const val CF_INTERSTITIAL_JS_CONDITION =
     "(location.hostname === 'challenges.cloudflare.com' || " +
-        "location.pathname.indexOf('/cdn-cgi/') === 0 || " +
+        "location.pathname.indexOf('/cdn-cgi/challenge-platform/') === 0 || " +
+        "location.pathname.indexOf('/cdn-cgi/l/chk_') === 0 || " +
         "location.search.indexOf('__cf_chl_') !== -1 || " +
         "!!window._cf_chl_opt || " +
-        "!!window.turnstile || " +
         "!!document.getElementById('challenge-form') || " +
-        "!!document.getElementById('cf-turnstile') || " +
-        "!!document.getElementById('turnstile-wrapper') || " +
         "!!document.getElementById('challenge-stage') || " +
         "!!document.getElementById('challenge-running') || " +
         "!!document.getElementById('cf-challenge-running') || " +
-        "!!document.querySelector('script[src*=\"/cdn-cgi/\"], script[src*=\"challenges.cloudflare.com\"], iframe[src*=\"challenges.cloudflare.com\"], [name=\"cf-turnstile-response\"], .cf-turnstile, .cf-browser-verification') || " +
-        "(document.title && (document.title.indexOf('Just a moment') !== -1 || document.title.indexOf('Attention Required') !== -1 || document.title.indexOf('One more step') !== -1 || document.title.indexOf('Verify you are human') !== -1 || document.title.indexOf('Checking your browser') !== -1)) || " +
+        "!!document.querySelector('script[src*=\"/cdn-cgi/challenge-platform/\"], [name=\"cf_challenge_response\"], .cf-browser-verification') || " +
+        "(document.title && (document.title.indexOf('Just a moment') !== -1 || document.title.indexOf('Attention Required') !== -1 || document.title.indexOf('One more step') !== -1 || document.title.indexOf('Verify you are human') !== -1 || document.title.indexOf('Checking your browser') !== -1 || document.title.indexOf('Checking if the site connection is secure') !== -1)) || " +
         "(document.body && (document.body.innerText || '').indexOf('Verifying you are human') !== -1))"
+
+private const val CF_WIDGET_JS_CONDITION =
+    "($CF_INTERSTITIAL_JS_CONDITION || " +
+        "!!window.turnstile || " +
+        "!!document.getElementById('cf-turnstile') || " +
+        "!!document.getElementById('turnstile-wrapper') || " +
+        "!!document.querySelector('script[src*=\"challenges.cloudflare.com\"], iframe[src*=\"challenges.cloudflare.com\"], [name=\"cf-turnstile-response\"], .cf-turnstile, [id^=\"cf-chl-widget-\"], [data-sitekey^=\"0x4\"]'))"
 
 internal val CF_DOM_PROBE_JS = """
     (function() {
         try {
-            return $CF_CHALLENGE_JS_CONDITION ? '1' : '0';
+            return $CF_INTERSTITIAL_JS_CONDITION ? '1' : '0';
+        } catch (_) {
+            return '0';
+        }
+    })();
+""".trimIndent()
+
+internal val CF_WIDGET_PROBE_JS = """
+    (function() {
+        try {
+            return $CF_WIDGET_JS_CONDITION ? '1' : '0';
         } catch (_) {
             return '0';
         }
@@ -3250,8 +3961,28 @@ internal val CF_DOM_PROBE_JS = """
 internal val RESTORE_CF_CLEAN_ENV_JS = """
     (function() {
         try {
+            var needsRestore = !!(
+                window.__aaDesktopViewportApplied ||
+                window.__aaDesktopViewportHooked ||
+                window.__aaHiddenGuardHooked ||
+                window.__aaPlayHooked ||
+                window.__aaMediaWatcherHooked ||
+                window.__aaLoginHooked ||
+                window.__aaBgHooked ||
+                window.__aaWebAudioDspInstalled ||
+                window.__aaOrigDocTouched ||
+                window.__aaMediaPollTimer ||
+                window.__aaDesktopMo ||
+                window.__aaLoginMo ||
+                window.__aaDspMo ||
+                document.getElementById('aa-browse-adblock-css') ||
+                document.getElementById('aa-force-ctx')
+            );
+            if (!needsRestore) return;
             window.__aaBgPlay = false;
             window.__aaDesktopMode = false;
+            window.__aaDesktopViewportApplied = false;
+            window.__aaDesktopViewportHooked = false;
             window.__aaHiddenGuardHooked = false;
             window.__aaPlayHooked = false;
             window.__aaMediaWatcherHooked = false;
@@ -3261,6 +3992,10 @@ internal val RESTORE_CF_CLEAN_ENV_JS = """
             if (window.__aaMediaPollTimer) {
                 clearInterval(window.__aaMediaPollTimer);
                 window.__aaMediaPollTimer = null;
+            }
+            if (window.__aaDesktopMo && typeof window.__aaDesktopMo.disconnect === 'function') {
+                window.__aaDesktopMo.disconnect();
+                window.__aaDesktopMo = null;
             }
             if (window.__aaLoginMo && typeof window.__aaLoginMo.disconnect === 'function') {
                 window.__aaLoginMo.disconnect();
@@ -3353,52 +4088,38 @@ private val CHROME_WEB_STORE_HELPER_JS = """
     })();
 """.trimIndent()
 
-private val DESKTOP_MODE_JS = """
+internal val DESKTOP_MODE_JS = """
     (function() {
         try {
-            if ($CF_CHALLENGE_JS_CONDITION) {
+            if ($CF_WIDGET_JS_CONDITION) {
                 return;
             }
-            window.__aaDesktopMode = true;
-            var applyingVp = false;
-            function applyDesktopViewport() {
-                if (!window.__aaDesktopMode || applyingVp || $CF_CHALLENGE_JS_CONDITION) return;
-                applyingVp = true;
-                try {
-                    var head = document.head || document.documentElement;
-                    if (!head) return;
-                    var metas = document.querySelectorAll('meta[name="viewport" i]');
-                    if (metas.length === 0) {
-                        var m = document.createElement('meta');
-                        m.name = 'viewport';
-                        m.content = 'width=1280';
-                        head.appendChild(m);
-                    } else {
-                        for (var i = 0; i < metas.length; i++) {
-                            var cur = metas[i].getAttribute('content') || '';
-                            if (cur.indexOf('width=1280') === -1) {
-                                metas[i].setAttribute('content', 'width=1280');
-                            }
-                        }
-                    }
-                } finally {
-                    setTimeout(function() { applyingVp = false; }, 50);
+            var head = document.head || document.documentElement;
+            if (!head) return;
+            var metas = document.querySelectorAll('meta[name="viewport" i]');
+            var allDesktop = metas.length > 0;
+            for (var k = 0; k < metas.length; k++) {
+                if ((metas[k].getAttribute('content') || '').indexOf('width=1280') === -1) {
+                    allDesktop = false;
+                    break;
                 }
             }
-            applyDesktopViewport();
-            if (!window.__aaDesktopViewportHooked) {
-                window.__aaDesktopViewportHooked = true;
-                document.addEventListener('DOMContentLoaded', applyDesktopViewport, true);
-                var target = document.head || document.documentElement;
-                if (window.MutationObserver && target) {
-                    var mo = new MutationObserver(function() {
-                        if ($CF_CHALLENGE_JS_CONDITION) {
-                            try { mo.disconnect(); } catch (_) {}
-                            return;
-                        }
-                        if (window.__aaDesktopMode && !applyingVp) applyDesktopViewport();
-                    });
-                    mo.observe(target, { childList: true, subtree: false, attributes: true, attributeFilter: ['content'] });
+            if (window.__aaDesktopViewportApplied && allDesktop) {
+                return;
+            }
+            window.__aaDesktopViewportApplied = true;
+            window.__aaDesktopMode = true;
+            if (metas.length === 0) {
+                var m = document.createElement('meta');
+                m.name = 'viewport';
+                m.content = 'width=1280';
+                head.appendChild(m);
+            } else {
+                for (var i = 0; i < metas.length; i++) {
+                    var cur = metas[i].getAttribute('content') || '';
+                    if (cur.indexOf('width=1280') === -1) {
+                        metas[i].setAttribute('content', 'width=1280');
+                    }
                 }
             }
         } catch (_) {}
@@ -3459,7 +4180,7 @@ private fun parseDiscoveredMedia(raw: String?): List<CapturedResource> {
 
 private val FORCE_CONTEXT_MENU_JS = """
     (function() {
-        if ($CF_CHALLENGE_JS_CONDITION) return;
+        if ($CF_INTERSTITIAL_JS_CONDITION) return;
         var s = document.getElementById('aa-force-ctx') || document.createElement('style');
         s.id = 'aa-force-ctx';
         s.textContent = '* { -webkit-user-select: text !important; user-select: text !important; -webkit-touch-callout: default !important; }';
@@ -3469,7 +4190,7 @@ private val FORCE_CONTEXT_MENU_JS = """
         if (!window.__aaForceCtxHooked) {
             window.__aaForceCtxHooked = true;
             document.addEventListener('contextmenu', function(e) {
-                if ($CF_CHALLENGE_JS_CONDITION) return;
+                if ($CF_INTERSTITIAL_JS_CONDITION) return;
                 e.stopPropagation();
             }, true);
         }
@@ -3599,7 +4320,10 @@ private fun buildMuteJs(muted: Boolean): String = """
 internal fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = false): String = """
     (function() {
         var isCfPage = function() {
-            return $CF_CHALLENGE_JS_CONDITION;
+            return $CF_INTERSTITIAL_JS_CONDITION;
+        };
+        var isCfWidgetPresent = function() {
+            return $CF_WIDGET_JS_CONDITION;
         };
         if (isCfPage()) {
             window.__aaBgPlay = false;
@@ -3613,7 +4337,13 @@ internal fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fal
         window.__aaFindMediaElements = window.__aaFindMediaElements || function() {
             var found = [];
             var seenDocs = [];
-            function walkRoot(root) {
+            var nowMs = Date.now();
+            var doShadowScan = !window.__aaShadowScanAt || (nowMs - window.__aaShadowScanAt) > 6000;
+            if (doShadowScan) {
+                window.__aaShadowScanAt = nowMs;
+                window.__aaShadowHosts = [];
+            }
+            function walkRoot(root, scanShadows) {
                 if (!root || seenDocs.indexOf(root) !== -1) return;
                 seenDocs.push(root);
                 try {
@@ -3621,20 +4351,33 @@ internal fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fal
                     for (var i = 0; i < media.length; i++) {
                         if (found.indexOf(media[i]) === -1) found.push(media[i]);
                     }
-                    var all = root.querySelectorAll('*');
-                    for (var j = 0; j < all.length; j++) {
-                        if (all[j].shadowRoot) walkRoot(all[j].shadowRoot);
+                    if (scanShadows) {
+                        var all = root.querySelectorAll('*');
+                        for (var j = 0; j < all.length; j++) {
+                            if (all[j].shadowRoot) {
+                                if (window.__aaShadowHosts.indexOf(all[j]) === -1) {
+                                    window.__aaShadowHosts.push(all[j]);
+                                }
+                                walkRoot(all[j].shadowRoot, true);
+                            }
+                        }
                     }
                     var iframes = root.querySelectorAll('iframe');
                     for (var k = 0; k < iframes.length; k++) {
                         try {
                             var cd = iframes[k].contentDocument;
-                            if (cd) walkRoot(cd);
+                            if (cd) walkRoot(cd, scanShadows);
                         } catch (_) {}
                     }
                 } catch (_) {}
             }
-            walkRoot(document);
+            walkRoot(document, doShadowScan);
+            if (!doShadowScan && window.__aaShadowHosts && window.__aaShadowHosts.length) {
+                for (var s = 0; s < window.__aaShadowHosts.length; s++) {
+                    var sr = window.__aaShadowHosts[s] && window.__aaShadowHosts[s].shadowRoot;
+                    if (sr) walkRoot(sr, false);
+                }
+            }
             if (window.__aaDetachedMedia && window.__aaDetachedMedia.length) {
                 for (var d = 0; d < window.__aaDetachedMedia.length; d++) {
                     var dm = window.__aaDetachedMedia[d];
@@ -3674,6 +4417,86 @@ internal fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fal
                 }
             });
         }
+
+        function ensureDocVisibilityShield() {
+            try {
+                if (!window.__aaBgPlay || !window.__aaInBg || !window.__aaHasBgMedia() || isCfWidgetPresent()) return;
+                if (window.__aaOrigDocTouched) return;
+                window.__aaOrigDocOwnHiddenDesc = Object.getOwnPropertyDescriptor(document, 'hidden') || null;
+                window.__aaOrigDocOwnWkHiddenDesc = Object.getOwnPropertyDescriptor(document, 'webkitHidden') || null;
+                window.__aaOrigDocOwnVisDesc = Object.getOwnPropertyDescriptor(document, 'visibilityState') || null;
+                window.__aaOrigDocOwnWkVisDesc = Object.getOwnPropertyDescriptor(document, 'webkitVisibilityState') || null;
+                window.__aaOrigDocOwnHasFocusDesc = Object.getOwnPropertyDescriptor(document, 'hasFocus') || null;
+                window.__aaOrigDocTouched = true;
+                var origHidden = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
+                var origVis = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState');
+                var origHasFocus = Document.prototype.hasFocus;
+                Object.defineProperty(document, 'hidden', {
+                    configurable: true,
+                    get: function() {
+                        if (window.__aaBgPlay && window.__aaInBg && window.__aaHasBgMedia() && !isCfWidgetPresent()) return false;
+                        return origHidden && origHidden.get ? origHidden.get.call(document) : false;
+                    }
+                });
+                Object.defineProperty(document, 'webkitHidden', {
+                    configurable: true,
+                    get: function() {
+                        if (window.__aaBgPlay && window.__aaInBg && window.__aaHasBgMedia() && !isCfWidgetPresent()) return false;
+                        return origHidden && origHidden.get ? origHidden.get.call(document) : false;
+                    }
+                });
+                Object.defineProperty(document, 'visibilityState', {
+                    configurable: true,
+                    get: function() {
+                        if (window.__aaBgPlay && window.__aaInBg && window.__aaHasBgMedia() && !isCfWidgetPresent()) return 'visible';
+                        return origVis && origVis.get ? origVis.get.call(document) : 'visible';
+                    }
+                });
+                Object.defineProperty(document, 'webkitVisibilityState', {
+                    configurable: true,
+                    get: function() {
+                        if (window.__aaBgPlay && window.__aaInBg && window.__aaHasBgMedia() && !isCfWidgetPresent()) return 'visible';
+                        return origVis && origVis.get ? origVis.get.call(document) : 'visible';
+                    }
+                });
+                document.hasFocus = function() {
+                    if (window.__aaBgPlay && window.__aaInBg && window.__aaHasBgMedia() && !isCfWidgetPresent()) return true;
+                    return origHasFocus ? origHasFocus.call(document) : true;
+                };
+            } catch (_) {}
+        }
+
+        function restoreDocVisibilityShield() {
+            if (!window.__aaOrigDocTouched) return;
+            try {
+                if (window.__aaOrigDocOwnHiddenDesc) Object.defineProperty(document, 'hidden', window.__aaOrigDocOwnHiddenDesc);
+                else delete document.hidden;
+            } catch (_) {}
+            try {
+                if (window.__aaOrigDocOwnWkHiddenDesc) Object.defineProperty(document, 'webkitHidden', window.__aaOrigDocOwnWkHiddenDesc);
+                else delete document.webkitHidden;
+            } catch (_) {}
+            try {
+                if (window.__aaOrigDocOwnVisDesc) Object.defineProperty(document, 'visibilityState', window.__aaOrigDocOwnVisDesc);
+                else delete document.visibilityState;
+            } catch (_) {}
+            try {
+                if (window.__aaOrigDocOwnWkVisDesc) Object.defineProperty(document, 'webkitVisibilityState', window.__aaOrigDocOwnWkVisDesc);
+                else delete document.webkitVisibilityState;
+            } catch (_) {}
+            try {
+                if (window.__aaOrigDocOwnHasFocusDesc) Object.defineProperty(document, 'hasFocus', window.__aaOrigDocOwnHasFocusDesc);
+                else delete document.hasFocus;
+            } catch (_) {}
+            window.__aaOrigDocTouched = false;
+        }
+
+        if (window.__aaBgPlay && window.__aaInBg && window.__aaHasBgMedia() && !isCfWidgetPresent()) {
+            ensureDocVisibilityShield();
+        } else {
+            restoreDocVisibilityShield();
+        }
+
         if (!window.__aaBgHooked) {
             window.__aaBgHooked = true;
             window.__aaLastUserTap = 0;
@@ -3684,60 +4507,17 @@ internal fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fal
                     window.__aaLastUserTap = Date.now();
                 }, true);
             });
-            try {
-                if (!isCfPage()) {
-                    window.__aaOrigDocOwnHiddenDesc = Object.getOwnPropertyDescriptor(document, 'hidden') || null;
-                    window.__aaOrigDocOwnWkHiddenDesc = Object.getOwnPropertyDescriptor(document, 'webkitHidden') || null;
-                    window.__aaOrigDocOwnVisDesc = Object.getOwnPropertyDescriptor(document, 'visibilityState') || null;
-                    window.__aaOrigDocOwnWkVisDesc = Object.getOwnPropertyDescriptor(document, 'webkitVisibilityState') || null;
-                    window.__aaOrigDocOwnHasFocusDesc = Object.getOwnPropertyDescriptor(document, 'hasFocus') || null;
-                    window.__aaOrigDocTouched = true;
-                    var origHidden = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
-                    var origVis = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState');
-                    var origHasFocus = Document.prototype.hasFocus;
-                    Object.defineProperty(document, 'hidden', {
-                        configurable: true,
-                        get: function() {
-                            if (window.__aaBgPlay && window.__aaHasBgMedia() && !isCfPage()) return false;
-                            return origHidden && origHidden.get ? origHidden.get.call(document) : false;
-                        }
-                    });
-                    Object.defineProperty(document, 'webkitHidden', {
-                        configurable: true,
-                        get: function() {
-                            if (window.__aaBgPlay && window.__aaHasBgMedia() && !isCfPage()) return false;
-                            return origHidden && origHidden.get ? origHidden.get.call(document) : false;
-                        }
-                    });
-                    Object.defineProperty(document, 'visibilityState', {
-                        configurable: true,
-                        get: function() {
-                            if (window.__aaBgPlay && window.__aaHasBgMedia() && !isCfPage()) return 'visible';
-                            return origVis && origVis.get ? origVis.get.call(document) : 'visible';
-                        }
-                    });
-                    Object.defineProperty(document, 'webkitVisibilityState', {
-                        configurable: true,
-                        get: function() {
-                            if (window.__aaBgPlay && window.__aaHasBgMedia() && !isCfPage()) return 'visible';
-                            return origVis && origVis.get ? origVis.get.call(document) : 'visible';
-                        }
-                    });
-                    document.hasFocus = function() {
-                        if (window.__aaBgPlay && window.__aaHasBgMedia() && !isCfPage()) return true;
-                        return origHasFocus ? origHasFocus.call(document) : true;
-                    };
-                }
-            } catch (_) {}
 
             ['visibilitychange', 'webkitvisibilitychange', 'pagehide', 'freeze'].forEach(function(ev) {
                 document.addEventListener(ev, function(e) {
-                    if (window.__aaBgPlay && window.__aaHasBgMedia() && !isCfPage()) {
+                    if (window.__aaBgPlay && window.__aaInBg && window.__aaHasBgMedia() && !isCfWidgetPresent()) {
+                        ensureDocVisibilityShield();
                         e.stopImmediatePropagation();
                     }
                 }, true);
                 window.addEventListener(ev, function(e) {
-                    if (window.__aaBgPlay && window.__aaHasBgMedia() && !isCfPage()) {
+                    if (window.__aaBgPlay && window.__aaInBg && window.__aaHasBgMedia() && !isCfWidgetPresent()) {
+                        ensureDocVisibilityShield();
                         e.stopImmediatePropagation();
                     }
                 }, true);
@@ -3745,7 +4525,7 @@ internal fun buildBackgroundPlayJs(enabled: Boolean, inBackground: Boolean = fal
 
             ['blur', 'focusout'].forEach(function(ev) {
                 window.addEventListener(ev, function(e) {
-                    if (window.__aaBgPlay && window.__aaHasBgMedia() && !isCfPage() && (!e || e.target === window || e.target === document)) {
+                    if (window.__aaBgPlay && window.__aaInBg && window.__aaHasBgMedia() && !isCfWidgetPresent() && (!e || e.target === window || e.target === document)) {
                         e.stopImmediatePropagation();
                     }
                 }, true);
@@ -4080,9 +4860,10 @@ internal fun buildAutofillLoginJs(
 private val LOGIN_WATCHER_JS = """
     (function() {
         function isCfPage() {
-            return $CF_CHALLENGE_JS_CONDITION;
+            return $CF_INTERSTITIAL_JS_CONDITION;
         }
-        if (isCfPage()) return;
+        var loginHost = (location.hostname || '').toLowerCase().replace(/^www\./, '');
+        if (isCfPage() || loginHost === 'mail.google.com' || loginHost === 'gmail.com' || loginHost === 'inbox.google.com') return;
         function hasVisibleLoginField() {
             var seenDocs = [];
             function walk(root) {
@@ -4205,10 +4986,10 @@ private val LOGIN_WATCHER_JS = """
             }
         }, true);
 
-        if (window.MutationObserver && document.body) {
+        if (window.MutationObserver && document.body && !($CF_WIDGET_JS_CONDITION)) {
             var obsTimer = null;
             var mo = new MutationObserver(function() {
-                if (isCfPage()) {
+                if (isCfPage() || ($CF_WIDGET_JS_CONDITION)) {
                     try { mo.disconnect(); } catch (_) {}
                     window.__aaLoginMo = null;
                     return;
@@ -4228,7 +5009,7 @@ private val LOGIN_WATCHER_JS = """
 internal val MEDIA_PLAYBACK_WATCHER_JS = """
     (function() {
         function isCfPage() {
-            return $CF_CHALLENGE_JS_CONDITION;
+            return $CF_INTERSTITIAL_JS_CONDITION;
         }
         if (isCfPage()) return;
         window.__aaDetachedMedia = window.__aaDetachedMedia || [];
@@ -4393,7 +5174,7 @@ internal val MEDIA_PLAYBACK_WATCHER_JS = """
                 }
             }, 1200);
         }
-        if (!window.__aaPlayHooked && window.HTMLMediaElement && HTMLMediaElement.prototype) {
+        if (!window.__aaPlayHooked && window.HTMLMediaElement && HTMLMediaElement.prototype && !($CF_WIDGET_JS_CONDITION)) {
             window.__aaPlayHooked = true;
             var origPlay = HTMLMediaElement.prototype.play;
             window.__aaOrigMediaPlay = origPlay;
@@ -4583,7 +5364,23 @@ internal val HIDDEN_LINK_GUARD_JS = """
                 return false;
             }
             function isCfChallengeNow() {
-                return $CF_CHALLENGE_JS_CONDITION;
+                return $CF_WIDGET_JS_CONDITION;
+            }
+            function isTurnstileElement(el) {
+                if (!el || !el.closest) return false;
+                return !!el.closest('.cf-turnstile, #cf-turnstile, #turnstile-wrapper, #challenge-stage, #challenge-form, [id^="cf-chl-widget-"], [data-sitekey^="0x4"]');
+            }
+            function isCloudflareChallengeUrlStr(urlStr) {
+                if (!urlStr) return false;
+                try {
+                    var u = new URL(urlStr, location.href);
+                    var h = u.hostname.toLowerCase();
+                    var p = u.pathname.toLowerCase();
+                    if (h === 'challenges.cloudflare.com' || h.indexOf('.challenges.cloudflare.com') !== -1) return true;
+                    if (p.indexOf('/cdn-cgi/challenge-platform/') === 0 || p.indexOf('/cdn-cgi/l/chk_') === 0) return true;
+                    if ((u.search || '').indexOf('__cf_chl_') !== -1) return true;
+                } catch (_) {}
+                return false;
             }
             if (isCfChallengeNow() || isTrustedAuthHost(location.hostname)) {
                 return;
@@ -4700,7 +5497,7 @@ internal val HIDDEN_LINK_GUARD_JS = """
                 if (isCfChallengeNow()) return;
                 var raw = e && e.target;
                 var el = (raw && raw.nodeType === 1) ? raw : (raw && raw.parentElement ? raw.parentElement : null);
-                if (!el) return;
+                if (!el || isTurnstileElement(el)) return;
 
                 var anchor = el.closest ? el.closest('a[href]') : null;
                 var trap = hasTrapAncestor(el) || (anchor ? hasTrapAncestor(anchor) : false);
@@ -4741,12 +5538,14 @@ internal val HIDDEN_LINK_GUARD_JS = """
                 if (isCfChallengeNow()) return;
                 var raw = e && e.target;
                 var el = (raw && raw.nodeType === 1) ? raw : (raw && raw.parentElement ? raw.parentElement : null);
-                if (!el) return;
+                if (!el || isTurnstileElement(el)) return;
                 var anchor = el.closest ? el.closest('a[href]') : null;
                 var tap = getRecentTap();
 
                 if (anchor) {
+                    if (isTurnstileElement(anchor)) return;
                     var curHref = resolveHttpUrl(anchor.href || anchor.getAttribute('href'));
+                    if (isCloudflareChallengeUrlStr(curHref)) return;
                     if ((hasTrapAncestor(el) || hasTrapAncestor(anchor)) && curHref) {
                         e.preventDefault();
                         e.stopImmediatePropagation();
@@ -4769,6 +5568,9 @@ internal val HIDDEN_LINK_GUARD_JS = """
                 var tap = getRecentTap();
                 var mainUrl = (tap && !tap.isTrap) ? tap.mainUrl : '';
                 var rawStr = (url === undefined || url === null) ? '' : String(url).trim();
+                if (isCloudflareChallengeUrlStr(rawStr)) {
+                    return origOpen.apply(window, arguments);
+                }
 
                 if (!rawStr || rawStr === 'about:blank') {
                     var reported = false;
@@ -4822,8 +5624,11 @@ internal val HIDDEN_LINK_GUARD_JS = """
             var origAnchorClick = HTMLAnchorElement.prototype.click;
             window.__aaOrigAnchorClick = origAnchorClick;
             HTMLAnchorElement.prototype.click = function() {
-                if (isCfChallengeNow()) return origAnchorClick.apply(this, arguments);
+                if (isCfChallengeNow() || isTurnstileElement(this)) return origAnchorClick.apply(this, arguments);
                 var resolved = resolveHttpUrl(this.href || this.getAttribute('href'));
+                if (resolved && isCloudflareChallengeUrlStr(resolved)) {
+                    return origAnchorClick.apply(this, arguments);
+                }
                 if (resolved) {
                     var tap = getRecentTap();
                     var mainUrl = (tap && !tap.isTrap) ? tap.mainUrl : '';
@@ -4849,7 +5654,7 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
     return """
         (function() {
             function isCfPage() {
-                return $CF_CHALLENGE_JS_CONDITION;
+                return $CF_INTERSTITIAL_JS_CONDITION;
             }
             if (isCfPage()) return;
             var cfg = $payloadJson;
@@ -5257,10 +6062,10 @@ internal fun buildWebAudioDspJs(config: AudioEffectConfig): String {
                 }, true);
             });
 
-            if (window.MutationObserver && document.documentElement) {
+            if (window.MutationObserver && document.documentElement && !($CF_WIDGET_JS_CONDITION) && document.querySelector('video, audio')) {
                 var dspTimer = null;
                 var obs = new MutationObserver(function() {
-                    if (isCfPage()) {
+                    if (isCfPage() || ($CF_WIDGET_JS_CONDITION)) {
                         try { obs.disconnect(); } catch (_) {}
                         window.__aaDspMo = null;
                         return;

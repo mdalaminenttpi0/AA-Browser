@@ -125,6 +125,7 @@ import com.example.browser.BackupCategory
 import com.example.browser.BackupFileFormat
 import com.example.browser.BrowserBackupEngine
 import com.example.browser.BrowserDestination
+import com.example.browser.BrowserTab
 import com.example.browser.BrowserViewModel
 import com.example.browser.BrowserWebViewHost
 import com.example.browser.DohTunnelProxy
@@ -227,7 +228,7 @@ fun AABrowseApp(
     val canReopenClosedTab by viewModel.canReopenClosedTab.collectAsStateWithLifecycle()
 
     val activeTab = remember(tabs, activeTabId) {
-        tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
+        tabs.firstOrNull { it.id == activeTabId } ?: tabs.firstOrNull() ?: BrowserTab()
     }
 
     var dismissedAutofillUrl by remember(activeTab.id, activeTab.url) { mutableStateOf(false) }
@@ -443,10 +444,14 @@ fun AABrowseApp(
                 }
                 Lifecycle.Event.ON_START,
                 Lifecycle.Event.ON_RESUME -> {
+                    val activeId = latestActiveTab.id
                     webViewPool.onAppForegrounded(
-                        activeTabId = latestActiveTab.id,
+                        activeTabId = activeId,
                         backgroundPlay = latestSettings.backgroundPlayEnabled
                     )
+                    if (webViewPool.consumePendingForegroundRestore(activeId)) {
+                        viewModel.recoverFromRendererKill(activeId)
+                    }
                     viewModel.refreshAudioEffects()
                 }
                 else -> Unit
@@ -1287,6 +1292,9 @@ fun AABrowseApp(
                                                 },
                                                 onRenderProcessCrashed = { crashedTabId ->
                                                     viewModel.recoverFromRendererCrash(crashedTabId)
+                                                },
+                                                onRenderProcessAutoRecovered = { recoveredTabId ->
+                                                    viewModel.recoverFromRendererKill(recoveredTabId)
                                                 },
                                                 onPageLoadError = viewModel::onPageLoadError,
                                                 onReloadLoopDetected = viewModel::onReloadLoopStopped,
@@ -2498,20 +2506,24 @@ private fun pinShortcutToHomescreen(
     url: String,
     onMessage: (String) -> Unit
 ) {
-    if (!ShortcutManagerCompat.isRequestPinShortcutSupported(context)) {
-        onMessage("Your home screen launcher does not support pinned shortcuts")
-        return
+    runCatching {
+        if (!ShortcutManagerCompat.isRequestPinShortcutSupported(context)) {
+            onMessage("Your home screen launcher does not support pinned shortcuts")
+            return
+        }
+        val shortcut = ShortcutInfoCompat.Builder(context, "aa_pin_${url.hashCode()}")
+            .setShortLabel(title.take(24))
+            .setLongLabel(title.take(48))
+            .setIcon(IconCompat.createWithResource(context, R.mipmap.ic_launcher))
+            .setIntent(
+                Intent(Intent.ACTION_VIEW, Uri.parse(url), context, MainActivity::class.java)
+            )
+            .build()
+        ShortcutManagerCompat.requestPinShortcut(context, shortcut, null)
+        onMessage("Shortcut requested for \"$title\"")
+    }.onFailure {
+        onMessage("Unable to pin shortcut for this page")
     }
-    val shortcut = ShortcutInfoCompat.Builder(context, "aa_pin_${url.hashCode()}")
-        .setShortLabel(title.take(24))
-        .setLongLabel(title.take(48))
-        .setIcon(IconCompat.createWithResource(context, R.mipmap.ic_launcher))
-        .setIntent(
-            Intent(Intent.ACTION_VIEW, Uri.parse(url), context, MainActivity::class.java)
-        )
-        .build()
-    ShortcutManagerCompat.requestPinShortcut(context, shortcut, null)
-    onMessage("Shortcut requested for \"$title\"")
 }
 
 private fun openUrlInExternalBrowser(
@@ -2553,12 +2565,12 @@ private fun openUrlInNativeApp(
     onMessage: (String) -> Unit
 ) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        val nonBrowserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-            addFlags(Intent.FLAG_ACTIVITY_REQUIRE_NON_BROWSER)
-        }
-        try {
+        runCatching {
+            val nonBrowserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_REQUIRE_NON_BROWSER)
+            }
             context.startActivity(nonBrowserIntent)
-        } catch (_: ActivityNotFoundException) {
+        }.onFailure {
             onMessage("No installed native app handles this link")
         }
     } else {

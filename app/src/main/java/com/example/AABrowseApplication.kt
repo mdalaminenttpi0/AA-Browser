@@ -45,6 +45,7 @@ class AABrowseApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        sanitizeCorruptWebViewSeeds()
         appScope.launch {
             preferencesRepository.migrateLegacyAudioClarityDefaultsIfNeeded()
             preferencesRepository.settingsFlow
@@ -116,7 +117,106 @@ class AABrowseApplication : Application() {
         }
     }
 
+    private fun sanitizeCorruptWebViewSeeds() {
+        runCatching {
+            val dataDirPath = applicationInfo?.dataDir ?: filesDir?.parentFile?.absolutePath ?: return
+            val dataDir = java.io.File(dataDirPath)
+            val candidates = linkedSetOf<java.io.File>()
+            candidates += java.io.File(dataDir, "app_webview")
+            dataDir.listFiles()?.forEach { child ->
+                if (child.isDirectory && child.name.startsWith("app_webview")) {
+                    candidates += child
+                }
+            }
+            candidates.forEach { webViewDir ->
+                sanitizeCorruptVariationsSeeds(webViewDir)
+            }
+        }
+    }
+
     companion object {
+        private const val MAX_VARIATIONS_SEED_BYTES = 2 * 1024 * 1024L
+
+        internal fun sanitizeCorruptVariationsSeeds(webViewDir: java.io.File) {
+            if (!webViewDir.isDirectory) return
+            val seedFile = java.io.File(webViewDir, "variations_seed")
+            val newSeedFile = java.io.File(webViewDir, "variations_seed_new")
+            val stampFile = java.io.File(webViewDir, "variations_seed_stamp")
+
+            var removedPrimarySeed = false
+            if (seedFile.isFile && !isSeedFileValid(seedFile)) {
+                runCatching { seedFile.delete() }
+                removedPrimarySeed = true
+            }
+            if (newSeedFile.isFile && !isSeedFileValid(newSeedFile)) {
+                runCatching { newSeedFile.delete() }
+            }
+            if (stampFile.isFile && (removedPrimarySeed || !seedFile.isFile || stampFile.length() == 0L)) {
+                runCatching { stampFile.delete() }
+            }
+        }
+
+        private fun isSeedFileValid(file: java.io.File): Boolean {
+            val len = runCatching { file.length() }.getOrDefault(0L)
+            if (len <= 0L || len > MAX_VARIATIONS_SEED_BYTES) return false
+            val bytes = runCatching { file.readBytes() }.getOrNull() ?: return false
+            return hasValidVariationsSeedSignature(bytes)
+        }
+
+        /**
+         * Minimal protobuf wire-format validation for Chromium AwVariationsSeed:
+         * field 1 (`signature`, wire type 2) must be present and non-empty, and all
+         * top-level field framing must be well-formed.
+         */
+        internal fun hasValidVariationsSeedSignature(bytes: ByteArray): Boolean {
+            if (bytes.isEmpty()) return false
+            var pos = 0
+            var hasNonEmptySignature = false
+
+            fun readVarint(): Long? {
+                var result = 0L
+                var shift = 0
+                while (pos < bytes.size && shift < 64) {
+                    val b = bytes[pos++].toInt() and 0xFF
+                    result = result or ((b and 0x7F).toLong() shl shift)
+                    if ((b and 0x80) == 0) return result
+                    shift += 7
+                }
+                return null
+            }
+
+            while (pos < bytes.size) {
+                val tag = readVarint() ?: return false
+                val fieldNumber = (tag ushr 3).toInt()
+                val wireType = (tag and 0x07L).toInt()
+                if (fieldNumber <= 0) return false
+                when (wireType) {
+                    0 -> {
+                        if (readVarint() == null) return false
+                    }
+                    1 -> {
+                        if (pos + 8 > bytes.size) return false
+                        pos += 8
+                    }
+                    2 -> {
+                        val lengthLong = readVarint() ?: return false
+                        if (lengthLong < 0L || lengthLong > (bytes.size - pos).toLong()) return false
+                        val length = lengthLong.toInt()
+                        if (fieldNumber == 1 && length > 0) {
+                            hasNonEmptySignature = true
+                        }
+                        pos += length
+                    }
+                    5 -> {
+                        if (pos + 4 > bytes.size) return false
+                        pos += 4
+                    }
+                    else -> return false
+                }
+            }
+            return hasNonEmptySignature
+        }
+
         @Suppress("DEPRECATION")
         internal fun trimKeepCountForLevel(level: Int): Int? {
             return when {

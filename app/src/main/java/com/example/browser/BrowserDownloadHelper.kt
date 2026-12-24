@@ -279,15 +279,15 @@ object BrowserDownloadHelper {
     ): Pair<String, String?> {
         val cleanName = sanitizeFileName(requestedNewName, fallback = item.fileName)
         val parsed = item.localUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
-        val existingFile = if (parsed?.scheme == "file" && !parsed.path.isNullOrBlank()) {
-            File(parsed.path!!)
-        } else null
+        val filePath = parsed?.takeIf { it.scheme == "file" }?.path?.takeIf { it.isNotBlank() }
+        val existingFile = filePath?.let { File(it) }
+        val parentDir = existingFile?.parentFile
 
-        if (existingFile != null && existingFile.parentFile != null) {
+        if (existingFile != null && parentDir != null) {
             if (existingFile.name == cleanName) {
                 return cleanName to item.localUri
             }
-            val destFile = uniqueFileForName(existingFile.parentFile!!, cleanName)
+            val destFile = uniqueFileForName(parentDir, cleanName)
             if (existingFile.exists()) {
                 val moved = existingFile.renameTo(destFile) || runCatching {
                     existingFile.copyTo(destFile, overwrite = true)
@@ -306,8 +306,9 @@ object BrowserDownloadHelper {
     fun deleteDownloadFiles(context: Context, item: DownloadEntity) {
         removeSystemDownload(context, item.systemDownloadId)
         val parsed = item.localUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
-        if (parsed?.scheme == "file" && !parsed.path.isNullOrBlank()) {
-            runCatching { File(parsed.path!!).delete() }
+        val filePath = parsed?.takeIf { it.scheme == "file" }?.path?.takeIf { it.isNotBlank() }
+        if (filePath != null) {
+            runCatching { File(filePath).delete() }
         }
     }
 
@@ -347,8 +348,9 @@ object BrowserDownloadHelper {
 
     private fun resolveShareableUri(context: Context, item: DownloadEntity): Uri? {
         val parsed = item.localUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
-        if (parsed?.scheme == "file" && !parsed.path.isNullOrBlank()) {
-            val file = File(parsed.path!!)
+        val filePath = parsed?.takeIf { it.scheme == "file" }?.path?.takeIf { it.isNotBlank() }
+        if (filePath != null) {
+            val file = File(filePath)
             if (file.exists()) {
                 return runCatching {
                     FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)

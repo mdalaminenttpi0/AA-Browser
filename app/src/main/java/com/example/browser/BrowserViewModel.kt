@@ -407,7 +407,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun currentTab(): BrowserTab {
         val list = _tabs.value
-        return list.firstOrNull { it.id == _activeTabId.value } ?: list.first()
+        return list.firstOrNull { it.id == _activeTabId.value }
+            ?: list.firstOrNull()
+            ?: BrowserTab(isDesktopMode = settings.value.desktopModeDefault)
     }
 
     fun navigateTo(destination: BrowserDestination) {
@@ -736,8 +738,18 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 clearAutoDohAttemptsForTab(tab.id)
                 _webViewCommands.tryEmit(WebViewCommand.DestroyTab(tab.id))
                 val remaining = currentList.filterNot { it.id == tab.id }
-                _tabs.value = remaining
-                _activeTabId.value = if (remaining.any { it.id == parentId }) parentId else remaining.last().id
+                if (remaining.isEmpty()) {
+                    val freshHome = BrowserTab(isDesktopMode = settings.value.desktopModeDefault)
+                    _tabs.value = listOf(freshHome)
+                    _activeTabId.value = freshHome.id
+                } else {
+                    _tabs.value = remaining
+                    _activeTabId.value = if (remaining.any { it.id == parentId }) {
+                        parentId
+                    } else {
+                        remaining.last().id
+                    }
+                }
                 persistTabs()
             }
             BackNavigationAction.GO_HOME -> {
@@ -869,8 +881,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             hasActiveInternetConnection() &&
             autoDohFallbackAttempted.add(attemptKey)
 
-        if (canAutoRetry && failingHost != null) {
-            DohHttpTransport.enableFallbackForHost(failingHost)
+        if (canAutoRetry) {
+            val hostToRetry = failingHost
+            DohHttpTransport.enableFallbackForHost(hostToRetry)
             val currentSettings = settings.value
             val effectiveProvider = if (currentSettings.dnsProvider == DnsProvider.SYSTEM) {
                 DnsProvider.CLOUDFLARE
@@ -1333,8 +1346,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             _snackbarMessages.tryEmit("Open a website first to import cookies for its domain")
             return
         }
-        val cm = CookieManager.getInstance()
-        cm.setAcceptCookie(true)
         val lines = rawCookieHeader.split(';', '\n')
             .map { it.trim() }
             .filter { it.contains('=') && !it.startsWith("#") }
@@ -1342,12 +1353,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             _snackbarMessages.tryEmit("No valid name=value cookies found")
             return
         }
-        lines.forEach { cookie ->
-            cm.setCookie(tab.url, cookie)
+        runCatching {
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+            lines.forEach { cookie ->
+                cm.setCookie(tab.url, cookie)
+            }
+            cm.flush()
+        }.onSuccess {
+            _webViewCommands.tryEmit(WebViewCommand.Reload(tab.id))
+            _snackbarMessages.tryEmit("Imported ${lines.size} cookie(s) for ${tab.displayHost}")
+        }.onFailure {
+            _snackbarMessages.tryEmit("Unable to import cookies right now")
         }
-        cm.flush()
-        _webViewCommands.tryEmit(WebViewCommand.Reload(tab.id))
-        _snackbarMessages.tryEmit("Imported ${lines.size} cookie(s) for ${tab.displayHost}")
     }
 
     // Userscripts, Passwords, Custom Ad Rules, Site Settings
@@ -2576,6 +2594,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun recoverFromRendererCrash(tabId: String) {
         updateTab(tabId) {
             it.copy(isLoading = false, progress = 0, webError = null, hasRenderCrash = true)
+        }
+    }
+
+    fun recoverFromRendererKill(tabId: String) {
+        val isActive = _activeTabId.value == tabId
+        updateTab(tabId) {
+            val bumpProgress = if (it.progress == 15) 16 else 15
+            it.copy(
+                isLoading = isActive && !it.isHome,
+                progress = if (isActive && !it.isHome) bumpProgress else 0,
+                webError = null,
+                hasRenderCrash = false
+            )
         }
     }
 

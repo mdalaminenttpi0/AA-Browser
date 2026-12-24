@@ -135,7 +135,9 @@ class AdBlockEngine {
         }
         val normalizedPageHost = pageHost?.lowercase(Locale.ROOT)?.removePrefix("www.")
         if (WebSecurityPolicy.isGoogleAuthAssetHost(reqHost) ||
-            WebSecurityPolicy.isGoogleAuthHost(normalizedPageHost)
+            WebSecurityPolicy.isGoogleAuthHost(normalizedPageHost) ||
+            WebSecurityPolicy.isGoogleMailHost(normalizedPageHost) ||
+            WebSecurityPolicy.isGoogleMailHost(reqHost)
         ) {
             return null
         }
@@ -249,16 +251,15 @@ class AdBlockEngine {
         return """
             (function() {
                 if (location.hostname === 'challenges.cloudflare.com' ||
-                    location.pathname.indexOf('/cdn-cgi/') === 0 ||
+                    location.pathname.indexOf('/cdn-cgi/challenge-platform/') === 0 ||
+                    location.pathname.indexOf('/cdn-cgi/l/chk_') === 0 ||
                     location.search.indexOf('__cf_chl_') !== -1 ||
                     !!window._cf_chl_opt ||
                     !!document.getElementById('challenge-form') ||
-                    !!document.getElementById('cf-turnstile') ||
                     !!document.getElementById('challenge-stage') ||
                     !!document.getElementById('challenge-running') ||
                     !!document.getElementById('cf-challenge-running') ||
-                    !!document.getElementById('turnstile-wrapper') ||
-                    !!document.querySelector('script[src*="/cdn-cgi/"], script[src*="challenges.cloudflare.com"], iframe[src*="challenges.cloudflare.com"], [name="cf-turnstile-response"], [name="cf_challenge_response"], .cf-turnstile, .cf-browser-verification')) {
+                    !!document.querySelector('script[src*="/cdn-cgi/challenge-platform/"], [name="cf_challenge_response"], .cf-browser-verification')) {
                     return;
                 }
                 var existing = document.getElementById('aa-browse-adblock-css');

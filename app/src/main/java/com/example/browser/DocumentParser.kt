@@ -240,8 +240,9 @@ object DocumentParser {
     }
 
     private fun openInputStream(context: Context, uri: Uri): InputStream {
-        if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
-            return File(uri.path!!).inputStream()
+        val filePath = uri.takeIf { it.scheme == "file" }?.path?.takeIf { it.isNotBlank() }
+        if (filePath != null) {
+            return File(filePath).inputStream()
         }
         return context.contentResolver.openInputStream(uri)
             ?: error("Unable to open document stream")
@@ -253,8 +254,9 @@ object DocumentParser {
         cacheDir: File,
         displayName: String
     ): File {
-        if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
-            val f = File(uri.path!!)
+        val filePath = uri.takeIf { it.scheme == "file" }?.path?.takeIf { it.isNotBlank() }
+        if (filePath != null) {
+            val f = File(filePath)
             if (f.exists() && f.canRead()) return f
         }
         val safe = BrowserDownloadHelper.sanitizeFileName(displayName, "document.pdf")

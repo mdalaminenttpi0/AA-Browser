@@ -364,80 +364,82 @@ fun PasswordManagerScreen(
         }
     }
 
-    if (showDialog && editing != null) {
-        var host by remember(editing) { mutableStateOf(editing!!.host) }
-        var user by remember(editing) { mutableStateOf(editing!!.username) }
-        var pass by remember(editing) { mutableStateOf(editing!!.password) }
-        var showPasswordInDialog by remember(editing) { mutableStateOf(false) }
+    if (showDialog) {
+        editing?.let { editingItem ->
+            var host by remember(editingItem) { mutableStateOf(editingItem.host) }
+            var user by remember(editingItem) { mutableStateOf(editingItem.username) }
+            var pass by remember(editingItem) { mutableStateOf(editingItem.password) }
+            var showPasswordInDialog by remember(editingItem) { mutableStateOf(false) }
 
-        AlertDialog(
-            onDismissRequest = { showDialog = false },
-            title = { Text(if (editing!!.id == 0L) "Add Login" else "Edit Login") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = host,
-                        onValueChange = { host = it },
-                        singleLine = true,
-                        label = { Text("Website host") },
-                        placeholder = { Text("github.com") },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("cred_host_input")
-                    )
-                    OutlinedTextField(
-                        value = user,
-                        onValueChange = { user = it },
-                        singleLine = true,
-                        label = { Text("Username / Email") },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("cred_user_input")
-                    )
-                    OutlinedTextField(
-                        value = pass,
-                        onValueChange = { pass = it },
-                        singleLine = true,
-                        visualTransformation = if (showPasswordInDialog) VisualTransformation.None else PasswordVisualTransformation(),
-                        trailingIcon = {
-                            IconButton(onClick = { showPasswordInDialog = !showPasswordInDialog }) {
-                                Icon(
-                                    imageVector = if (showPasswordInDialog) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                    contentDescription = "Toggle password visibility"
+            AlertDialog(
+                onDismissRequest = { showDialog = false },
+                title = { Text(if (editingItem.id == 0L) "Add Login" else "Edit Login") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = host,
+                            onValueChange = { host = it },
+                            singleLine = true,
+                            label = { Text("Website host") },
+                            placeholder = { Text("github.com") },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("cred_host_input")
+                        )
+                        OutlinedTextField(
+                            value = user,
+                            onValueChange = { user = it },
+                            singleLine = true,
+                            label = { Text("Username / Email") },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("cred_user_input")
+                        )
+                        OutlinedTextField(
+                            value = pass,
+                            onValueChange = { pass = it },
+                            singleLine = true,
+                            visualTransformation = if (showPasswordInDialog) VisualTransformation.None else PasswordVisualTransformation(),
+                            trailingIcon = {
+                                IconButton(onClick = { showPasswordInDialog = !showPasswordInDialog }) {
+                                    Icon(
+                                        imageVector = if (showPasswordInDialog) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                        contentDescription = "Toggle password visibility"
+                                    )
+                                }
+                            },
+                            label = { Text("Password") },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("cred_pass_input")
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            if (user.isNotBlank() && pass.isNotBlank()) {
+                                onSaveCredential(
+                                    editingItem.copy(
+                                        host = host.trim().lowercase().removePrefix("www."),
+                                        username = user.trim(),
+                                        password = pass,
+                                        updatedAt = System.currentTimeMillis()
+                                    )
                                 )
+                                showDialog = false
+                                onMessage(if (editingItem.id == 0L) "Login saved" else "Login updated")
                             }
                         },
-                        label = { Text("Password") },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("cred_pass_input")
-                    )
+                        enabled = user.isNotBlank() && pass.isNotBlank(),
+                        modifier = Modifier.testTag("cred_save_button")
+                    ) { Text("Save") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showDialog = false }) { Text("Cancel") }
                 }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        if (user.isNotBlank() && pass.isNotBlank()) {
-                            onSaveCredential(
-                                editing!!.copy(
-                                    host = host.trim().lowercase().removePrefix("www."),
-                                    username = user.trim(),
-                                    password = pass,
-                                    updatedAt = System.currentTimeMillis()
-                                )
-                            )
-                            showDialog = false
-                            onMessage(if (editing!!.id == 0L) "Login saved" else "Login updated")
-                        }
-                    },
-                    enabled = user.isNotBlank() && pass.isNotBlank(),
-                    modifier = Modifier.testTag("cred_save_button")
-                ) { Text("Save") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showDialog = false }) { Text("Cancel") }
-            }
-        )
+            )
+        }
     }
 
     deleteTarget?.let { target ->
@@ -618,59 +620,61 @@ fun UserscriptsScreen(
         }
     }
 
-    if (showDialog && editing != null) {
-        var name by remember(editing) { mutableStateOf(editing!!.name) }
-        var pattern by remember(editing) { mutableStateOf(editing!!.urlPattern) }
-        var code by remember(editing) { mutableStateOf(editing!!.scriptCode) }
-        AlertDialog(
-            onDismissRequest = { showDialog = false },
-            title = { Text(if (editing!!.id == 0L) "New Userscript" else "Edit Userscript") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = name,
-                        onValueChange = { name = it },
-                        singleLine = true,
-                        label = { Text("Script name") },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = pattern,
-                        onValueChange = { pattern = it },
-                        singleLine = true,
-                        label = { Text("URL pattern (* wildcard)") },
-                        placeholder = { Text("*example.com*") },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = code,
-                        onValueChange = { code = it },
-                        minLines = 4,
-                        maxLines = 8,
-                        label = { Text("JavaScript code") },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        if (name.isNotBlank() && code.isNotBlank()) {
-                            onSaveUserscript(
-                                editing!!.copy(
-                                    name = name.trim(),
-                                    urlPattern = pattern.trim().ifBlank { "*" },
-                                    scriptCode = code
-                                )
-                            )
-                            showDialog = false
-                        }
+    if (showDialog) {
+        editing?.let { editingItem ->
+            var name by remember(editingItem) { mutableStateOf(editingItem.name) }
+            var pattern by remember(editingItem) { mutableStateOf(editingItem.urlPattern) }
+            var code by remember(editingItem) { mutableStateOf(editingItem.scriptCode) }
+            AlertDialog(
+                onDismissRequest = { showDialog = false },
+                title = { Text(if (editingItem.id == 0L) "New Userscript" else "Edit Userscript") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = name,
+                            onValueChange = { name = it },
+                            singleLine = true,
+                            label = { Text("Script name") },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = pattern,
+                            onValueChange = { pattern = it },
+                            singleLine = true,
+                            label = { Text("URL pattern (* wildcard)") },
+                            placeholder = { Text("*example.com*") },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = code,
+                            onValueChange = { code = it },
+                            minLines = 4,
+                            maxLines = 8,
+                            label = { Text("JavaScript code") },
+                            modifier = Modifier.fillMaxWidth()
+                        )
                     }
-                ) { Text("Save") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showDialog = false }) { Text("Cancel") }
-            }
-        )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            if (name.isNotBlank() && code.isNotBlank()) {
+                                onSaveUserscript(
+                                    editingItem.copy(
+                                        name = name.trim(),
+                                        urlPattern = pattern.trim().ifBlank { "*" },
+                                        scriptCode = code
+                                    )
+                                )
+                                showDialog = false
+                            }
+                        }
+                    ) { Text("Save") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showDialog = false }) { Text("Cancel") }
+                }
+            )
+        }
     }
 }

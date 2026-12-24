@@ -705,7 +705,10 @@ class BrowserLogicTest {
 
         assertTrue(com.example.browser.isCloudflareVerificationUrl("https://challenges.cloudflare.com/turnstile/v0/api.js"))
         assertTrue(com.example.browser.isCloudflareVerificationUrl("https://example.org/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"))
+        assertTrue(com.example.browser.isCloudflareVerificationUrl("https://example.org/cdn-cgi/l/chk_captcha"))
         assertTrue(com.example.browser.isCloudflareVerificationUrl("https://mlwbd.study/?__cf_chl_rt_tk=abc123"))
+        assertFalse(com.example.browser.isCloudflareVerificationUrl("https://trickbd.com/cdn-cgi/scripts/5c5dd728/cloudflare-static/email-decode.min.js"))
+        assertFalse(com.example.browser.isCloudflareVerificationUrl("https://example.org/cdn-cgi/rum"))
         assertFalse(com.example.browser.isCloudflareVerificationUrl("https://example.org/article"))
 
         val engine = AdBlockEngine()
@@ -2530,12 +2533,18 @@ class BrowserLogicTest {
 
         val adBlockCssJs = AdBlockEngine().buildCosmeticFilterScript(emptyList())
         assertTrue(adBlockCssJs.contains("challenges.cloudflare.com"))
-        assertTrue(adBlockCssJs.contains(".cf-turnstile"))
-        assertTrue(adBlockCssJs.contains("turnstile-wrapper"))
+        assertTrue(adBlockCssJs.contains("/cdn-cgi/challenge-platform/"))
+        assertTrue(adBlockCssJs.contains("challenge-form"))
+        // Generic /cdn-cgi/ scripts (like email-decode.min.js) and normal pages with embedded Turnstile must not disable AdBlock CSS
+        assertFalse(adBlockCssJs.contains("script[src*=\"/cdn-cgi/\"]"))
+        assertFalse(adBlockCssJs.contains("turnstile-wrapper"))
 
         assertTrue(com.example.browser.CF_DOM_PROBE_JS.contains("challenges.cloudflare.com"))
-        assertTrue(com.example.browser.CF_DOM_PROBE_JS.contains("window.turnstile"))
+        assertTrue(com.example.browser.CF_DOM_PROBE_JS.contains("/cdn-cgi/challenge-platform/"))
         assertTrue(com.example.browser.CF_DOM_PROBE_JS.contains("Verifying you are human"))
+        // Embedded Turnstile on a normal site must NOT abort all page features via CF_DOM_PROBE_JS
+        assertFalse(com.example.browser.CF_DOM_PROBE_JS.contains("window.turnstile"))
+        assertFalse(com.example.browser.CF_DOM_PROBE_JS.contains("script[src*=\"/cdn-cgi/\"]"))
 
         assertTrue(com.example.browser.RESTORE_CF_CLEAN_ENV_JS.contains("__aaOrigWinOpen"))
         assertTrue(com.example.browser.RESTORE_CF_CLEAN_ENV_JS.contains("__aaOrigAnchorClick"))
@@ -2552,13 +2561,409 @@ class BrowserLogicTest {
 
         assertTrue(com.example.browser.HIDDEN_LINK_GUARD_JS.contains("__aaOrigWinOpen"))
         assertTrue(com.example.browser.HIDDEN_LINK_GUARD_JS.contains("__aaOrigAnchorClick"))
+        assertTrue(com.example.browser.HIDDEN_LINK_GUARD_JS.contains("isTurnstileElement"))
+        assertTrue(com.example.browser.HIDDEN_LINK_GUARD_JS.contains("isCloudflareChallengeUrlStr"))
         assertTrue(com.example.browser.HIDDEN_LINK_GUARD_JS.contains(".cf-turnstile"))
         assertTrue(com.example.browser.HIDDEN_LINK_GUARD_JS.contains("#turnstile-wrapper"))
 
         val bgJs = com.example.browser.buildBackgroundPlayJs(enabled = true, inBackground = false)
         assertTrue(bgJs.contains("isCfPage()"))
+        assertTrue(bgJs.contains("isCfWidgetPresent()"))
+        assertTrue(bgJs.contains("window.turnstile"))
         assertTrue(bgJs.contains("__aaOrigDocTouched"))
         assertTrue(bgJs.contains("__aaOrigMediaPause"))
     }
+
+    @Test
+    fun resolvePopupDisposition_routesGmailSignInOtherPopupsAndHiddenLinksSafely() {
+        val cleanGmailTap = com.example.browser.TapTargetSnapshot(
+            mainUrl = "https://workspace.google.com/intl/en-US/gmail/",
+            isTrap = false,
+            capturedAtMs = 1_000L
+        )
+        assertEquals(
+            com.example.browser.PopupDisposition.TRUSTED_AUTH_OVERLAY,
+            com.example.browser.resolvePopupDisposition(
+                popupUrl = "https://accounts.google.com/v3/signin/identifier?continue=https://mail.google.com/",
+                recentTap = cleanGmailTap
+            )
+        )
+        assertEquals(
+            com.example.browser.PopupDisposition.TRUSTED_AUTH_OVERLAY,
+            com.example.browser.resolvePopupDisposition(
+                popupUrl = "https://accounts.google.com/o/oauth2/v2/auth",
+                recentTap = null
+            )
+        )
+
+        val trapTap = com.example.browser.TapTargetSnapshot(
+            mainUrl = "https://example.com/watch",
+            isTrap = true,
+            capturedAtMs = 1_000L
+        )
+        assertEquals(
+            com.example.browser.PopupDisposition.PROMPT_HIDDEN_LINK,
+            com.example.browser.resolvePopupDisposition(
+                popupUrl = "https://accounts.google.com/o/oauth2/v2/auth",
+                recentTap = trapTap
+            )
+        )
+
+        assertEquals(
+            com.example.browser.PopupDisposition.OPEN_NEW_TAB,
+            com.example.browser.resolvePopupDisposition(
+                popupUrl = "https://mail.google.com/mail/u/0/#inbox",
+                recentTap = cleanGmailTap
+            )
+        )
+        assertEquals(
+            com.example.browser.PopupDisposition.OPEN_NEW_TAB,
+            com.example.browser.resolvePopupDisposition(
+                popupUrl = "https://workspace.google.com/gmail/",
+                recentTap = null
+            )
+        )
+        assertEquals(
+            com.example.browser.PopupDisposition.OPEN_NEW_TAB,
+            com.example.browser.resolvePopupDisposition(
+                popupUrl = "https://example.com/article?ref=share",
+                recentTap = com.example.browser.TapTargetSnapshot(
+                    mainUrl = "https://example.com/article",
+                    isTrap = false,
+                    capturedAtMs = 1_000L
+                )
+            )
+        )
+        assertEquals(
+            com.example.browser.PopupDisposition.PROMPT_HIDDEN_LINK,
+            com.example.browser.resolvePopupDisposition(
+                popupUrl = "https://promo.unknown-ad.example/offer",
+                recentTap = com.example.browser.TapTargetSnapshot(
+                    mainUrl = "https://example.com/article",
+                    isTrap = false,
+                    capturedAtMs = 1_000L
+                )
+            )
+        )
+        assertEquals(
+            com.example.browser.PopupDisposition.IGNORE,
+            com.example.browser.resolvePopupDisposition(popupUrl = "about:blank", recentTap = null)
+        )
+        assertEquals(
+            com.example.browser.PopupDisposition.IGNORE,
+            com.example.browser.resolvePopupDisposition(popupUrl = "mailto:support@example.com", recentTap = null)
+        )
+        assertFalse(
+            com.example.browser.WebSecurityPolicy.shouldBlockSchemeNavigation(
+                targetUrl = "https://accounts.google.com/v3/signin/identifier",
+                currentPageUrl = "https://mail.google.com/",
+                isAppInitiatedLoad = false
+            )
+        )
+    }
+
+    @Test
+    fun cloudflareMobileFallback_triggersCompatDropsDesktopUaAndStopsInfiniteReloads() {
+        val pool = com.example.browser.WebViewPool()
+        val t0 = 500_000L
+
+        pool.markCloudflareChallengeActive("cf_desk", "https://protected.example/", nowMs = t0)
+        assertFalse(pool.isCloudflareMobileFallbackActive("cf_desk", "https://protected.example/", nowMs = t0))
+
+        // First 3 CF challenge retries stay ALLOW; 4th triggers ENABLE_COMPAT_BYPASS & mobile fallback
+        assertEquals(
+            com.example.browser.ReloadLoopAction.ALLOW,
+            pool.recordNavigationAndCheckLoop("cf_desk", "https://protected.example/?__cf_chl_tk=1", nowMs = t0 + 1_000L)
+        )
+        assertEquals(
+            com.example.browser.ReloadLoopAction.ALLOW,
+            pool.recordNavigationAndCheckLoop("cf_desk", "https://protected.example/?__cf_chl_tk=2", nowMs = t0 + 2_500L)
+        )
+        assertEquals(
+            com.example.browser.ReloadLoopAction.ALLOW,
+            pool.recordNavigationAndCheckLoop("cf_desk", "https://protected.example/?__cf_chl_tk=3", nowMs = t0 + 4_000L)
+        )
+        assertEquals(
+            com.example.browser.ReloadLoopAction.ENABLE_COMPAT_BYPASS,
+            pool.recordNavigationAndCheckLoop("cf_desk", "https://protected.example/?__cf_chl_tk=4", nowMs = t0 + 5_500L)
+        )
+        assertTrue(pool.isCloudflareMobileFallbackActive("cf_desk", "https://protected.example/", nowMs = t0 + 5_600L))
+        assertTrue(pool.isCloudflareMobileFallbackActive("cf_desk", "https://challenges.cloudflare.com/turnstile/v0/api.js", nowMs = t0 + 5_600L))
+        assertFalse(pool.isCloudflareMobileFallbackActive("cf_desk", "https://other-site.org/", nowMs = t0 + 5_600L))
+
+        val defaultAndroidUa = "Mozilla/5.0 (Linux; Android 14; Pixel 8; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/133.0.0.0 Mobile Safari/537.36"
+        val normalDesktop = com.example.browser.resolveEffectiveUserAgent(
+            defaultUa = defaultAndroidUa,
+            isDesktopMode = true,
+            forceMobileAuthProfile = false,
+            useRealChromeProfile = false,
+            forceMobileCloudflareFallback = false
+        )
+        assertTrue(normalDesktop.useDesktopUa)
+        assertTrue(normalDesktop.targetUserAgent.contains("X11; Linux x86_64"))
+
+        val cfFallbackSelection = com.example.browser.resolveEffectiveUserAgent(
+            defaultUa = defaultAndroidUa,
+            isDesktopMode = true,
+            forceMobileAuthProfile = false,
+            useRealChromeProfile = false,
+            forceMobileCloudflareFallback = true
+        )
+        assertFalse(cfFallbackSelection.useDesktopUa)
+        assertTrue(cfFallbackSelection.targetUserAgent.contains("Android"))
+        assertFalse(cfFallbackSelection.targetUserAgent.contains("; wv"))
+
+        // Continued CF retries up to 11 stay compat-bypassed, and the 12th within 25s trips STOP_LOOP + cooldown
+        for (i in 5..11) {
+            assertEquals(
+                com.example.browser.ReloadLoopAction.ENABLE_COMPAT_BYPASS,
+                pool.recordNavigationAndCheckLoop(
+                    "cf_desk",
+                    "https://protected.example/?__cf_chl_tk=$i",
+                    nowMs = t0 + 6_000L + (i - 4) * 1_500L
+                )
+            )
+        }
+        assertEquals(
+            com.example.browser.ReloadLoopAction.STOP_LOOP,
+            pool.recordNavigationAndCheckLoop("cf_desk", "https://protected.example/?__cf_chl_tk=12", nowMs = t0 + 18_000L)
+        )
+        // Circuit remains open during cooldown even on a single subsequent retry
+        assertEquals(
+            com.example.browser.ReloadLoopAction.STOP_LOOP,
+            pool.recordNavigationAndCheckLoop("cf_desk", "https://protected.example/?__cf_chl_tk=13", nowMs = t0 + 25_000L)
+        )
+
+        pool.clearCloudflareMobileFallback("cf_desk")
+        assertFalse(pool.isCloudflareMobileFallbackActive("cf_desk", "https://protected.example/", nowMs = t0 + 25_100L))
+    }
+
+    @Test
+    fun desktopModeAndBackgroundScripts_preserveTurnstileIntegrity() {
+        assertTrue(com.example.browser.DESKTOP_MODE_JS.contains("__aaDesktopViewportApplied"))
+        assertTrue(com.example.browser.DESKTOP_MODE_JS.contains("window.turnstile"))
+        assertTrue(com.example.browser.DESKTOP_MODE_JS.contains("cf-chl-widget-"))
+        assertFalse(com.example.browser.DESKTOP_MODE_JS.contains("MutationObserver"))
+
+        assertTrue(com.example.browser.RESTORE_CF_CLEAN_ENV_JS.contains("__aaDesktopViewportApplied"))
+        assertTrue(com.example.browser.HIDDEN_LINK_GUARD_JS.contains("cf-chl-widget-"))
+        assertTrue(com.example.browser.HIDDEN_LINK_GUARD_JS.contains("data-sitekey^=\"0x4\""))
+
+        val bgJs = com.example.browser.buildBackgroundPlayJs(enabled = true, inBackground = false)
+        assertTrue(bgJs.contains("ensureDocVisibilityShield"))
+        assertTrue(bgJs.contains("restoreDocVisibilityShield"))
+        assertTrue(bgJs.contains("if (window.__aaBgPlay && window.__aaInBg && window.__aaHasBgMedia() && !isCfWidgetPresent())"))
+        assertTrue(bgJs.contains("__aaShadowScanAt"))
+    }
+
+    @Test
+    fun webViewPool_rendererAutoRecoveryHandlesOsKillsWithoutCrashLoop() {
+        val pool = com.example.browser.WebViewPool()
+        val t0 = 200_000L
+
+        // Genuine renderer crash (didCrash = true) must immediately show crash recovery UI
+        assertFalse(pool.shouldAutoRecoverFromRendererExit("tab_a", didCrash = true, nowMs = t0))
+
+        // First non-crash OS kill (code -1, didCrash = false) auto-recovers
+        assertTrue(pool.shouldAutoRecoverFromRendererExit("tab_b", didCrash = false, nowMs = t0))
+        // Repeated kill within 15s falls back to crash recovery UI to avoid a loop
+        assertFalse(pool.shouldAutoRecoverFromRendererExit("tab_b", didCrash = false, nowMs = t0 + 5_000L))
+        // After cooldown (> 15s), auto-recovery is permitted again
+        assertTrue(pool.shouldAutoRecoverFromRendererExit("tab_b", didCrash = false, nowMs = t0 + 25_000L))
+
+        // Pending foreground restore flag is consumed once
+        pool.markPendingForegroundRestore("tab_b")
+        assertTrue(pool.consumePendingForegroundRestore("tab_b"))
+        assertFalse(pool.consumePendingForegroundRestore("tab_b"))
+    }
+
+    @Test
+    fun variationsSeedSanitizer_cleansCorruptOrUnsignedSeedsWithoutTouchingWebData() {
+        val tempDir = kotlin.io.path.createTempDirectory("aa_wv_seed_test").toFile()
+        try {
+            val seedFile = java.io.File(tempDir, "variations_seed")
+            val newSeedFile = java.io.File(tempDir, "variations_seed_new")
+            val stampFile = java.io.File(tempDir, "variations_seed_stamp")
+            val cookiesFile = java.io.File(tempDir, "Cookies")
+
+            cookiesFile.writeText("cookie_db_bytes")
+
+            // 1. Empty or signature-less seed files should be removed
+            seedFile.writeBytes(byteArrayOf(0x2A, 0x03, 0x01, 0x02, 0x03)) // field 5 (seed_data), no field 1 signature
+            newSeedFile.writeBytes(ByteArray(0))
+            stampFile.writeBytes(byteArrayOf(0x01, 0x02))
+
+            AABrowseApplication.sanitizeCorruptVariationsSeeds(tempDir)
+
+            assertFalse(seedFile.exists())
+            assertFalse(newSeedFile.exists())
+            assertFalse(stampFile.exists())
+            assertTrue(cookiesFile.exists())
+
+            // 2. Valid signed AwVariationsSeed proto (field 1 signature + field 5 seed_data) is preserved
+            val validSignedProto = byteArrayOf(
+                0x0A, 0x04, 's'.code.toByte(), 'i'.code.toByte(), 'g'.code.toByte(), '1'.code.toByte(),
+                0x2A, 0x02, 0x1F, 0x8B.toByte()
+            )
+            seedFile.writeBytes(validSignedProto)
+            stampFile.writeBytes(byteArrayOf(0x08, 0x01))
+
+            AABrowseApplication.sanitizeCorruptVariationsSeeds(tempDir)
+
+            assertTrue(seedFile.exists())
+            assertTrue(stampFile.exists())
+            assertTrue(cookiesFile.exists())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun desktopGoogleMail_preservesDesktopUaAcrossAuthAndBreaksCrossDomainReloadLoops() {
+        assertTrue(com.example.browser.WebSecurityPolicy.isGoogleMailUrl("https://mail.google.com/mail/u/0/"))
+        assertTrue(com.example.browser.WebSecurityPolicy.isGoogleMailUrl("https://www.gmail.com/"))
+        assertFalse(com.example.browser.WebSecurityPolicy.isGoogleMailUrl("https://accounts.google.com/"))
+
+        val mailAuthUrl =
+            "https://accounts.google.com/v3/signin/identifier?service=mail&continue=https%3A%2F%2Fmail.google.com%2Fmail%2F"
+        assertTrue(com.example.browser.WebSecurityPolicy.isGoogleMailAuthContinueUrl(mailAuthUrl))
+        assertFalse(
+            com.example.browser.WebSecurityPolicy.isGoogleMailAuthContinueUrl(
+                "https://accounts.google.com/v3/signin/identifier?continue=https%3A%2F%2Fyoutube.com%2F"
+            )
+        )
+
+        val defaultAndroidUa =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/133.0.0.0 Mobile Safari/537.36"
+        val mailAuthDesktopUa = com.example.browser.resolveEffectiveUserAgent(
+            defaultUa = defaultAndroidUa,
+            isDesktopMode = true,
+            forceMobileAuthProfile = true,
+            useRealChromeProfile = true,
+            allowDesktopForGoogleAuth = true
+        )
+        assertTrue(mailAuthDesktopUa.useDesktopUa)
+        assertTrue(mailAuthDesktopUa.targetUserAgent.contains("X11; Linux x86_64"))
+
+        val regularAuthMobileUa = com.example.browser.resolveEffectiveUserAgent(
+            defaultUa = defaultAndroidUa,
+            isDesktopMode = true,
+            forceMobileAuthProfile = true,
+            useRealChromeProfile = true,
+            allowDesktopForGoogleAuth = false
+        )
+        assertFalse(regularAuthMobileUa.useDesktopUa)
+        assertTrue(regularAuthMobileUa.targetUserAgent.contains("Android"))
+
+        val pool = com.example.browser.WebViewPool()
+        val t0 = 700_000L
+
+        pool.syncDesktopGoogleMailSession("gmail_tab", "https://mail.google.com/mail/u/0/", desktopRequested = true, nowMs = t0)
+        assertTrue(pool.isDesktopGoogleMailSessionActive("gmail_tab", nowMs = t0 + 1_000L))
+        // Session persists on follow-up accounts.google.com steps
+        pool.syncDesktopGoogleMailSession("gmail_tab", "https://accounts.google.com/v3/signin/challenge/pwd", desktopRequested = true, nowMs = t0 + 2_000L)
+        assertTrue(pool.isDesktopGoogleMailSessionActive("gmail_tab", nowMs = t0 + 2_500L))
+        // Clears when navigating to unrelated external site
+        pool.syncDesktopGoogleMailSession("gmail_tab", "https://example.org/", desktopRequested = true, nowMs = t0 + 3_000L)
+        assertFalse(pool.isDesktopGoogleMailSessionActive("gmail_tab", nowMs = t0 + 3_000L))
+
+        // Cross-domain Gmail <-> Google Auth loop detection: hops 1..5 ALLOW, hop 6 ENABLE_COMPAT_BYPASS, hop 12 STOP_LOOP
+        val loopUrls = listOf(
+            "https://mail.google.com/mail/u/0/",
+            "https://accounts.google.com/v3/signin/identifier?service=mail",
+            "https://mail.google.com/mail/u/0/?authuser=0",
+            "https://accounts.google.com/InteractiveLogin?service=mail",
+            "https://mail.google.com/mail/u/0/#inbox"
+        )
+        loopUrls.forEachIndexed { idx, u ->
+            assertEquals(
+                com.example.browser.ReloadLoopAction.ALLOW,
+                pool.recordNavigationAndCheckLoop("gmail_loop", u, nowMs = t0 + idx * 500L)
+            )
+            assertFalse(pool.isDesktopLoopMobileFallbackActive("gmail_loop", u, nowMs = t0 + idx * 500L))
+        }
+        assertEquals(
+            com.example.browser.ReloadLoopAction.ENABLE_COMPAT_BYPASS,
+            pool.recordNavigationAndCheckLoop(
+                "gmail_loop",
+                "https://accounts.google.com/CheckCookie?service=mail",
+                nowMs = t0 + 2_500L
+            )
+        )
+        assertTrue(pool.isDesktopLoopMobileFallbackActive("gmail_loop", "https://mail.google.com/mail/u/0/", nowMs = t0 + 2_600L))
+        assertTrue(pool.isDesktopLoopMobileFallbackActive("gmail_loop", "https://accounts.google.com/", nowMs = t0 + 2_600L))
+
+        for (hop in 7..11) {
+            val u = if (hop % 2 == 1) "https://mail.google.com/mail/u/0/" else "https://accounts.google.com/v3/signin"
+            assertEquals(
+                com.example.browser.ReloadLoopAction.ENABLE_COMPAT_BYPASS,
+                pool.recordNavigationAndCheckLoop("gmail_loop", u, nowMs = t0 + hop * 500L)
+            )
+        }
+        assertEquals(
+            com.example.browser.ReloadLoopAction.STOP_LOOP,
+            pool.recordNavigationAndCheckLoop("gmail_loop", "https://accounts.google.com/v3/signin", nowMs = t0 + 6_500L)
+        )
+        pool.clearDesktopLoopMobileFallback("gmail_loop")
+        assertFalse(pool.isDesktopLoopMobileFallbackActive("gmail_loop", "https://mail.google.com/", nowMs = t0 + 6_600L))
+
+        val engine = com.example.adblock.AdBlockEngine()
+        assertNull(
+            engine.shouldBlock(
+                requestUrl = "https://mail.google.com/mail/u/0/log?fmt=1",
+                pageHost = "mail.google.com",
+                adBlockEnabled = true,
+                allowlistedHosts = emptySet(),
+                extraBlockedPatterns = listOf("/log?", "pagead")
+            )
+        )
+    }
+
+    @Test
+    fun cloudflareTurnstileAndOneShotFallback_preserveCleanEnvAndThrottleRestores() {
+        assertEquals(
+            "https://example.com/login?foo=1#top",
+            com.example.browser.stripCloudflareChallengeQueryParams(
+                "https://example.com/login?foo=1&__cf_chl_tk=abc&__cf_chl_rt_tk=def#top"
+            )
+        )
+        assertEquals(
+            "https://example.com/",
+            com.example.browser.stripCloudflareChallengeQueryParams(
+                "https://example.com/?__cf_chl_tk=abc"
+            )
+        )
+        assertEquals(
+            "https://example.com/page?a=1&b=2",
+            com.example.browser.stripCloudflareChallengeQueryParams(
+                "https://example.com/page?a=1&b=2"
+            )
+        )
+
+        val pool = com.example.browser.WebViewPool()
+        val t0 = 900_000L
+
+        pool.markCloudflareWidgetActive("cf_tab", "https://portal.example.com/login", nowMs = t0)
+        assertTrue(pool.isCloudflareWidgetActive("cf_tab", "https://portal.example.com/login", nowMs = t0 + 1_000L))
+        assertTrue(pool.isCloudflareWidgetActive("cf_tab", "https://challenges.cloudflare.com/turnstile/v0/api.js", nowMs = t0 + 1_000L))
+        assertFalse(pool.isCloudflareWidgetActive("cf_tab", "https://unrelated.org/", nowMs = t0 + 1_000L))
+        assertFalse(pool.isCloudflareWidgetActive("cf_tab", "https://portal.example.com/login", nowMs = t0 + 130_000L))
+
+        assertTrue(pool.consumeOneShotCfMobileReload("cf_tab", "https://portal.example.com/login", nowMs = t0))
+        assertFalse(pool.consumeOneShotCfMobileReload("cf_tab", "https://portal.example.com/login", nowMs = t0 + 10_000L))
+        assertTrue(pool.consumeOneShotCfMobileReload("cf_tab", "https://portal.example.com/login", nowMs = t0 + 65_000L))
+
+        assertTrue(pool.tryConsumeCfCleanEnvRestore("cf_tab", nowMs = t0))
+        assertFalse(pool.tryConsumeCfCleanEnvRestore("cf_tab", nowMs = t0 + 500L))
+        assertTrue(pool.tryConsumeCfCleanEnvRestore("cf_tab", nowMs = t0 + 2_000L))
+        pool.resetCfCleanEnvRestoreThrottle("cf_tab")
+        assertTrue(pool.tryConsumeCfCleanEnvRestore("cf_tab", nowMs = t0 + 2_100L))
+
+        assertTrue(com.example.browser.CF_WIDGET_PROBE_JS.contains("window.turnstile"))
+        assertTrue(com.example.browser.CF_WIDGET_PROBE_JS.contains("challenges.cloudflare.com"))
+        assertFalse(com.example.browser.CF_DOM_PROBE_JS.contains("window.turnstile"))
+        assertTrue(com.example.browser.RESTORE_CF_CLEAN_ENV_JS.contains("needsRestore"))
+    }
 }
+
 

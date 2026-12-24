@@ -5,16 +5,23 @@ import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebView
 import android.widget.FrameLayout
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -34,16 +41,16 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.example.R
 
 @Stable
@@ -55,8 +62,18 @@ internal class AuthPopupSession(
     var currentTitle by mutableStateOf("")
     var progress by mutableIntStateOf(15)
     var canGoBack by mutableStateOf(false)
+
+    @Volatile
     private var disposed = false
+
+    @Volatile
     private var rendererGone = false
+
+    val isDisposed: Boolean
+        get() = disposed
+
+    val isRendererGone: Boolean
+        get() = rendererGone
 
     fun markRendererGone() {
         rendererGone = true
@@ -81,24 +98,50 @@ internal fun OAuthPopupDialog(
         }
     }
 
+    BackHandler(enabled = true) {
+        val canNavigateBack = !session.isDisposed &&
+            !session.isRendererGone &&
+            runCatching { session.webView.canGoBack() }.getOrDefault(false)
+        if (canNavigateBack) {
+            runCatching { session.webView.goBack() }
+        } else {
+            onDismiss()
+        }
+    }
+
     val parsedUri = runCatching { Uri.parse(session.currentUrl) }.getOrNull()
     val isHttps = parsedUri?.scheme.equals("https", ignoreCase = true)
     val displayHost = parsedUri?.host?.takeIf { it.isNotBlank() } ?: session.currentUrl
     val displayTitle = session.currentTitle.takeIf { it.isNotBlank() }
         ?: stringResource(R.string.auth_popup_title)
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            dismissOnBackPress = true,
-            dismissOnClickOutside = false
-        )
+    val scrimInteraction = remember { MutableInteractionSource() }
+    val cardInteraction = remember { MutableInteractionSource() }
+
+    // Render in the host Activity's own window so Autofill, IME, and WebView share a valid WindowToken.
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.56f))
+            .clickable(
+                interactionSource = scrimInteraction,
+                indication = null,
+                onClick = {}
+            )
+            .imePadding()
+            .padding(horizontal = 10.dp, vertical = 14.dp)
+            .testTag("oauth_popup_overlay"),
+        contentAlignment = Alignment.Center
     ) {
         Surface(
             modifier = Modifier
+                .widthIn(max = 680.dp)
                 .fillMaxSize()
-                .padding(horizontal = 10.dp, vertical = 20.dp),
+                .clickable(
+                    interactionSource = cardInteraction,
+                    indication = null,
+                    onClick = {}
+                ),
             shape = RoundedCornerShape(22.dp),
             color = MaterialTheme.colorScheme.surface,
             tonalElevation = 6.dp,
@@ -115,8 +158,10 @@ internal fun OAuthPopupDialog(
                     if (session.canGoBack) {
                         IconButton(
                             onClick = {
-                                if (session.webView.canGoBack()) {
-                                    session.webView.goBack()
+                                if (!session.isDisposed && !session.isRendererGone &&
+                                    runCatching { session.webView.canGoBack() }.getOrDefault(false)
+                                ) {
+                                    runCatching { session.webView.goBack() }
                                 }
                             },
                             modifier = Modifier.testTag("oauth_popup_back_button")
@@ -188,25 +233,35 @@ internal fun OAuthPopupDialog(
                         .weight(1f),
                     factory = { ctx ->
                         FrameLayout(ctx).apply {
-                            (session.webView.parent as? ViewGroup)?.removeView(session.webView)
-                            session.webView.layoutParams = FrameLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT
-                            )
-                            addView(session.webView)
+                            if (!session.isDisposed && !session.isRendererGone) {
+                                runCatching {
+                                    (session.webView.parent as? ViewGroup)?.removeView(session.webView)
+                                    session.webView.layoutParams = FrameLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT
+                                    )
+                                    addView(session.webView)
+                                }
+                            }
                         }
                     },
                     update = { container ->
+                        if (session.isDisposed || session.isRendererGone) return@AndroidView
                         val wv = session.webView
                         if (container.childCount != 1 || container.getChildAt(0) !== wv) {
-                            (wv.parent as? ViewGroup)?.removeView(wv)
-                            container.removeAllViews()
-                            wv.layoutParams = FrameLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT
-                            )
-                            container.addView(wv)
+                            runCatching {
+                                (wv.parent as? ViewGroup)?.removeView(wv)
+                                container.removeAllViews()
+                                wv.layoutParams = FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                                container.addView(wv)
+                            }
                         }
+                    },
+                    onRelease = { container ->
+                        runCatching { container.removeAllViews() }
                     }
                 )
             }
