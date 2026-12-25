@@ -26,9 +26,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.example.browser.isWebViewAlive
+import com.example.browser.mainTeardownHandler
 import com.example.browser.safeDestroyWebView
 import com.example.data.local.ExtensionEntity
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Keeps background WebViews (MV3 service_worker / MV2 background.scripts / background.page)
@@ -45,7 +48,8 @@ fun ExtensionBackgroundHost(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val latestActiveTab by rememberUpdatedState(activeTabUrl to activeTabTitle)
+    val activeTabSnapshot = remember { AtomicReference(activeTabUrl to activeTabTitle) }
+    activeTabSnapshot.set(activeTabUrl to activeTabTitle)
     val latestOnOpenTab by rememberUpdatedState(onOpenTab)
     val latestOnSendMsg by rememberUpdatedState(onSendMessageToActiveTab)
 
@@ -108,30 +112,40 @@ fun ExtensionBackgroundHost(
                         runtimeContext = "background"
                     )
 
-                    val bgWebView = WebView(container.context).apply {
-                        layoutParams = FrameLayout.LayoutParams(1, 1)
-                        settings.javaScriptEnabled = true
-                        settings.domStorageEnabled = true
-                        settings.allowFileAccess = false
-                        settings.allowContentAccess = false
-                        @Suppress("DEPRECATION")
-                        settings.allowFileAccessFromFileURLs = false
-                        @Suppress("DEPRECATION")
-                        settings.allowUniversalAccessFromFileURLs = false
-                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                        settings.mediaPlaybackRequiresUserGesture = true
+                    val bgWebView = runCatching {
+                        WebView(container.context).apply {
+                            layoutParams = FrameLayout.LayoutParams(1, 1)
+                            // Hidden 1x1 background worker needs no GPU/DRM surface or Autofill session
+                            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+                            }
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.allowFileAccess = false
+                            settings.allowContentAccess = false
+                            @Suppress("DEPRECATION")
+                            settings.allowFileAccessFromFileURLs = false
+                            @Suppress("DEPRECATION")
+                            settings.allowUniversalAccessFromFileURLs = false
+                            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                            settings.mediaPlaybackRequiresUserGesture = true
 
-                        val bridge = ExtensionJsBridge(
-                            context = container.context.applicationContext,
-                            requiredToken = bridgeToken,
-                            runtimeContext = "background",
-                            onOpenTab = { url -> post { latestOnOpenTab(url) } },
-                            onSendMessageToTab = { extId, msgJson ->
-                                post { latestOnSendMsg(extId, msgJson) }
-                            },
-                            activeTabProvider = { latestActiveTab }
-                        )
-                        addJavascriptInterface(bridge, "AABrowseExtBridge")
+                            val bridge = ExtensionJsBridge(
+                                context = container.context.applicationContext,
+                                requiredToken = bridgeToken,
+                                runtimeContext = "background",
+                                onOpenTab = { url -> mainTeardownHandler.post { latestOnOpenTab(url) } },
+                                onSendMessageToTab = { extId, msgJson ->
+                                    mainTeardownHandler.post { latestOnSendMsg(extId, msgJson) }
+                                },
+                                activeTabProvider = { activeTabSnapshot.get() }
+                            )
+                            addJavascriptInterface(bridge, "AABrowseExtBridge")
+                        }
+                    }.getOrNull() ?: return@forEach
+
+                    bgWebView.apply {
 
                         webViewClient = object : WebViewClient() {
                             override fun shouldInterceptRequest(
@@ -162,24 +176,30 @@ fun ExtensionBackgroundHost(
                             }
 
                             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                                if (!view.isWebViewAlive()) return
                                 val extIdQ = org.json.JSONObject.quote(ext.id)
-                                view?.evaluateJavascript(
-                                    """
-                                    if (!window.chrome || !window.chrome.runtime) {
-                                        $polyfillJs;
-                                        window.chrome = window.__aaExtChrome[$extIdQ];
-                                        window.browser = window.chrome;
-                                    }
-                                    """.trimIndent(),
-                                    null
-                                )
+                                runCatching {
+                                    view?.evaluateJavascript(
+                                        """
+                                        if (!window.chrome || !window.chrome.runtime) {
+                                            $polyfillJs;
+                                            window.chrome = window.__aaExtChrome[$extIdQ];
+                                            window.browser = window.chrome;
+                                        }
+                                        """.trimIndent(),
+                                        null
+                                    )
+                                }
                             }
 
                             override fun onPageFinished(view: WebView?, url: String?) {
-                                view?.evaluateJavascript(
-                                    "window.__aaExtTriggerLifecycle && window.__aaExtTriggerLifecycle();",
-                                    null
-                                )
+                                if (!view.isWebViewAlive()) return
+                                runCatching {
+                                    view?.evaluateJavascript(
+                                        "window.__aaExtTriggerLifecycle && window.__aaExtTriggerLifecycle();",
+                                        null
+                                    )
+                                }
                             }
 
                             override fun onReceivedSslError(
@@ -208,9 +228,11 @@ fun ExtensionBackgroundHost(
 
                     liveBgViews[ext.id] = bgWebView
                     ExtensionRuntimeBus.registerBackgroundWebView(ext.id, bgWebView)
-                    container.addView(bgWebView)
-                    bgWebView.onResume()
-                    bgWebView.resumeTimers()
+                    runCatching { container.addView(bgWebView) }
+                    runCatching {
+                        bgWebView.onResume()
+                        bgWebView.resumeTimers()
+                    }
 
                     val targetUrl = if (!bgSpec.page.isNullOrBlank() &&
                         bgSpec.serviceWorker.isNullOrBlank() &&
@@ -221,7 +243,7 @@ fun ExtensionBackgroundHost(
                     } else {
                         ChromeExtensionEngine.extensionVirtualBaseUrl(ext.id) + "__aa_ext_background.html"
                     }
-                    bgWebView.loadUrl(targetUrl)
+                    runCatching { bgWebView.loadUrl(targetUrl) }
                 }
             }
         )

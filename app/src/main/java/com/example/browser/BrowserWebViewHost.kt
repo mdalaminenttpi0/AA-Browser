@@ -21,6 +21,8 @@ import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
 import android.webkit.JavascriptInterface
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.SafeBrowsingResponse
@@ -90,6 +92,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 
 data class LinkContextAction(
     val url: String,
@@ -115,10 +118,16 @@ internal data class AppliedWebConfig(
     val isCloudflareWidgetActive: Boolean = false
 )
 
-private val mainTeardownHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
+internal val mainTeardownHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
 private val teardownStartedWebViews = java.util.Collections.synchronizedMap(
     java.util.WeakHashMap<WebView, Boolean>()
 )
+
+internal fun WebView?.isWebViewAlive(): Boolean {
+    if (this == null) return false
+    if ((this as? BackgroundPlayWebView)?.isDestroyedSafely == true) return false
+    return teardownStartedWebViews[this] != true
+}
 
 internal fun safeDestroyWebView(wv: WebView, rendererAlreadyGone: Boolean = false) {
     if (teardownStartedWebViews.put(wv, true) == true) return
@@ -126,9 +135,19 @@ internal fun safeDestroyWebView(wv: WebView, rendererAlreadyGone: Boolean = fals
         it.isDestroyedSafely = true
         it.keepAliveInBackground = false
     }
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching { wv.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO }
+        }
+        runCatching { wv.clearFocus() }
+    }
     // Always defer view detachment, stopLoading/onPause, and destroy() off any active
     // Chromium callback or Compose commit frame so native WebView teardown never crashes.
     mainTeardownHandler.post {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching { wv.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO }
+        }
+        runCatching { wv.clearFocus() }
         runCatching { (wv.parent as? ViewGroup)?.removeView(wv) }
         runCatching { wv.removeJavascriptInterface("AABrowseBridge") }
         runCatching { wv.removeJavascriptInterface("AABrowseExtBridge") }
@@ -828,10 +847,12 @@ class WebViewPool {
         markUsed(tab.id)
         val existing = views[tab.id]
         val keepAlive = shouldKeepWebViewAliveInBackground(tab.id, backgroundPlay, lastMediaTabId)
-        if (existing != null) {
+        if (existing != null && existing.isWebViewAlive()) {
             (existing as? BackgroundPlayWebView)?.keepAliveInBackground = keepAlive
             updateActiveStates(tab.id, backgroundPlay)
             return existing
+        } else if (existing != null) {
+            views.remove(tab.id)
         }
 
         val maxLive = computeMaxLiveWebViews(
@@ -854,9 +875,13 @@ class WebViewPool {
         updateActiveStates(tab.id, backgroundPlay)
 
         val savedBundle = savedStates.remove(tab.id)
-        if (savedBundle != null) {
-            webView.restoreState(savedBundle)
-        } else if (!tab.isHome) {
+        val restored = if (savedBundle != null) {
+            runCatching { webView.restoreState(savedBundle) }.getOrNull()
+        } else {
+            null
+        }
+        val restoredHasEntries = restored != null && restored.size > 0
+        if (!restoredHasEntries && !tab.isHome) {
             val effectiveDesktop = appliedConfigs[tab.id]?.isDesktopMode ?: tab.isDesktopMode
             markDirectLoadUrl(tab.id, tab.url)
             markActiveNavigationUrl(tab.id, tab.url)
@@ -866,27 +891,26 @@ class WebViewPool {
                 !DohTunnelProxy.isProxyOverrideActive()
             if (waitForProxy) {
                 val fired = java.util.concurrent.atomic.AtomicBoolean(false)
-                val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
                 val triggerLoad = {
                     if (fired.compareAndSet(false, true)) {
-                        mainHandler.post {
-                            if (views[tab.id] === webView) {
-                                webView.loadUrl(tab.url)
+                        mainTeardownHandler.post {
+                            if (views[tab.id] === webView && webView.isWebViewAlive()) {
+                                runCatching { webView.loadUrl(tab.url) }
                             }
                         }
                     }
                 }
                 DohTunnelProxy.syncWithWebView(dnsProvider, customDnsUrl, onReady = triggerLoad)
-                mainHandler.postDelayed(triggerLoad, 1500L)
+                mainTeardownHandler.postDelayed(triggerLoad, 1500L)
             } else {
-                webView.loadUrl(tab.url)
+                runCatching { webView.loadUrl(tab.url) }
             }
         }
         pendingForegroundRestoreTabs.remove(tab.id)
         return webView
     }
 
-    fun get(tabId: String): WebView? = views[tabId]
+    fun get(tabId: String): WebView? = views[tabId]?.takeIf { it.isWebViewAlive() }
 
     internal fun setAppliedConfig(tabId: String, config: AppliedWebConfig) {
         appliedConfigs[tabId] = config
@@ -986,7 +1010,11 @@ class WebViewPool {
     }
 
     fun clearAllCaches() {
-        views.values.forEach { it.clearCache(true) }
+        views.values.toList().forEach { wv ->
+            if (wv.isWebViewAlive()) {
+                runCatching { wv.clearCache(true) }
+            }
+        }
     }
 
     fun destroyAll() {
@@ -1056,19 +1084,22 @@ class WebViewPool {
     fun prepareForBackground(backgroundPlay: Boolean) {
         isAppInBackground = true
         val mediaId = lastMediaTabId
-        views.forEach { (id, wv) ->
+        views.entries.toList().forEach { (id, wv) ->
+            if (!wv.isWebViewAlive()) return@forEach
             val isMediaTarget = shouldKeepWebViewAliveInBackground(id, backgroundPlay, mediaId)
             (wv as? BackgroundPlayWebView)?.keepAliveInBackground = isMediaTarget
             if (isMediaTarget) {
-                wv.onResume()
-                wv.resumeTimers()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                runCatching {
+                    wv.onResume()
+                    wv.resumeTimers()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                    }
+                    wv.evaluateJavascript(buildBackgroundPlayJs(enabled = true, inBackground = true), null)
                 }
-                wv.evaluateJavascript(buildBackgroundPlayJs(enabled = true, inBackground = true), null)
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 // Keep bound without waiving during transient pauses (dialogs, sheets, app switch)
-                wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, false)
+                runCatching { wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, false) }
             }
         }
     }
@@ -1083,36 +1114,43 @@ class WebViewPool {
             // does not get OOM-killed (code -1) while backgrounded.
             trimInactiveTabs(keepTabId = lastUsedOrder.lastOrNull(), keepRecentCount = 2)
         }
-        views.forEach { (id, wv) ->
+        views.entries.toList().forEach { (id, wv) ->
+            if (!wv.isWebViewAlive()) return@forEach
             val isMediaTarget = shouldKeepWebViewAliveInBackground(id, backgroundPlay, mediaId)
             (wv as? BackgroundPlayWebView)?.keepAliveInBackground = isMediaTarget
             if (isMediaTarget) {
-                wv.keepScreenOn = false
-                wv.onResume()
-                wv.resumeTimers()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                runCatching {
+                    wv.keepScreenOn = false
+                    wv.onResume()
+                    wv.resumeTimers()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                    }
+                    wv.evaluateJavascript(buildBackgroundPlayJs(enabled = true, inBackground = true), null)
                 }
-                wv.evaluateJavascript(buildBackgroundPlayJs(enabled = true, inBackground = true), null)
                 listOf(150L, 500L).forEach { delayMs ->
-                    wv.postDelayed({
+                    mainTeardownHandler.postDelayed({
                         val bpView = wv as? BackgroundPlayWebView
-                        if (isAppInBackground && bpView?.isDestroyedSafely != true && bpView?.keepAliveInBackground == true) {
-                            wv.onResume()
-                            wv.resumeTimers()
-                            wv.evaluateJavascript("window.__aaResumeBgMedia && window.__aaResumeBgMedia();", null)
+                        if (isAppInBackground && wv.isWebViewAlive() && bpView?.keepAliveInBackground == true) {
+                            runCatching {
+                                wv.onResume()
+                                wv.resumeTimers()
+                                wv.evaluateJavascript("window.__aaResumeBgMedia && window.__aaResumeBgMedia();", null)
+                            }
                         }
                     }, delayMs)
                 }
             } else {
-                wv.keepScreenOn = false
-                wv.evaluateJavascript("window.__aaInBg = false;", null)
-                wv.onPause()
-                if (!backgroundPlay || mediaId == null) {
-                    wv.pauseTimers()
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, false)
+                runCatching {
+                    wv.keepScreenOn = false
+                    wv.evaluateJavascript("window.__aaInBg = false;", null)
+                    wv.onPause()
+                    if (!backgroundPlay || mediaId == null) {
+                        wv.pauseTimers()
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, false)
+                    }
                 }
             }
         }
@@ -1121,17 +1159,24 @@ class WebViewPool {
     fun onAppForegrounded(activeTabId: String, backgroundPlay: Boolean) {
         isAppInBackground = false
         val mediaId = lastMediaTabId
-        views.forEach { (id, wv) ->
+        views.entries.toList().forEach { (id, wv) ->
+            if (!wv.isWebViewAlive()) return@forEach
             (wv as? BackgroundPlayWebView)?.keepAliveInBackground =
                 shouldKeepWebViewAliveInBackground(id, backgroundPlay, mediaId)
-            wv.resumeTimers()
-            wv.evaluateJavascript("window.__aaInBg = false;", null)
+            runCatching {
+                wv.resumeTimers()
+                wv.evaluateJavascript("window.__aaInBg = false;", null)
+            }
         }
         updateActiveStates(activeTabId, backgroundPlay)
-        views[activeTabId]?.evaluateJavascript(
-            "window.__aaReportMediaState && window.__aaReportMediaState(true);",
-            null
-        )
+        get(activeTabId)?.let { activeWv ->
+            runCatching {
+                activeWv.evaluateJavascript(
+                    "window.__aaReportMediaState && window.__aaReportMediaState(true);",
+                    null
+                )
+            }
+        }
     }
 
     fun stopBackgroundPlayAndPauseMedia() {
@@ -1154,9 +1199,10 @@ class WebViewPool {
                 });
             })();
         """.trimIndent()
-        views.values.forEach { wv ->
+        views.values.toList().forEach { wv ->
+            if (!wv.isWebViewAlive()) return@forEach
             (wv as? BackgroundPlayWebView)?.keepAliveInBackground = false
-            wv.evaluateJavascript(stopJs, null)
+            runCatching { wv.evaluateJavascript(stopJs, null) }
         }
         if (isAppInBackground) {
             onAppBackgrounded(backgroundPlay = false)
@@ -1174,12 +1220,12 @@ class WebViewPool {
             command == BackgroundMediaService.CMD_DUCK_START ||
             command == BackgroundMediaService.CMD_DUCK_END
 
-        val targetViews: Collection<WebView> = if (isBroadcastAll) {
-            views.values
+        val targetViews: List<WebView> = if (isBroadcastAll) {
+            views.values.toList()
         } else {
-            val chosen = preferredTabId?.let { views[it] }
-                ?: lastMediaTabId?.let { views[it] }
-            if (chosen != null) listOf(chosen) else views.values
+            val chosen = preferredTabId?.let { get(it) }
+                ?: lastMediaTabId?.let { get(it) }
+            if (chosen != null) listOf(chosen) else views.values.toList()
         }
 
         val wakeWebView = command == BackgroundMediaService.CMD_PLAY ||
@@ -1189,49 +1235,59 @@ class WebViewPool {
             command == BackgroundMediaService.CMD_SEEK
 
         targetViews.forEach { wv ->
-            wv.post {
-                if (wakeWebView) {
-                    wv.onResume()
-                    wv.resumeTimers()
+            mainTeardownHandler.post {
+                if (!wv.isWebViewAlive()) return@post
+                runCatching {
+                    if (wakeWebView) {
+                        wv.onResume()
+                        wv.resumeTimers()
+                    }
+                    val fallbackInit = buildBackgroundPlayJs(
+                        enabled = (wv as? BackgroundPlayWebView)?.keepAliveInBackground == true,
+                        inBackground = isAppInBackground
+                    )
+                    val script = """
+                        if (!window.__aaControlBgMedia) { $fallbackInit }
+                        window.__aaControlBgMedia && window.__aaControlBgMedia($quotedCmd, $argExpr);
+                    """.trimIndent()
+                    wv.evaluateJavascript(script, null)
                 }
-                val fallbackInit = buildBackgroundPlayJs(
-                    enabled = (wv as? BackgroundPlayWebView)?.keepAliveInBackground == true,
-                    inBackground = isAppInBackground
-                )
-                val script = """
-                    if (!window.__aaControlBgMedia) { $fallbackInit }
-                    window.__aaControlBgMedia && window.__aaControlBgMedia($quotedCmd, $argExpr);
-                """.trimIndent()
-                wv.evaluateJavascript(script, null)
             }
         }
     }
 
     fun applyBackgroundPlayToAll(activeTabId: String, enabled: Boolean) {
         val mediaId = lastMediaTabId
-        views.forEach { (id, wv) ->
+        views.entries.toList().forEach { (id, wv) ->
+            if (!wv.isWebViewAlive()) return@forEach
             (wv as? BackgroundPlayWebView)?.keepAliveInBackground =
                 shouldKeepWebViewAliveInBackground(id, enabled, mediaId)
-            wv.resumeTimers()
+            runCatching { wv.resumeTimers() }
         }
         updateActiveStates(activeTabId, enabled)
-        views.forEach { (id, wv) ->
+        views.entries.toList().forEach { (id, wv) ->
+            if (!wv.isWebViewAlive()) return@forEach
             val inBgForTab = isAppInBackground && id == mediaId
-            wv.evaluateJavascript(buildBackgroundPlayJs(enabled = enabled, inBackground = inBgForTab), null)
+            runCatching {
+                wv.evaluateJavascript(buildBackgroundPlayJs(enabled = enabled, inBackground = inBgForTab), null)
+            }
         }
     }
 
     fun dispatchAudioDspConfig(config: AudioEffectConfig) {
         val payloadJson = AudioDspMath.toWebAudioPayloadJson(config)
         val fullInitJs = buildWebAudioDspJs(config)
-        views.values.forEach { wv ->
-            wv.post {
-                val u = wv.url.orEmpty()
-                if (u.isNotBlank() && u != "about:blank" && !u.startsWith("chrome-error://")) {
-                    wv.evaluateJavascript(
-                        "if(window.__aaUpdateDspConfig){window.__aaUpdateDspConfig($payloadJson);}else{$fullInitJs}",
-                        null
-                    )
+        views.values.toList().forEach { wv ->
+            mainTeardownHandler.post {
+                if (!wv.isWebViewAlive()) return@post
+                runCatching {
+                    val u = wv.url.orEmpty()
+                    if (u.isNotBlank() && u != "about:blank" && !u.startsWith("chrome-error://")) {
+                        wv.evaluateJavascript(
+                            "if(window.__aaUpdateDspConfig){window.__aaUpdateDspConfig($payloadJson);}else{$fullInitJs}",
+                            null
+                        )
+                    }
                 }
             }
         }
@@ -1242,19 +1298,21 @@ class WebViewPool {
         visibleTabId: String?,
         backgroundPlay: Boolean
     ) {
-        val visibleView = visibleTabId?.let { views[it] }
+        val visibleView = visibleTabId?.let { get(it) }
         val mediaTabId = if (backgroundPlay) lastMediaTabId else null
-        val mediaView = mediaTabId?.takeIf { it != visibleTabId }?.let { views[it] }
+        val mediaView = mediaTabId?.takeIf { it != visibleTabId }?.let { get(it) }
         if (mediaView == null) {
             for (i in parkContainer.childCount - 1 downTo 0) {
                 val child = parkContainer.getChildAt(i)
                 if (child !== visibleView) {
-                    parkContainer.removeViewAt(i)
+                    runCatching { parkContainer.removeViewAt(i) }
                 }
             }
-            views.forEach { (tabId, wv) ->
-                (wv as? BackgroundPlayWebView)?.keepAliveInBackground =
-                    shouldKeepWebViewAliveInBackground(tabId, backgroundPlay, mediaTabId)
+            views.entries.toList().forEach { (tabId, wv) ->
+                if (wv.isWebViewAlive()) {
+                    (wv as? BackgroundPlayWebView)?.keepAliveInBackground =
+                        shouldKeepWebViewAliveInBackground(tabId, backgroundPlay, mediaTabId)
+                }
             }
             return
         }
@@ -1262,32 +1320,37 @@ class WebViewPool {
         for (i in parkContainer.childCount - 1 downTo 0) {
             val child = parkContainer.getChildAt(i)
             if (child !== mediaView || child === visibleView) {
-                parkContainer.removeViewAt(i)
+                runCatching { parkContainer.removeViewAt(i) }
             }
         }
 
-        views.forEach { (tabId, wv) ->
+        views.entries.toList().forEach { (tabId, wv) ->
+            if (!wv.isWebViewAlive()) return@forEach
             val keepThisAlive = tabId == mediaTabId
             (wv as? BackgroundPlayWebView)?.keepAliveInBackground = keepThisAlive
             if (keepThisAlive && tabId != visibleTabId && wv.parent !== parkContainer) {
-                (wv.parent as? ViewGroup)?.removeView(wv)
-                wv.layoutParams = FrameLayout.LayoutParams(1, 1)
-                parkContainer.addView(wv)
-                wv.onResume()
-                wv.resumeTimers()
-                wv.evaluateJavascript(
-                    buildBackgroundPlayJs(enabled = true, inBackground = isAppInBackground),
-                    null
-                )
-                wv.postDelayed({
+                runCatching {
+                    (wv.parent as? ViewGroup)?.removeView(wv)
+                    wv.layoutParams = FrameLayout.LayoutParams(1, 1)
+                    parkContainer.addView(wv)
+                    wv.onResume()
+                    wv.resumeTimers()
+                    wv.evaluateJavascript(
+                        buildBackgroundPlayJs(enabled = true, inBackground = isAppInBackground),
+                        null
+                    )
+                }
+                mainTeardownHandler.postDelayed({
                     val bpView = wv as? BackgroundPlayWebView
-                    if (bpView?.isDestroyedSafely != true && bpView?.keepAliveInBackground == true) {
-                        wv.onResume()
-                        wv.resumeTimers()
-                        wv.evaluateJavascript(
-                            "window.__aaResumeBgMedia && window.__aaResumeBgMedia();",
-                            null
-                        )
+                    if (wv.isWebViewAlive() && bpView?.keepAliveInBackground == true) {
+                        runCatching {
+                            wv.onResume()
+                            wv.resumeTimers()
+                            wv.evaluateJavascript(
+                                "window.__aaResumeBgMedia && window.__aaResumeBgMedia();",
+                                null
+                            )
+                        }
                     }
                 }, 120L)
             }
@@ -1298,23 +1361,28 @@ class WebViewPool {
         val bgChanged = lastBackgroundPlayApplied != backgroundPlay
         lastBackgroundPlayApplied = backgroundPlay
         val mediaId = lastMediaTabId
-        views.forEach { (id, wv) ->
+        views.entries.toList().forEach { (id, wv) ->
+            if (!wv.isWebViewAlive()) return@forEach
             val isMediaAlive = backgroundPlay && id == mediaId
             val shouldBeActive = (id == activeTabId || isMediaAlive)
             (wv as? BackgroundPlayWebView)?.keepAliveInBackground = isMediaAlive
             if (!bgChanged && activeStateTrack[id] == shouldBeActive) return@forEach
             activeStateTrack[id] = shouldBeActive
             if (shouldBeActive) {
-                wv.onResume()
-                wv.resumeTimers()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                runCatching {
+                    wv.onResume()
+                    wv.resumeTimers()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                    }
                 }
             } else {
-                wv.keepScreenOn = false
-                wv.onPause()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, false)
+                runCatching {
+                    wv.keepScreenOn = false
+                    wv.onPause()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, false)
+                    }
                 }
             }
         }
@@ -1331,8 +1399,10 @@ class WebViewPool {
             appliedConfigs.remove(candidateId)
             activeStateTrack.remove(candidateId)
             val bundle = Bundle()
-            wv.saveState(bundle)
-            savedStates[candidateId] = bundle
+            runCatching { wv.saveState(bundle) }
+            if (!bundle.isEmpty) {
+                savedStates[candidateId] = bundle
+            }
             teardownWebView(wv, rendererAlreadyGone = false)
         }
     }
@@ -1626,6 +1696,9 @@ fun BrowserWebViewHost(
     val latestOnVisitedHistoryUpdated by rememberUpdatedState(onVisitedHistoryUpdated)
     val latestOnRenderProcessAutoRecovered by rememberUpdatedState(onRenderProcessAutoRecovered)
 
+    val activeTabSnapshot = remember { AtomicReference("" to "") }
+    activeTabSnapshot.set(activeTab.url to activeTab.title)
+
     var pullFraction by remember(activeTab.id) { mutableFloatStateOf(0f) }
     var pullRefreshing by remember(activeTab.id) { mutableStateOf(false) }
     var activeAuthPopup by remember(activeTab.id) { mutableStateOf<AuthPopupSession?>(null) }
@@ -1711,18 +1784,20 @@ fun BrowserWebViewHost(
                         AABrowseJsBridge(
                             tabId = tab.id,
                             onElementPicked = { tId, host, selector ->
-                                wv.post { onElementPicked(tId, host, selector) }
+                                mainTeardownHandler.post { onElementPicked(tId, host, selector) }
                             },
                             onLoginSubmittedCallback = { tId, url, user, pass ->
-                                wv.post { onLoginSubmitted(tId, url, user, pass) }
+                                mainTeardownHandler.post { onLoginSubmitted(tId, url, user, pass) }
                             },
                             onLoginFormPresenceCallback = { tId, hasPwd ->
-                                wv.post { onLoginFormPresence(tId, hasPwd) }
+                                mainTeardownHandler.post { onLoginFormPresence(tId, hasPwd) }
                             },
                             onMediaPlayingCallback = { tId, playing, hasControllable ->
-                                wv.post {
-                                    wv.keepScreenOn = playing
-                                    if (playing) {
+                                mainTeardownHandler.post {
+                                    if (wv.isWebViewAlive()) {
+                                        wv.keepScreenOn = playing
+                                    }
+                                    if (playing && wv.isWebViewAlive()) {
                                         pool.markMediaTabActive(tId)
                                     } else {
                                         appAudioManager?.setWebAudioDspActive(tId, false)
@@ -1734,8 +1809,8 @@ fun BrowserWebViewHost(
                                 }
                             },
                             onMediaProgressCallback = { tId, playing, posMs, durMs ->
-                                wv.post {
-                                    if (playing) pool.markMediaTabActive(tId)
+                                mainTeardownHandler.post {
+                                    if (playing && wv.isWebViewAlive()) pool.markMediaTabActive(tId)
                                     onMediaProgressChanged(tId, playing, posMs, durMs)
                                 }
                             },
@@ -1746,12 +1821,13 @@ fun BrowserWebViewHost(
                                 pool.updateTapSnapshot(tId, mainUrl, isTrap)
                             },
                             onHiddenLinkDetectedCallback = { tId, hiddenUrl, mainUrl ->
-                                wv.post {
+                                mainTeardownHandler.post {
                                     latestOnHiddenLinkRequested(tId, hiddenUrl, mainUrl)
                                 }
                             },
                             onChromeWebStoreInstallCallback = { _ ->
-                                wv.post {
+                                mainTeardownHandler.post {
+                                    if (!wv.isWebViewAlive()) return@post
                                     val curUrl = wv.url.orEmpty()
                                     if (ChromeExtensionManager.isChromeWebStoreUrl(curUrl)) {
                                         val extId = ChromeExtensionManager.extractChromeExtensionId(curUrl)
@@ -1770,18 +1846,21 @@ fun BrowserWebViewHost(
                             context = container.context.applicationContext,
                             requiredToken = extBridgeToken,
                             runtimeContext = "tab",
-                            onOpenTab = { url -> wv.post { latestOnOpenUrlInNewTab(url) } },
+                            onOpenTab = { url -> mainTeardownHandler.post { latestOnOpenUrlInNewTab(url) } },
                             onSendMessageToTab = { extId, msgJson ->
-                                wv.post {
+                                mainTeardownHandler.post {
+                                    if (!wv.isWebViewAlive()) return@post
                                     val extQ = JSONObject.quote(extId)
                                     val msgQ = JSONObject.quote(msgJson)
-                                    wv.evaluateJavascript(
-                                        "window.__aaExtDispatchMessage && window.__aaExtDispatchMessage($extQ, $msgQ);",
-                                        null
-                                    )
+                                    runCatching {
+                                        wv.evaluateJavascript(
+                                            "window.__aaExtDispatchMessage && window.__aaExtDispatchMessage($extQ, $msgQ);",
+                                            null
+                                        )
+                                    }
                                 }
                             },
-                            activeTabProvider = { latestTab.url to latestTab.title }
+                            activeTabProvider = { activeTabSnapshot.get() }
                         ),
                         "AABrowseExtBridge"
                     )
@@ -1866,15 +1945,15 @@ fun BrowserWebViewHost(
                                 }
                                 pool.markCloudflareChallengeActive(tab.id, activePageUrl)
                                 val shouldRestoreNow = pool.tryConsumeCfCleanEnvRestore(tab.id)
-                                wv.post {
-                                    if ((wv as? BackgroundPlayWebView)?.isDestroyedSafely == true) return@post
+                                mainTeardownHandler.post {
+                                    if (!wv.isWebViewAlive()) return@post
                                     runCatching {
                                         val cm = CookieManager.getInstance()
                                         cm.setAcceptCookie(true)
                                         cm.setAcceptThirdPartyCookies(wv, true)
                                     }
                                     if (shouldRestoreNow) {
-                                        wv.evaluateJavascript(RESTORE_CF_CLEAN_ENV_JS, null)
+                                        runCatching { wv.evaluateJavascript(RESTORE_CF_CLEAN_ENV_JS, null) }
                                     }
                                 }
                             }
@@ -1926,7 +2005,7 @@ fun BrowserWebViewHost(
                                 )
                                 if (blockReason != null) {
                                     val reqHost = request.url?.host ?: reqUrl
-                                    wv.post {
+                                    mainTeardownHandler.post {
                                         onRequestBlocked(
                                             tab.id,
                                             BlockedRequestLog(
@@ -1946,7 +2025,7 @@ fun BrowserWebViewHost(
                                     val normalizedUrl = normalizeCapturedResourceUrl(reqUrl)
                                     if (seenCapturedUrls.size < 160 && seenCapturedUrls.add(normalizedUrl)) {
                                         val category = classifyResourceUrl(normalizedUrl)
-                                        wv.post {
+                                        mainTeardownHandler.post {
                                             onResourceCaptured(
                                                 tab.id,
                                                 CapturedResource(url = normalizedUrl, category = category)
@@ -1979,10 +2058,11 @@ fun BrowserWebViewHost(
                             view: WebView?,
                             request: WebResourceRequest?
                         ): Boolean {
+                            if (!(view ?: wv).isWebViewAlive()) return true
                             val target = request?.url ?: return false
                             val scheme = target.scheme?.lowercase() ?: return false
                             val targetStr = target.toString()
-                            val currentPageUrl = view?.url ?: latestTab.url
+                            val currentPageUrl = runCatching { view?.url }.getOrNull() ?: latestTab.url
                             val isBypassed = if (request.isForMainFrame) {
                                 pool.consumeDirectLoadUrl(tab.id, targetStr)
                             } else {
@@ -2022,7 +2102,7 @@ fun BrowserWebViewHost(
                                 }
                                 val cfExplicitBypass = isCloudflareVerificationUrl(targetStr) ||
                                     isCloudflareVerificationUrl(currentPageUrl) ||
-                                    isCloudflareChallengeTitle(view?.title)
+                                    isCloudflareChallengeTitle(runCatching { view?.title }.getOrNull())
                                 val cfBypass = cfExplicitBypass ||
                                     pool.isCloudflareChallengeActive(tab.id)
                                 val compatBypass = pool.isLoopCompatMode(tab.id, targetStr) || cfBypass
@@ -2042,9 +2122,9 @@ fun BrowserWebViewHost(
                                             pool.markDirectLoadUrl(tab.id, upgraded)
                                             pool.markAutoHttpsUpgrade(tab.id, upgraded)
                                             pool.markActiveNavigationUrl(tab.id, upgraded)
-                                            wv.post {
-                                                if ((wv as? BackgroundPlayWebView)?.isDestroyedSafely != true) {
-                                                    wv.loadUrl(upgraded)
+                                            mainTeardownHandler.post {
+                                                if (wv.isWebViewAlive()) {
+                                                    runCatching { wv.loadUrl(upgraded) }
                                                 }
                                             }
                                             return true
@@ -2063,7 +2143,7 @@ fun BrowserWebViewHost(
                                         tapSnapshot = pool.getTapSnapshot(tab.id)
                                     )
                                     if (evaluation.intercept) {
-                                        wv.post {
+                                        mainTeardownHandler.post {
                                             latestOnHiddenLinkRequested(
                                                 tab.id,
                                                 evaluation.hiddenUrl,
@@ -2084,9 +2164,9 @@ fun BrowserWebViewHost(
                                         if (rewritten != targetStr && pool.allowDesktopRewrite(tab.id, rewritten)) {
                                             pool.markDirectLoadUrl(tab.id, rewritten)
                                             pool.markActiveNavigationUrl(tab.id, rewritten)
-                                            wv.post {
-                                                if ((wv as? BackgroundPlayWebView)?.isDestroyedSafely != true) {
-                                                    wv.loadUrl(rewritten)
+                                            mainTeardownHandler.post {
+                                                if (wv.isWebViewAlive()) {
+                                                    runCatching { wv.loadUrl(rewritten) }
                                                 }
                                             }
                                             return true
@@ -2112,7 +2192,7 @@ fun BrowserWebViewHost(
 
                         override fun onLoadResource(view: WebView?, url: String?) {
                             super.onLoadResource(view, url)
-                            if ((view as? BackgroundPlayWebView)?.isDestroyedSafely == true) return
+                            if (!(view ?: wv).isWebViewAlive()) return
                             val safeUrl = url ?: return
                             if (isCloudflareVerificationUrl(safeUrl)) {
                                 val pageUrl = view?.url ?: pool.getActiveNavigationUrl(tab.id) ?: latestTab.url
@@ -2127,13 +2207,14 @@ fun BrowserWebViewHost(
                                         cm.setAcceptThirdPartyCookies(view, true)
                                     }
                                     if (pool.tryConsumeCfCleanEnvRestore(tab.id)) {
-                                        view.evaluateJavascript(RESTORE_CF_CLEAN_ENV_JS, null)
+                                        runCatching { view.evaluateJavascript(RESTORE_CF_CLEAN_ENV_JS, null) }
                                     }
                                 }
                             }
                         }
 
                         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                            if (!(view ?: wv).isWebViewAlive()) return
                             val safeUrl = url ?: return
                             if (safeUrl == "about:blank" || safeUrl.startsWith("chrome-error://")) return
                             pool.resetCfCleanEnvRestoreThrottle(tab.id)
@@ -2145,10 +2226,10 @@ fun BrowserWebViewHost(
                             pool.markActiveNavigationUrl(tab.id, safeUrl)
                             val loopAction = pool.recordNavigationAndCheckLoop(tab.id, safeUrl)
                             if (loopAction == ReloadLoopAction.STOP_LOOP) {
-                                wv.post {
-                                    if ((wv as? BackgroundPlayWebView)?.isDestroyedSafely != true) {
-                                        wv.evaluateJavascript("try{window.stop();}catch(_){}", null)
-                                        wv.stopLoading()
+                                mainTeardownHandler.post {
+                                    if (wv.isWebViewAlive()) {
+                                        runCatching { wv.evaluateJavascript("try{window.stop();}catch(_){}", null) }
+                                        runCatching { wv.stopLoading() }
                                     }
                                     latestOnReloadLoopDetected(tab.id, safeUrl)
                                 }
@@ -2221,6 +2302,7 @@ fun BrowserWebViewHost(
                         }
 
                         override fun onPageFinished(view: WebView?, url: String?) {
+                            if (!(view ?: wv).isWebViewAlive()) return
                             val safeUrl = url ?: return
                             if (safeUrl == "about:blank" || safeUrl.startsWith("chrome-error://")) return
                             val inLoopCompat = pool.isLoopCompatMode(tab.id, safeUrl)
@@ -2447,43 +2529,45 @@ fun BrowserWebViewHost(
                             isReload: Boolean
                         ) {
                             super.doUpdateVisitedHistory(view, url, isReload)
+                            if (!(view ?: wv).isWebViewAlive()) return
                             val safeUrl = url ?: return
                             if (safeUrl == "about:blank" || safeUrl.startsWith("chrome-error://")) return
                             latestOnVisitedHistoryUpdated(
                                 tab.id,
                                 safeUrl,
-                                view?.canGoBack() == true,
-                                view?.canGoForward() == true
+                                runCatching { view?.canGoBack() == true }.getOrDefault(false),
+                                runCatching { view?.canGoForward() == true }.getOrDefault(false)
                             )
                             if (!isReload &&
                                 view != null &&
                                 !pool.isLoopCompatMode(tab.id, safeUrl) &&
                                 !isCloudflareVerificationUrl(safeUrl) &&
-                                !isCloudflareChallengeTitle(view.title) &&
+                                !isCloudflareChallengeTitle(runCatching { view.title }.getOrNull()) &&
                                 !WebSecurityPolicy.isGoogleAuthUrl(safeUrl) &&
                                 pool.shouldInjectForVisitedHistory(tab.id, safeUrl)
                             ) {
-                                view.evaluateJavascript(CF_DOM_PROBE_JS) { raw ->
-                                    val bpView = view as? BackgroundPlayWebView
-                                    if (bpView?.isDestroyedSafely == true) return@evaluateJavascript
-                                    if (decodeJsString(raw) == "1") {
-                                        pool.markCloudflareChallengeActive(tab.id, safeUrl)
-                                        return@evaluateJavascript
-                                    }
-                                    if (ChromeExtensionManager.isChromeWebStoreUrl(safeUrl)) {
-                                        view.evaluateJavascript(CHROME_WEB_STORE_HELPER_JS, null)
-                                    }
-                                    val extToken = pool.getExtensionBridgeToken(tab.id)
-                                    latestExtensions.filter { it.enabled }.forEach { ext ->
-                                        listOf("document_end", "document_idle").forEach { phase ->
-                                            val js = ChromeExtensionEngine.buildInjectionPayloadForPage(
-                                                ext = ext,
-                                                pageUrl = safeUrl,
-                                                targetRunAt = phase,
-                                                bridgeToken = extToken
-                                            )
-                                            if (!js.isNullOrBlank()) {
-                                                view.evaluateJavascript(js, null)
+                                runCatching {
+                                    view.evaluateJavascript(CF_DOM_PROBE_JS) { raw ->
+                                        if (!view.isWebViewAlive()) return@evaluateJavascript
+                                        if (decodeJsString(raw) == "1") {
+                                            pool.markCloudflareChallengeActive(tab.id, safeUrl)
+                                            return@evaluateJavascript
+                                        }
+                                        if (ChromeExtensionManager.isChromeWebStoreUrl(safeUrl)) {
+                                            runCatching { view.evaluateJavascript(CHROME_WEB_STORE_HELPER_JS, null) }
+                                        }
+                                        val extToken = pool.getExtensionBridgeToken(tab.id)
+                                        latestExtensions.filter { it.enabled }.forEach { ext ->
+                                            listOf("document_end", "document_idle").forEach { phase ->
+                                                val js = ChromeExtensionEngine.buildInjectionPayloadForPage(
+                                                    ext = ext,
+                                                    pageUrl = safeUrl,
+                                                    targetRunAt = phase,
+                                                    bridgeToken = extToken
+                                                )
+                                                if (!js.isNullOrBlank()) {
+                                                    runCatching { view.evaluateJavascript(js, null) }
+                                                }
                                             }
                                         }
                                     }
@@ -2496,6 +2580,7 @@ fun BrowserWebViewHost(
                             request: WebResourceRequest?,
                             error: WebResourceError?
                         ) {
+                            if (!(view ?: wv).isWebViewAlive()) return
                             if (request?.isForMainFrame != true) return
                             val rawDesc = error?.description?.toString()?.trim().orEmpty()
                             val code = error?.errorCode ?: ERROR_UNKNOWN
@@ -2511,7 +2596,7 @@ fun BrowserWebViewHost(
                                 code == ERROR_REDIRECT_LOOP -> "net::ERR_TOO_MANY_REDIRECTS"
                                 else -> "net::ERR_FAILED ($code)"
                             }
-                            wv.post {
+                            mainTeardownHandler.post {
                                 latestOnPageLoadError(
                                     tab.id,
                                     WebLoadError(
@@ -2530,10 +2615,11 @@ fun BrowserWebViewHost(
                             error: SslError?
                         ) {
                             handler?.cancel()
+                            if (!(view ?: wv).isWebViewAlive()) return
                             val failingUrl = error?.url?.takeIf { it.isNotBlank() } ?: latestTab.url
                             val httpFallback = pool.consumeIfAutoHttpsUpgrade(tab.id, failingUrl)
                             val desc = WebSecurityPolicy.describeSslError(error?.primaryError)
-                            wv.post {
+                            mainTeardownHandler.post {
                                 latestOnPageLoadError(
                                     tab.id,
                                     WebLoadError(
@@ -2555,10 +2641,11 @@ fun BrowserWebViewHost(
                             callback: SafeBrowsingResponse?
                         ) {
                             callback?.backToSafety(true)
+                            if (!(view ?: wv).isWebViewAlive()) return
                             if (request?.isForMainFrame == false) return
                             val failingUrl = request?.url?.toString() ?: latestTab.url
                             val desc = WebSecurityPolicy.describeSafeBrowsingThreat(threatType)
-                            wv.post {
+                            mainTeardownHandler.post {
                                 latestOnPageLoadError(
                                     tab.id,
                                     WebLoadError(
@@ -2586,11 +2673,11 @@ fun BrowserWebViewHost(
                                 pool.evictDeadRendererTab(tab.id, preserveStateForRestore = true)
                                 if (pool.isAppInBackground) {
                                     pool.markPendingForegroundRestore(tab.id)
-                                    wv.post {
+                                    mainTeardownHandler.post {
                                         onMediaCleared(tab.id)
                                     }
                                 } else {
-                                    wv.post {
+                                    mainTeardownHandler.post {
                                         onMediaCleared(tab.id)
                                         latestOnRenderProcessAutoRecovered(tab.id)
                                     }
@@ -2598,7 +2685,7 @@ fun BrowserWebViewHost(
                                 return true
                             }
                             pool.destroy(tab.id, rendererAlreadyGone = true)
-                            wv.post {
+                            mainTeardownHandler.post {
                                 onMediaCleared(tab.id)
                                 onRenderProcessCrashed(tab.id)
                             }
@@ -2608,27 +2695,28 @@ fun BrowserWebViewHost(
 
                     wv.webChromeClient = object : WebChromeClient() {
                         override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                            if (view?.url == "about:blank") return
+                            if (!(view ?: wv).isWebViewAlive()) return
+                            if (runCatching { view?.url }.getOrNull() == "about:blank") return
                             onProgressChanged(tab.id, newProgress)
                             onNavigationChanged(
                                 tab.id,
-                                view?.canGoBack() == true,
-                                view?.canGoForward() == true
+                                runCatching { view?.canGoBack() == true }.getOrDefault(false),
+                                runCatching { view?.canGoForward() == true }.getOrDefault(false)
                             )
                         }
 
                         override fun onReceivedTitle(view: WebView?, title: String?) {
-                            if ((view as? BackgroundPlayWebView)?.isDestroyedSafely == true) return
+                            if (!(view ?: wv).isWebViewAlive()) return
                             if (!title.isNullOrBlank() && title != "about:blank") {
                                 if (isCloudflareChallengeTitle(title)) {
-                                    val activeUrl = view?.url ?: latestTab.url
+                                    val activeUrl = runCatching { view?.url }.getOrNull() ?: latestTab.url
                                     pool.markCloudflareChallengeActive(tab.id, activeUrl)
                                     if (view != null) {
                                         runCatching {
                                             CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
                                         }
                                         if (pool.tryConsumeCfCleanEnvRestore(tab.id)) {
-                                            view.evaluateJavascript(RESTORE_CF_CLEAN_ENV_JS, null)
+                                            runCatching { view.evaluateJavascript(RESTORE_CF_CLEAN_ENV_JS, null) }
                                         }
                                     }
                                 }
@@ -2637,6 +2725,7 @@ fun BrowserWebViewHost(
                         }
 
                         override fun onReceivedIcon(view: WebView?, icon: Bitmap?) {
+                            if (!(view ?: wv).isWebViewAlive()) return
                             onReceivedIcon(tab.id, icon)
                         }
 
@@ -2678,6 +2767,7 @@ fun BrowserWebViewHost(
                             resultMsg: Message?
                         ): Boolean {
                             val parentView = view ?: return false
+                            if (!parentView.isWebViewAlive() || !latestIsHostedActive) return false
                             val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                             val tapSnapshot = pool.getTapSnapshot(tab.id)
                             val now = System.currentTimeMillis()
@@ -2685,9 +2775,18 @@ fun BrowserWebViewHost(
                                 (now - it.capturedAtMs) in 0L..HiddenLinkGuard.TAP_MATCH_WINDOW_MS
                             }
 
-                            val tempWebView = BackgroundPlayWebView(parentView.context).apply {
-                                this.settings.javaScriptEnabled = false
-                            }
+                            val tempWebView = runCatching { BackgroundPlayWebView(parentView.context) }
+                                .getOrNull() ?: return false
+                            // Apply safe non-JS baseline settings + real Chrome UA/WebAuthn policy BEFORE
+                            // handing off the transport so initial requests never leak WebView headers or
+                            // invoke unhandled multi-window / WebAuthn / file access paths.
+                            prepareOAuthPopupSettings(
+                                popupWebView = tempWebView,
+                                initialUrl = "",
+                                settings = latestSettings,
+                                allowJavaScript = false
+                            )
+
                             var routingHandled = false
                             var activeAuthSession: AuthPopupSession? = null
                             val cleanupRunnable = Runnable {
@@ -2696,19 +2795,19 @@ fun BrowserWebViewHost(
                                     safeDestroyWebView(tempWebView)
                                 }
                             }
-                            parentView.postDelayed(cleanupRunnable, 8000L)
+                            mainTeardownHandler.postDelayed(cleanupRunnable, 8000L)
 
                             tempWebView.webChromeClient = object : WebChromeClient() {
                                 override fun onProgressChanged(v: WebView?, newProgress: Int) {
                                     val session = activeAuthSession ?: return
-                                    if (session.isDisposed || session.isRendererGone) return
+                                    if (!tempWebView.isWebViewAlive() || session.isDisposed || session.isRendererGone) return
                                     session.progress = newProgress
-                                    session.canGoBack = v?.canGoBack() == true
+                                    session.canGoBack = runCatching { v?.canGoBack() == true }.getOrDefault(false)
                                 }
 
                                 override fun onReceivedTitle(v: WebView?, title: String?) {
                                     val session = activeAuthSession ?: return
-                                    if (session.isDisposed || session.isRendererGone) return
+                                    if (!tempWebView.isWebViewAlive() || session.isDisposed || session.isRendererGone) return
                                     if (!title.isNullOrBlank() && title != "about:blank") {
                                         session.currentTitle = title
                                     }
@@ -2721,22 +2820,82 @@ fun BrowserWebViewHost(
                                     callback?.invoke(origin, false, false)
                                 }
 
+                                override fun onPermissionRequest(request: PermissionRequest?) {
+                                    runCatching { request?.deny() }
+                                }
+
+                                override fun onCreateWindow(
+                                    v: WebView?,
+                                    isDlg: Boolean,
+                                    isGesture: Boolean,
+                                    msg: Message?
+                                ): Boolean = false
+
+                                override fun onJsAlert(
+                                    v: WebView?,
+                                    url: String?,
+                                    message: String?,
+                                    result: JsResult?
+                                ): Boolean {
+                                    val session = activeAuthSession
+                                    if (session == null || session.isDisposed || session.isRendererGone || !v.isWebViewAlive()) {
+                                        result?.cancel()
+                                        return true
+                                    }
+                                    return super.onJsAlert(v, url, message, result)
+                                }
+
+                                override fun onJsConfirm(
+                                    v: WebView?,
+                                    url: String?,
+                                    message: String?,
+                                    result: JsResult?
+                                ): Boolean {
+                                    val session = activeAuthSession
+                                    if (session == null || session.isDisposed || session.isRendererGone || !v.isWebViewAlive()) {
+                                        result?.cancel()
+                                        return true
+                                    }
+                                    return super.onJsConfirm(v, url, message, result)
+                                }
+
+                                override fun onJsPrompt(
+                                    v: WebView?,
+                                    url: String?,
+                                    message: String?,
+                                    defaultValue: String?,
+                                    result: JsPromptResult?
+                                ): Boolean {
+                                    val session = activeAuthSession
+                                    if (session == null || session.isDisposed || session.isRendererGone || !v.isWebViewAlive()) {
+                                        result?.cancel()
+                                        return true
+                                    }
+                                    return super.onJsPrompt(v, url, message, defaultValue, result)
+                                }
+
                                 override fun onCloseWindow(window: WebView?) {
                                     routingHandled = true
-                                    parentView.removeCallbacks(cleanupRunnable)
+                                    mainTeardownHandler.removeCallbacks(cleanupRunnable)
                                     runCatching { CookieManager.getInstance().flush() }
                                     val session = activeAuthSession
                                     mainTeardownHandler.post {
                                         if (session != null && activeAuthPopup === session) {
                                             activeAuthPopup = null
                                         }
-                                        safeDestroyWebView(tempWebView)
+                                        session?.disposeSafely() ?: safeDestroyWebView(tempWebView)
                                     }
                                 }
                             }
 
                             tempWebView.webViewClient = object : WebViewClient() {
+                                private fun stopDetachedPopupLoad() {
+                                    runCatching { tempWebView.stopLoading() }
+                                    runCatching { tempWebView.loadUrl("about:blank") }
+                                }
+
                                 private fun handlePopupNavigation(rawUrl: String?, fromOverrideLoading: Boolean): Boolean {
+                                    if (!tempWebView.isWebViewAlive()) return true
                                     val existingSession = activeAuthSession
                                     if (existingSession != null) {
                                         if (existingSession.isDisposed || existingSession.isRendererGone) return true
@@ -2753,22 +2912,25 @@ fun BrowserWebViewHost(
                                             }
                                             return true
                                         }
+                                        val currentPopupUrl = runCatching { tempWebView.url }.getOrNull() ?: existingSession.currentUrl
                                         if (WebSecurityPolicy.shouldBlockSchemeNavigation(
                                                 targetUrl = targetStr,
-                                                currentPageUrl = tempWebView.url ?: existingSession.currentUrl,
+                                                currentPageUrl = currentPopupUrl,
                                                 isAppInitiatedLoad = false
                                             )
                                         ) {
                                             return true
                                         }
                                         existingSession.currentUrl = targetStr
-                                        applyUserAgentAndHints(
-                                            context = tempWebView.context,
-                                            ws = tempWebView.settings,
-                                            isDesktopMode = false,
-                                            forceMobileAuthProfile = WebSecurityPolicy.isGoogleAuthUrl(targetStr),
-                                            useRealChromeProfile = WebSecurityPolicy.usesRealGoogleWebProfile(targetStr)
-                                        )
+                                        runCatching {
+                                            applyUserAgentAndHints(
+                                                context = tempWebView.context,
+                                                ws = tempWebView.settings,
+                                                isDesktopMode = false,
+                                                forceMobileAuthProfile = WebSecurityPolicy.isGoogleAuthUrl(targetStr),
+                                                useRealChromeProfile = WebSecurityPolicy.usesRealGoogleWebProfile(targetStr)
+                                            )
+                                        }
                                         return false
                                     }
 
@@ -2778,7 +2940,7 @@ fun BrowserWebViewHost(
                                         return false
                                     }
                                     routingHandled = true
-                                    parentView.removeCallbacks(cleanupRunnable)
+                                    mainTeardownHandler.removeCallbacks(cleanupRunnable)
 
                                     when (resolvePopupDisposition(popupUrl = popupUrl, recentTap = recentTap)) {
                                         PopupDisposition.TRUSTED_AUTH_OVERLAY -> {
@@ -2787,32 +2949,51 @@ fun BrowserWebViewHost(
                                                 initialUrl = popupUrl
                                             )
                                             activeAuthSession = session
+                                            if (!fromOverrideLoading) {
+                                                // Stop the JS-disabled initial transport load cleanly before
+                                                // re-enabling JS and loading once in the overlay dialog.
+                                                runCatching { tempWebView.stopLoading() }
+                                            }
                                             prepareOAuthPopupSettings(
                                                 popupWebView = tempWebView,
                                                 initialUrl = popupUrl,
-                                                settings = latestSettings
+                                                settings = latestSettings,
+                                                allowJavaScript = true
                                             )
-                                            parentView.post {
-                                                if (!session.isDisposed && !session.isRendererGone) {
+                                            mainTeardownHandler.post {
+                                                if (latestIsHostedActive &&
+                                                    latestTab.id == tab.id &&
+                                                    tempWebView.isWebViewAlive() &&
+                                                    !session.isDisposed &&
+                                                    !session.isRendererGone
+                                                ) {
                                                     activeAuthPopup = session
+                                                    runCatching {
+                                                        tempWebView.onResume()
+                                                        tempWebView.resumeTimers()
+                                                    }
                                                     if (!fromOverrideLoading) {
                                                         runCatching { tempWebView.loadUrl(popupUrl) }
                                                     }
+                                                } else {
+                                                    session.disposeSafely()
                                                 }
                                             }
                                             return false
                                         }
                                         PopupDisposition.OPEN_NEW_TAB -> {
+                                            if (!fromOverrideLoading) stopDetachedPopupLoad()
                                             safeDestroyWebView(tempWebView)
-                                            parentView.post { latestOnOpenUrlInNewTab(popupUrl) }
+                                            mainTeardownHandler.post { latestOnOpenUrlInNewTab(popupUrl) }
                                             return true
                                         }
                                         PopupDisposition.PROMPT_HIDDEN_LINK -> {
+                                            if (!fromOverrideLoading) stopDetachedPopupLoad()
                                             safeDestroyWebView(tempWebView)
                                             val tappedMain = recentTap?.mainUrl?.takeIf {
                                                 HiddenLinkGuard.isHttpOrHttps(it)
                                             }
-                                            parentView.post {
+                                            mainTeardownHandler.post {
                                                 latestOnHiddenLinkRequested(
                                                     tab.id,
                                                     popupUrl,
@@ -2822,6 +3003,7 @@ fun BrowserWebViewHost(
                                             return true
                                         }
                                         PopupDisposition.IGNORE -> {
+                                            if (!fromOverrideLoading) stopDetachedPopupLoad()
                                             safeDestroyWebView(tempWebView)
                                             val parsed = runCatching { Uri.parse(popupUrl) }.getOrNull()
                                             val scheme = parsed?.scheme?.lowercase()
@@ -2842,6 +3024,7 @@ fun BrowserWebViewHost(
                                     v: WebView?,
                                     request: WebResourceRequest?
                                 ): Boolean {
+                                    if (!(v ?: tempWebView).isWebViewAlive()) return true
                                     val existingSession = activeAuthSession
                                     if (existingSession != null) {
                                         val targetStr = request?.url?.toString() ?: return false
@@ -2852,6 +3035,7 @@ fun BrowserWebViewHost(
                                 }
 
                                 override fun onPageStarted(v: WebView?, url: String?, favicon: Bitmap?) {
+                                    if (!(v ?: tempWebView).isWebViewAlive()) return
                                     val existingSession = activeAuthSession
                                     if (existingSession == null) {
                                         handlePopupNavigation(url, fromOverrideLoading = false)
@@ -2861,24 +3045,27 @@ fun BrowserWebViewHost(
                                     val safeUrl = url ?: return
                                     if (safeUrl == "about:blank") return
                                     existingSession.currentUrl = safeUrl
-                                    existingSession.canGoBack = v?.canGoBack() == true
-                                    applyUserAgentAndHints(
-                                        context = tempWebView.context,
-                                        ws = tempWebView.settings,
-                                        isDesktopMode = false,
-                                        forceMobileAuthProfile = WebSecurityPolicy.isGoogleAuthUrl(safeUrl),
-                                        useRealChromeProfile = WebSecurityPolicy.usesRealGoogleWebProfile(safeUrl)
-                                    )
+                                    existingSession.canGoBack = runCatching { v?.canGoBack() == true }.getOrDefault(false)
+                                    runCatching {
+                                        applyUserAgentAndHints(
+                                            context = tempWebView.context,
+                                            ws = tempWebView.settings,
+                                            isDesktopMode = false,
+                                            forceMobileAuthProfile = WebSecurityPolicy.isGoogleAuthUrl(safeUrl),
+                                            useRealChromeProfile = WebSecurityPolicy.usesRealGoogleWebProfile(safeUrl)
+                                        )
+                                    }
                                 }
 
                                 override fun onPageFinished(v: WebView?, url: String?) {
+                                    if (!(v ?: tempWebView).isWebViewAlive()) return
                                     val existingSession = activeAuthSession ?: return
                                     if (existingSession.isDisposed || existingSession.isRendererGone) return
                                     val safeUrl = url ?: return
                                     if (safeUrl == "about:blank") return
                                     existingSession.currentUrl = safeUrl
-                                    existingSession.currentTitle = v?.title.orEmpty()
-                                    existingSession.canGoBack = v?.canGoBack() == true
+                                    existingSession.currentTitle = runCatching { v?.title.orEmpty() }.getOrDefault("")
+                                    existingSession.canGoBack = runCatching { v?.canGoBack() == true }.getOrDefault(false)
                                     runCatching { CookieManager.getInstance().flush() }
                                 }
 
@@ -2906,7 +3093,7 @@ fun BrowserWebViewHost(
                                     detail: RenderProcessGoneDetail?
                                 ): Boolean {
                                     routingHandled = true
-                                    parentView.removeCallbacks(cleanupRunnable)
+                                    mainTeardownHandler.removeCallbacks(cleanupRunnable)
                                     val session = activeAuthSession
                                     if (session != null) {
                                         session.markRendererGone()
@@ -2914,7 +3101,7 @@ fun BrowserWebViewHost(
                                             if (activeAuthPopup === session) {
                                                 activeAuthPopup = null
                                             }
-                                            safeDestroyWebView(v ?: tempWebView, rendererAlreadyGone = true)
+                                            session.disposeSafely()
                                         }
                                     } else {
                                         safeDestroyWebView(v ?: tempWebView, rendererAlreadyGone = true)
@@ -2922,14 +3109,24 @@ fun BrowserWebViewHost(
                                     return true
                                 }
                             }
-                            transport.webView = tempWebView
-                            resultMsg.sendToTarget()
-                            return true
+                            val sent = runCatching {
+                                transport.webView = tempWebView
+                                resultMsg.sendToTarget()
+                            }.isSuccess
+                            if (!sent) {
+                                routingHandled = true
+                                mainTeardownHandler.removeCallbacks(cleanupRunnable)
+                                safeDestroyWebView(tempWebView)
+                            }
+                            return sent
                         }
                     }
                 }
 
-                val liveUrl = webView.url?.takeIf { it.isNotBlank() && it != "about:blank" }
+                if (!webView.isWebViewAlive()) return@AndroidView
+
+                val liveUrl = runCatching { webView.url }.getOrNull()
+                    ?.takeIf { it.isNotBlank() && it != "about:blank" }
                     ?: pool.getActiveNavigationUrl(tab.id)
                     ?: tab.url
                 val liveHost = HiddenLinkGuard.extractHost(liveUrl)
@@ -2950,13 +3147,15 @@ fun BrowserWebViewHost(
                 )
 
                 if (container.childCount != 1 || container.getChildAt(0) !== webView) {
-                    (webView.parent as? ViewGroup)?.removeView(webView)
-                    container.removeAllViews()
-                    webView.layoutParams = FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                    container.addView(webView)
+                    runCatching {
+                        (webView.parent as? ViewGroup)?.removeView(webView)
+                        container.removeAllViews()
+                        webView.layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                        container.addView(webView)
+                    }
                 }
             },
             onRelease = { container ->
@@ -3083,8 +3282,9 @@ private fun applyWebSettingsIfChanged(
     isDarkTheme: Boolean,
     currentUrl: String = ""
 ) {
+    if (!webView.isWebViewAlive()) return
     val effectiveJs = siteOverride?.jsEnabled ?: settings.javaScriptEnabled
-    val resolvedUrl = currentUrl.ifBlank { webView.url.orEmpty() }
+    val resolvedUrl = currentUrl.ifBlank { runCatching { webView.url }.getOrNull().orEmpty() }
     val baseDesktop = (siteOverride?.desktopMode ?: isDesktopMode)
     val cfMobileFallback = pool.isCloudflareMobileFallbackActive(tabId, resolvedUrl)
     val desktopLoopMobileFallback = pool.isDesktopLoopMobileFallbackActive(tabId, resolvedUrl)
@@ -3142,32 +3342,34 @@ private fun applyWebSettingsIfChanged(
         return
     }
 
-    val ws = webView.settings
-    ws.javaScriptEnabled = desired.javaScriptEnabled
-    ws.domStorageEnabled = true
-    ws.databaseEnabled = true
-    ws.textZoom = desired.textZoom
-    ws.builtInZoomControls = true
-    ws.displayZoomControls = false
-    ws.useWideViewPort = true
-    ws.loadWithOverviewMode = true
-    ws.setSupportZoom(true)
-    ws.allowFileAccess = desired.isLocalDoc
-    ws.allowContentAccess = desired.isLocalDoc
-    @Suppress("DEPRECATION")
-    ws.allowFileAccessFromFileURLs = false
-    @Suppress("DEPRECATION")
-    ws.allowUniversalAccessFromFileURLs = false
-    ws.setGeolocationEnabled(false)
-    ws.mediaPlaybackRequiresUserGesture = false
-    ws.setSupportMultipleWindows(true)
-    ws.javaScriptCanOpenWindowsAutomatically = true
-    ws.mixedContentMode = if (desired.strictMixedContent) {
-        WebSettings.MIXED_CONTENT_NEVER_ALLOW
-    } else {
-        WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+    val ws = runCatching { webView.settings }.getOrNull() ?: return
+    runCatching {
+        ws.javaScriptEnabled = desired.javaScriptEnabled
+        ws.domStorageEnabled = true
+        ws.databaseEnabled = true
+        ws.textZoom = desired.textZoom
+        ws.builtInZoomControls = true
+        ws.displayZoomControls = false
+        ws.useWideViewPort = true
+        ws.loadWithOverviewMode = true
+        ws.setSupportZoom(true)
+        ws.allowFileAccess = desired.isLocalDoc
+        ws.allowContentAccess = desired.isLocalDoc
+        @Suppress("DEPRECATION")
+        ws.allowFileAccessFromFileURLs = false
+        @Suppress("DEPRECATION")
+        ws.allowUniversalAccessFromFileURLs = false
+        ws.setGeolocationEnabled(false)
+        ws.mediaPlaybackRequiresUserGesture = false
+        ws.setSupportMultipleWindows(true)
+        ws.javaScriptCanOpenWindowsAutomatically = true
+        ws.mixedContentMode = if (desired.strictMixedContent) {
+            WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        } else {
+            WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        }
+        ws.cacheMode = if (desired.isIncognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
     }
-    ws.cacheMode = if (desired.isIncognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
 
     if (WebViewFeature.isFeatureSupported(WebViewFeature.SAFE_BROWSING_ENABLE)) {
         runCatching {
@@ -3202,21 +3404,23 @@ private fun applyWebSettingsIfChanged(
 
     enableBackForwardCacheIfSupported(ws)
 
-    applyUserAgentAndHints(
-        context = webView.context,
-        ws = ws,
-        isDesktopMode = desired.isDesktopMode,
-        forceMobileAuthProfile = desired.isGoogleAuthMode,
-        useRealChromeProfile = desired.useRealChromeProfile,
-        allowDesktopForGoogleAuth = desired.allowDesktopForGoogleAuth
-    )
+    runCatching {
+        applyUserAgentAndHints(
+            context = webView.context,
+            ws = ws,
+            isDesktopMode = desired.isDesktopMode,
+            forceMobileAuthProfile = desired.isGoogleAuthMode,
+            useRealChromeProfile = desired.useRealChromeProfile,
+            allowDesktopForGoogleAuth = desired.allowDesktopForGoogleAuth
+        )
+    }
 
     if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
         runCatching {
             WebSettingsCompat.setAlgorithmicDarkeningAllowed(ws, desired.forceDarkWeb)
         }
     } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        ws.isAlgorithmicDarkeningAllowed = desired.forceDarkWeb
+        runCatching { ws.isAlgorithmicDarkeningAllowed = desired.forceDarkWeb }
     }
 
     pool.setAppliedConfig(tabId, desired)
@@ -3264,30 +3468,34 @@ internal fun resolvePopupDisposition(
 private fun prepareOAuthPopupSettings(
     popupWebView: WebView,
     initialUrl: String,
-    settings: BrowserSettings
+    settings: BrowserSettings,
+    allowJavaScript: Boolean = true
 ) {
+    if (!popupWebView.isWebViewAlive()) return
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        popupWebView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES
+        runCatching { popupWebView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES }
     }
-    val ws = popupWebView.settings
-    ws.javaScriptEnabled = true
-    ws.domStorageEnabled = true
-    ws.databaseEnabled = true
-    ws.builtInZoomControls = true
-    ws.displayZoomControls = false
-    ws.useWideViewPort = true
-    ws.loadWithOverviewMode = true
-    ws.setSupportZoom(true)
-    ws.allowFileAccess = false
-    ws.allowContentAccess = false
-    @Suppress("DEPRECATION")
-    ws.allowFileAccessFromFileURLs = false
-    @Suppress("DEPRECATION")
-    ws.allowUniversalAccessFromFileURLs = false
-    ws.setGeolocationEnabled(false)
-    ws.setSupportMultipleWindows(false)
-    ws.javaScriptCanOpenWindowsAutomatically = true
-    ws.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+    val ws = runCatching { popupWebView.settings }.getOrNull() ?: return
+    runCatching {
+        ws.javaScriptEnabled = allowJavaScript
+        ws.domStorageEnabled = true
+        ws.databaseEnabled = true
+        ws.builtInZoomControls = true
+        ws.displayZoomControls = false
+        ws.useWideViewPort = true
+        ws.loadWithOverviewMode = true
+        ws.setSupportZoom(true)
+        ws.allowFileAccess = false
+        ws.allowContentAccess = false
+        @Suppress("DEPRECATION")
+        ws.allowFileAccessFromFileURLs = false
+        @Suppress("DEPRECATION")
+        ws.allowUniversalAccessFromFileURLs = false
+        ws.setGeolocationEnabled(false)
+        ws.setSupportMultipleWindows(false)
+        ws.javaScriptCanOpenWindowsAutomatically = allowJavaScript
+        ws.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+    }
 
     if (WebViewFeature.isFeatureSupported(WebViewFeature.SAFE_BROWSING_ENABLE)) {
         runCatching {
@@ -3308,13 +3516,15 @@ private fun prepareOAuthPopupSettings(
             )
         }
     }
-    applyUserAgentAndHints(
-        context = popupWebView.context,
-        ws = ws,
-        isDesktopMode = false,
-        forceMobileAuthProfile = WebSecurityPolicy.isGoogleAuthUrl(initialUrl),
-        useRealChromeProfile = WebSecurityPolicy.usesRealGoogleWebProfile(initialUrl)
-    )
+    runCatching {
+        applyUserAgentAndHints(
+            context = popupWebView.context,
+            ws = ws,
+            isDesktopMode = false,
+            forceMobileAuthProfile = initialUrl.isNotBlank() && WebSecurityPolicy.isGoogleAuthUrl(initialUrl),
+            useRealChromeProfile = initialUrl.isBlank() || WebSecurityPolicy.usesRealGoogleWebProfile(initialUrl)
+        )
+    }
 }
 
 private fun triggerCloudflareMobileFallbackIfDesktop(
@@ -3329,6 +3539,7 @@ private fun triggerCloudflareMobileFallbackIfDesktop(
     isDarkTheme: Boolean,
     allowReload: Boolean
 ): Boolean {
+    if (!webView.isWebViewAlive()) return false
     val tabWantsDesktop = siteOverride?.desktopMode ?: isDesktopMode
     if (!tabWantsDesktop) return false
     val alreadyActive = pool.isCloudflareMobileFallbackActive(tabId, pageUrl)
@@ -3352,9 +3563,9 @@ private fun triggerCloudflareMobileFallbackIfDesktop(
     val cleanTarget = stripCloudflareChallengeQueryParams(pageUrl)
     pool.markDirectLoadUrl(tabId, cleanTarget)
     pool.markActiveNavigationUrl(tabId, cleanTarget)
-    webView.post {
-        if ((webView as? BackgroundPlayWebView)?.isDestroyedSafely != true) {
-            webView.loadUrl(cleanTarget)
+    mainTeardownHandler.post {
+        if (webView.isWebViewAlive()) {
+            runCatching { webView.loadUrl(cleanTarget) }
         }
     }
     return true
@@ -3366,6 +3577,7 @@ private fun syncAuthProfileBeforeLoad(
     tabId: String,
     targetUrl: String
 ) {
+    if (!webView.isWebViewAlive()) return
     pool.markActiveNavigationUrl(tabId, targetUrl)
     if (isCloudflareVerificationUrl(targetUrl)) {
         pool.markCloudflareChallengeActive(tabId, targetUrl)
@@ -3399,22 +3611,27 @@ private fun syncAuthProfileBeforeLoad(
         prev.allowDesktopForGoogleAuth == allowDesktopGoogleAuth
     ) return
 
-    webView.settings.allowFileAccess = isLocalDoc
-    webView.settings.allowContentAccess = isLocalDoc
+    val ws = runCatching { webView.settings }.getOrNull() ?: return
+    runCatching {
+        ws.allowFileAccess = isLocalDoc
+        ws.allowContentAccess = isLocalDoc
+    }
     runCatching {
         CookieManager.getInstance().setAcceptThirdPartyCookies(
             webView,
             !prev.blockThirdPartyCookies || isGoogleAuth || useRealChrome || isCfChallenge || isCfWidget
         )
     }
-    applyUserAgentAndHints(
-        context = webView.context,
-        ws = webView.settings,
-        isDesktopMode = effectiveDesktop,
-        forceMobileAuthProfile = isGoogleAuth,
-        useRealChromeProfile = useRealChrome,
-        allowDesktopForGoogleAuth = allowDesktopGoogleAuth
-    )
+    runCatching {
+        applyUserAgentAndHints(
+            context = webView.context,
+            ws = ws,
+            isDesktopMode = effectiveDesktop,
+            forceMobileAuthProfile = isGoogleAuth,
+            useRealChromeProfile = useRealChrome,
+            allowDesktopForGoogleAuth = allowDesktopGoogleAuth
+        )
+    }
     pool.setAppliedConfig(
         tabId,
         prev.copy(
@@ -3536,11 +3753,13 @@ private fun applyUserAgentAndHints(
     } else {
         selection.targetUserAgent
     }
-    if (ws.userAgentString != resolvedUaString) {
-        ws.userAgentString = resolvedUaString
+    runCatching {
+        if (ws.userAgentString != resolvedUaString) {
+            ws.userAgentString = resolvedUaString
+        }
+        ws.useWideViewPort = true
+        ws.loadWithOverviewMode = true
     }
-    ws.useWideViewPort = true
-    ws.loadWithOverviewMode = true
 
     val profileKey = resolvedUaString to selection.useDesktopUa
     if (lastAppliedUaProfileBySettings[ws] == profileKey) {
@@ -3657,7 +3876,7 @@ fun executeWebViewCommand(
                 pool.resetReloadLoopGuard(cmd.tabId)
                 pool.markDirectLoadUrl(cmd.tabId, cmd.url)
                 pool.markActiveNavigationUrl(cmd.tabId, cmd.url)
-                it.loadUrl(cmd.url)
+                runCatching { it.loadUrl(cmd.url) }
             }
         }
         is WebViewCommand.LoadUrlBypassHiddenGuard -> pool.get(cmd.tabId)?.let {
@@ -3666,59 +3885,83 @@ fun executeWebViewCommand(
                 pool.resetReloadLoopGuard(cmd.tabId)
                 pool.markDirectLoadUrl(cmd.tabId, cmd.url)
                 pool.markActiveNavigationUrl(cmd.tabId, cmd.url)
-                it.loadUrl(cmd.url)
+                runCatching { it.loadUrl(cmd.url) }
             }
         }
         is WebViewCommand.GoBack -> pool.get(cmd.tabId)?.let {
-            if (it.canGoBack()) {
-                pool.resetReloadLoopGuard(cmd.tabId)
-                it.goBack()
+            runCatching {
+                if (it.canGoBack()) {
+                    pool.resetReloadLoopGuard(cmd.tabId)
+                    it.goBack()
+                }
             }
         }
         is WebViewCommand.GoForward -> pool.get(cmd.tabId)?.let {
-            if (it.canGoForward()) {
-                pool.resetReloadLoopGuard(cmd.tabId)
-                it.goForward()
+            runCatching {
+                if (it.canGoForward()) {
+                    pool.resetReloadLoopGuard(cmd.tabId)
+                    it.goForward()
+                }
             }
         }
         is WebViewCommand.Reload -> pool.get(cmd.tabId)?.let {
             pool.resetReloadLoopGuard(cmd.tabId)
             pool.clearDesktopRewriteCooldown(cmd.tabId)
-            it.reload()
+            runCatching { it.reload() }
         }
-        is WebViewCommand.StopLoading -> pool.get(cmd.tabId)?.stopLoading()
+        is WebViewCommand.StopLoading -> pool.get(cmd.tabId)?.let { wv ->
+            runCatching { wv.stopLoading() }
+        }
         is WebViewCommand.DestroyTab -> pool.destroy(cmd.tabId)
-        is WebViewCommand.FindInPage -> pool.get(cmd.tabId)?.findAllAsync(cmd.query)
-        is WebViewCommand.FindNext -> pool.get(cmd.tabId)?.findNext(cmd.forward)
-        is WebViewCommand.ClearFind -> pool.get(cmd.tabId)?.clearMatches()
+        is WebViewCommand.FindInPage -> pool.get(cmd.tabId)?.let { wv ->
+            runCatching { wv.findAllAsync(cmd.query) }
+        }
+        is WebViewCommand.FindNext -> pool.get(cmd.tabId)?.let { wv ->
+            runCatching { wv.findNext(cmd.forward) }
+        }
+        is WebViewCommand.ClearFind -> pool.get(cmd.tabId)?.let { wv ->
+            runCatching { wv.clearMatches() }
+        }
         is WebViewCommand.ClearAllWebData -> pool.clearAllCaches()
         is WebViewCommand.ExtractPageSource -> {
-            pool.get(cmd.tabId)?.evaluateJavascript("document.documentElement.outerHTML") { raw ->
-                val unescaped = decodeJsString(raw)
-                onSourceReady(cmd.tabId, unescaped)
+            pool.get(cmd.tabId)?.let { wv ->
+                runCatching {
+                    wv.evaluateJavascript("document.documentElement.outerHTML") { raw ->
+                        val unescaped = decodeJsString(raw)
+                        onSourceReady(cmd.tabId, unescaped)
+                    }
+                }
             }
         }
         is WebViewCommand.ExtractReaderMode -> {
             pool.get(cmd.tabId)?.let { wv ->
-                val pageUrl = wv.url ?: ""
-                wv.evaluateJavascript(READER_EXTRACTION_JS) { raw ->
-                    val jsonStr = decodeJsString(raw)
-                    val article = parseReaderJson(jsonStr, pageUrl)
-                    onReaderReady(article)
+                runCatching {
+                    val pageUrl = wv.url ?: ""
+                    wv.evaluateJavascript(READER_EXTRACTION_JS) { raw ->
+                        val jsonStr = decodeJsString(raw)
+                        val article = parseReaderJson(jsonStr, pageUrl)
+                        onReaderReady(article)
+                    }
                 }
             }
         }
         is WebViewCommand.ExtractTextForTts -> {
             pool.get(cmd.tabId)?.let { wv ->
-                val title = wv.title ?: "Webpage"
-                wv.evaluateJavascript("(document.body ? document.body.innerText : '')") { raw ->
-                    onTtsTextReady(title, decodeJsString(raw))
+                runCatching {
+                    val title = wv.title ?: "Webpage"
+                    wv.evaluateJavascript("(document.body ? document.body.innerText : '')") { raw ->
+                        onTtsTextReady(title, decodeJsString(raw))
+                    }
                 }
             }
         }
         is WebViewCommand.SaveWebArchive -> {
-            pool.get(cmd.tabId)?.saveWebArchive(cmd.targetPath, false) { savedPath ->
-                onArchiveSaved(cmd.tabId, savedPath)
+            pool.get(cmd.tabId)?.let { wv ->
+                runCatching {
+                    wv.saveWebArchive(cmd.targetPath, false) { savedPath ->
+                        onArchiveSaved(cmd.tabId, savedPath)
+                    }
+                }
             }
         }
         is WebViewCommand.PrintPage -> {
@@ -3731,46 +3974,59 @@ fun executeWebViewCommand(
             }
         }
         is WebViewCommand.ForceVideoFullscreen -> {
-            pool.get(cmd.tabId)?.evaluateJavascript(FORCE_VIDEO_FULLSCREEN_JS, null)
+            pool.get(cmd.tabId)?.let { wv ->
+                runCatching { wv.evaluateJavascript(FORCE_VIDEO_FULLSCREEN_JS, null) }
+            }
         }
         is WebViewCommand.ToggleElementPicker -> {
             val js = if (cmd.active) ENABLE_ELEMENT_PICKER_JS else DISABLE_ELEMENT_PICKER_JS
-            pool.get(cmd.tabId)?.evaluateJavascript(js, null)
+            pool.get(cmd.tabId)?.let { wv ->
+                runCatching { wv.evaluateJavascript(js, null) }
+            }
         }
         is WebViewCommand.SetTabMuted -> {
-            pool.get(cmd.tabId)?.evaluateJavascript(buildMuteJs(cmd.muted), null)
+            pool.get(cmd.tabId)?.let { wv ->
+                runCatching { wv.evaluateJavascript(buildMuteJs(cmd.muted), null) }
+            }
         }
         is WebViewCommand.SetBackgroundPlay -> {
             pool.applyBackgroundPlayToAll(cmd.activeTabId, cmd.enabled)
         }
         is WebViewCommand.AutofillLogin -> {
             val wv = pool.get(cmd.tabId) ?: return
-            wv.onResume()
-            wv.resumeTimers()
-            val immediateJs = buildAutofillLoginJs(cmd.username, cmd.password, onlyEmpty = false)
-            wv.evaluateJavascript(immediateJs, null)
-            wv.postDelayed({
-                val bpView = wv as? BackgroundPlayWebView
-                if (bpView?.isDestroyedSafely != true) {
+            runCatching {
+                wv.onResume()
+                wv.resumeTimers()
+                val immediateJs = buildAutofillLoginJs(cmd.username, cmd.password, onlyEmpty = false)
+                wv.evaluateJavascript(immediateJs, null)
+            }
+            mainTeardownHandler.postDelayed({
+                if (wv.isWebViewAlive()) {
                     val retryJs = buildAutofillLoginJs(cmd.username, cmd.password, onlyEmpty = true)
-                    wv.evaluateJavascript(retryJs, null)
+                    runCatching { wv.evaluateJavascript(retryJs, null) }
                 }
             }, 240L)
         }
         is WebViewCommand.DispatchExtensionMessage -> {
             val extIdEsc = JSONObject.quote(cmd.extId)
             val msgEsc = JSONObject.quote(cmd.messageJson)
-            pool.get(cmd.tabId)?.evaluateJavascript(
-                "window.__aaExtDispatchMessage && window.__aaExtDispatchMessage($extIdEsc, $msgEsc);",
-                null
-            )
+            pool.get(cmd.tabId)?.let { wv ->
+                runCatching {
+                    wv.evaluateJavascript(
+                        "window.__aaExtDispatchMessage && window.__aaExtDispatchMessage($extIdEsc, $msgEsc);",
+                        null
+                    )
+                }
+            }
         }
         is WebViewCommand.EvaluateExtensionJs -> {
-            pool.get(cmd.tabId)?.evaluateJavascript(cmd.jsCode, null)
+            pool.get(cmd.tabId)?.let { wv ->
+                runCatching { wv.evaluateJavascript(cmd.jsCode, null) }
+            }
         }
         is WebViewCommand.ApplyDesktopModeAndReload -> {
             pool.get(cmd.tabId)?.let { wv ->
-                val effectiveUrl = cmd.targetUrl.ifBlank { wv.url.orEmpty() }
+                val effectiveUrl = cmd.targetUrl.ifBlank { runCatching { wv.url }.getOrNull().orEmpty() }
                 val prevConfig = pool.getAppliedConfig(cmd.tabId)
                 val desktopChanged = prevConfig != null && prevConfig.isDesktopMode != cmd.desktopMode
                 if (!desktopChanged &&
@@ -3797,14 +4053,16 @@ fun executeWebViewCommand(
                     (WebSecurityPolicy.isGoogleMailAuthContinueUrl(effectiveUrl) ||
                         pool.isDesktopGoogleMailSessionActive(cmd.tabId))
                 val useRealChrome = WebSecurityPolicy.usesRealGoogleWebProfile(effectiveUrl)
-                applyUserAgentAndHints(
-                    context = wv.context,
-                    ws = wv.settings,
-                    isDesktopMode = cmd.desktopMode,
-                    forceMobileAuthProfile = isGoogleAuth,
-                    useRealChromeProfile = useRealChrome,
-                    allowDesktopForGoogleAuth = allowDesktopGoogleAuth
-                )
+                runCatching {
+                    applyUserAgentAndHints(
+                        context = wv.context,
+                        ws = wv.settings,
+                        isDesktopMode = cmd.desktopMode,
+                        forceMobileAuthProfile = isGoogleAuth,
+                        useRealChromeProfile = useRealChrome,
+                        allowDesktopForGoogleAuth = allowDesktopGoogleAuth
+                    )
+                }
                 prevConfig?.let { prev ->
                     pool.setAppliedConfig(
                         cmd.tabId,
@@ -3818,7 +4076,7 @@ fun executeWebViewCommand(
                         )
                     )
                 }
-                val currentUrl = wv.url.orEmpty()
+                val currentUrl = runCatching { wv.url }.getOrNull().orEmpty()
                 val loadTarget = when {
                     cmd.targetUrl.isNotBlank() && cmd.targetUrl != HOME_URL -> cmd.targetUrl
                     currentUrl.isNotBlank() && currentUrl != HOME_URL && currentUrl != "about:blank" -> currentUrl
@@ -3827,9 +4085,9 @@ fun executeWebViewCommand(
                 if (loadTarget.isNotBlank()) {
                     pool.markDirectLoadUrl(cmd.tabId, loadTarget)
                     pool.markActiveNavigationUrl(cmd.tabId, loadTarget)
-                    wv.loadUrl(loadTarget)
+                    runCatching { wv.loadUrl(loadTarget) }
                 } else {
-                    wv.reload()
+                    runCatching { wv.reload() }
                 }
             }
         }

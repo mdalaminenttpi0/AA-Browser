@@ -1982,14 +1982,14 @@ fun AABrowseApp(
                     ) {
                         AndroidView(
                             factory = {
-                                (videoView.parent as? ViewGroup)?.removeView(videoView)
+                                runCatching { (videoView.parent as? ViewGroup)?.removeView(videoView) }
                                 videoView.apply { keepScreenOn = true }
                             },
                             update = { view ->
-                                view.keepScreenOn = true
+                                runCatching { view.keepScreenOn = true }
                             },
                             onRelease = { view ->
-                                (view.parent as? ViewGroup)?.removeView(view)
+                                runCatching { (view.parent as? ViewGroup)?.removeView(view) }
                             },
                             modifier = Modifier.fillMaxSize()
                         )

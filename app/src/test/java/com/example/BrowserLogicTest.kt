@@ -2964,6 +2964,60 @@ class BrowserLogicTest {
         assertFalse(com.example.browser.CF_DOM_PROBE_JS.contains("window.turnstile"))
         assertTrue(com.example.browser.RESTORE_CF_CLEAN_ENV_JS.contains("needsRestore"))
     }
+
+    @Test
+    fun popupDisposition_routesGmailSignInToTrustedAuthOverlayAndPreventsTrapBypass() {
+        val gmailSignInTap = com.example.browser.TapTargetSnapshot(
+            mainUrl = "https://accounts.google.com/v3/signin/identifier?service=mail",
+            isTrap = false,
+            capturedAtMs = 1_000L
+        )
+        assertEquals(
+            com.example.browser.PopupDisposition.TRUSTED_AUTH_OVERLAY,
+            com.example.browser.resolvePopupDisposition(
+                "https://accounts.google.com/v3/signin/identifier?service=mail",
+                gmailSignInTap
+            )
+        )
+        assertEquals(
+            com.example.browser.PopupDisposition.TRUSTED_AUTH_OVERLAY,
+            com.example.browser.resolvePopupDisposition(
+                "https://accounts.google.com/InteractiveLogin",
+                null
+            )
+        )
+        assertEquals(
+            com.example.browser.PopupDisposition.OPEN_NEW_TAB,
+            com.example.browser.resolvePopupDisposition(
+                "https://mail.google.com/mail/u/0/#inbox",
+                com.example.browser.TapTargetSnapshot(mainUrl = null, isTrap = false, capturedAtMs = 1_000L)
+            )
+        )
+        assertEquals(
+            com.example.browser.PopupDisposition.OPEN_NEW_TAB,
+            com.example.browser.resolvePopupDisposition(
+                "https://workspace.google.com/gmail/",
+                null
+            )
+        )
+        // Trap taps should never silently launch a trusted overlay or Google tab
+        val trapTap = com.example.browser.TapTargetSnapshot(
+            mainUrl = "https://example.com/",
+            isTrap = true,
+            capturedAtMs = 1_000L
+        )
+        assertEquals(
+            com.example.browser.PopupDisposition.PROMPT_HIDDEN_LINK,
+            com.example.browser.resolvePopupDisposition(
+                "https://accounts.google.com/v3/signin/identifier",
+                trapTap
+            )
+        )
+        assertEquals(
+            com.example.browser.PopupDisposition.IGNORE,
+            com.example.browser.resolvePopupDisposition("about:blank", null)
+        )
+    }
 }
 
 

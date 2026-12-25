@@ -35,10 +35,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.example.browser.isWebViewAlive
+import com.example.browser.mainTeardownHandler
 import com.example.data.local.ExtensionEntity
 import com.example.extensions.ChromeExtensionEngine
 import com.example.extensions.ExtensionJsBridge
 import com.example.extensions.ExtensionRuntimeBus
+import java.util.concurrent.atomic.AtomicReference
 
 @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
 @OptIn(ExperimentalMaterial3Api::class)
@@ -53,6 +56,8 @@ fun ExtensionPopupSheet(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val activeTabSnapshot = remember { AtomicReference(activeTabUrl to activeTabTitle) }
+    activeTabSnapshot.set(activeTabUrl to activeTabTitle)
     val relativePath = remember(extension, openOptions) {
         if (openOptions && !extension.optionsPath.isNullOrBlank()) {
             extension.optionsPath
@@ -152,11 +157,11 @@ fun ExtensionPopupSheet(
                                 context = context.applicationContext,
                                 requiredToken = bridgeToken,
                                 runtimeContext = "popup",
-                                onOpenTab = { url -> post { onOpenTab(url); onDismiss() } },
+                                onOpenTab = { url -> mainTeardownHandler.post { onOpenTab(url); onDismiss() } },
                                 onSendMessageToTab = { extId, msgJson ->
-                                    post { onSendMessageToActiveTab(extId, msgJson) }
+                                    mainTeardownHandler.post { onSendMessageToActiveTab(extId, msgJson) }
                                 },
-                                activeTabProvider = { activeTabUrl to activeTabTitle }
+                                activeTabProvider = { activeTabSnapshot.get() }
                             )
                             addJavascriptInterface(bridge, "AABrowseExtBridge")
                             ExtensionRuntimeBus.registerPopupWebView(extension.id, this)
@@ -179,6 +184,7 @@ fun ExtensionPopupSheet(
                                     view: WebView?,
                                     request: WebResourceRequest?
                                 ): Boolean {
+                                    if (!view.isWebViewAlive()) return true
                                     val uri = request?.url ?: return true
                                     val host = uri.host.orEmpty()
                                     val isExtAsset = host.equals(ChromeExtensionEngine.extensionVirtualHost(extension.id), ignoreCase = true) ||
@@ -188,37 +194,43 @@ fun ExtensionPopupSheet(
                                     }
                                     val target = uri.toString()
                                     if (com.example.browser.HiddenLinkGuard.isHttpOrHttps(target)) {
-                                        post { onOpenTab(target); onDismiss() }
+                                        mainTeardownHandler.post { onOpenTab(target); onDismiss() }
                                     }
                                     return true
                                 }
 
                                 override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                                    if (!view.isWebViewAlive()) return
                                     val extIdQ = org.json.JSONObject.quote(extension.id)
-                                    view?.evaluateJavascript(
-                                        """
-                                        if (!window.chrome || !window.chrome.runtime) {
-                                            $polyfillJs;
-                                            window.chrome = window.__aaExtChrome[$extIdQ];
-                                            window.browser = window.chrome;
-                                        }
-                                        """.trimIndent(),
-                                        null
-                                    )
+                                    runCatching {
+                                        view?.evaluateJavascript(
+                                            """
+                                            if (!window.chrome || !window.chrome.runtime) {
+                                                $polyfillJs;
+                                                window.chrome = window.__aaExtChrome[$extIdQ];
+                                                window.browser = window.chrome;
+                                            }
+                                            """.trimIndent(),
+                                            null
+                                        )
+                                    }
                                 }
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
+                                    if (!view.isWebViewAlive()) return
                                     val extIdQ = org.json.JSONObject.quote(extension.id)
-                                    view?.evaluateJavascript(
-                                        """
-                                        if (!window.chrome || !window.chrome.runtime) {
-                                            $polyfillJs;
-                                            window.chrome = window.__aaExtChrome[$extIdQ];
-                                            window.browser = window.chrome;
-                                        }
-                                        """.trimIndent(),
-                                        null
-                                    )
+                                    runCatching {
+                                        view?.evaluateJavascript(
+                                            """
+                                            if (!window.chrome || !window.chrome.runtime) {
+                                                $polyfillJs;
+                                                window.chrome = window.__aaExtChrome[$extIdQ];
+                                                window.browser = window.chrome;
+                                            }
+                                            """.trimIndent(),
+                                            null
+                                        )
+                                    }
                                 }
 
                                 override fun onRenderProcessGone(
@@ -226,11 +238,11 @@ fun ExtensionPopupSheet(
                                     detail: android.webkit.RenderProcessGoneDetail?
                                 ): Boolean {
                                     view?.let { com.example.browser.safeDestroyWebView(it, rendererAlreadyGone = true) }
-                                    android.os.Handler(android.os.Looper.getMainLooper()).post { onDismiss() }
+                                    mainTeardownHandler.post { onDismiss() }
                                     return true
                                 }
                             }
-                            loadUrl(entryUrl)
+                            runCatching { loadUrl(entryUrl) }
                         }
                     },
                     onRelease = { wv ->

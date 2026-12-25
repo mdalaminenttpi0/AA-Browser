@@ -1,6 +1,8 @@
 package com.example.browser
 
 import android.net.Uri
+import android.os.Build
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebView
@@ -83,6 +85,10 @@ internal class AuthPopupSession(
         if (disposed) return
         disposed = true
         runCatching { CookieManager.getInstance().flush() }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching { webView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO }
+        }
+        runCatching { webView.clearFocus() }
         safeDestroyWebView(webView, rendererAlreadyGone = rendererGone)
     }
 }
@@ -233,21 +239,26 @@ internal fun OAuthPopupDialog(
                         .weight(1f),
                     factory = { ctx ->
                         FrameLayout(ctx).apply {
-                            if (!session.isDisposed && !session.isRendererGone) {
+                            val wv = session.webView
+                            if (!session.isDisposed && !session.isRendererGone && wv.isWebViewAlive()) {
                                 runCatching {
-                                    (session.webView.parent as? ViewGroup)?.removeView(session.webView)
-                                    session.webView.layoutParams = FrameLayout.LayoutParams(
+                                    (wv.parent as? ViewGroup)?.removeView(wv)
+                                    wv.layoutParams = FrameLayout.LayoutParams(
                                         ViewGroup.LayoutParams.MATCH_PARENT,
                                         ViewGroup.LayoutParams.MATCH_PARENT
                                     )
-                                    addView(session.webView)
+                                    addView(wv)
+                                    wv.onResume()
+                                    wv.resumeTimers()
                                 }
                             }
                         }
                     },
                     update = { container ->
-                        if (session.isDisposed || session.isRendererGone) return@AndroidView
                         val wv = session.webView
+                        if (session.isDisposed || session.isRendererGone || !wv.isWebViewAlive()) {
+                            return@AndroidView
+                        }
                         if (container.childCount != 1 || container.getChildAt(0) !== wv) {
                             runCatching {
                                 (wv.parent as? ViewGroup)?.removeView(wv)
@@ -257,10 +268,13 @@ internal fun OAuthPopupDialog(
                                     ViewGroup.LayoutParams.MATCH_PARENT
                                 )
                                 container.addView(wv)
+                                wv.onResume()
+                                wv.resumeTimers()
                             }
                         }
                     },
                     onRelease = { container ->
+                        runCatching { session.webView.clearFocus() }
                         runCatching { container.removeAllViews() }
                     }
                 )

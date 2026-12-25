@@ -123,6 +123,7 @@ import com.example.browser.HtmlConsoleLevel
 import com.example.browser.HtmlPreviewState
 import com.example.browser.HtmlPreviewUtils
 import com.example.browser.HtmlPreviewViewMode
+import com.example.browser.isWebViewAlive
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import kotlinx.coroutines.delay
 
@@ -966,8 +967,10 @@ private fun HtmlWebViewPane(
             }
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
-                    if (latestJsEnabled) {
-                        view?.evaluateJavascript(BijoyUnicodeConverter.BIJOY_WEB_DOM_CONVERTER_JS, null)
+                    if (latestJsEnabled && view.isWebViewAlive()) {
+                        runCatching {
+                            view?.evaluateJavascript(BijoyUnicodeConverter.BIJOY_WEB_DOM_CONVERTER_JS, null)
+                        }
                     }
                 }
 
@@ -1036,27 +1039,30 @@ private fun HtmlWebViewPane(
     }
 
     LaunchedEffect(webView, html, baseUrl, desktopViewport, jsEnabled, reloadTick) {
+        if (!webView.isWebViewAlive()) return@LaunchedEffect
         val signature = "${html.hashCode()}|$baseUrl|$desktopViewport|$jsEnabled|$reloadTick|${html.length}"
         if (lastLoadedSignature != signature) {
             lastLoadedSignature = signature
             onReloadStarted()
-            webView.settings.apply {
-                javaScriptEnabled = jsEnabled
-                useWideViewPort = desktopViewport
-                loadWithOverviewMode = desktopViewport
-                userAgentString = if (desktopViewport) {
-                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                } else {
-                    null
+            runCatching {
+                webView.settings.apply {
+                    javaScriptEnabled = jsEnabled
+                    useWideViewPort = desktopViewport
+                    loadWithOverviewMode = desktopViewport
+                    userAgentString = if (desktopViewport) {
+                        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                    } else {
+                        null
+                    }
                 }
+                webView.loadDataWithBaseURL(
+                    HtmlPreviewUtils.sanitizePreviewBaseUrl(baseUrl),
+                    HtmlPreviewUtils.normalizeForPreview(html),
+                    "text/html",
+                    "UTF-8",
+                    null
+                )
             }
-            webView.loadDataWithBaseURL(
-                HtmlPreviewUtils.sanitizePreviewBaseUrl(baseUrl),
-                HtmlPreviewUtils.normalizeForPreview(html),
-                "text/html",
-                "UTF-8",
-                null
-            )
         }
     }
 

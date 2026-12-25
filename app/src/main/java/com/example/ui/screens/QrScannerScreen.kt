@@ -296,7 +296,9 @@ private fun CameraQrPreview(
             .fillMaxSize()
             .clip(RoundedCornerShape(22.dp)),
         factory = { ctx ->
-            val previewView = PreviewView(ctx)
+            val previewView = PreviewView(ctx).apply {
+                implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            }
             val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
             cameraProviderFuture.addListener(
                 {
@@ -330,20 +332,24 @@ private fun CameraQrPreview(
                                     }
                                     val mediaImage = imageProxy.image
                                     if (mediaImage != null) {
-                                        val input = InputImage.fromMediaImage(
-                                            mediaImage,
-                                            imageProxy.imageInfo.rotationDegrees
-                                        )
-                                        barcodeScanner.process(input)
-                                            .addOnSuccessListener { barcodes ->
-                                                val raw = barcodes.firstOrNull { !it.rawValue.isNullOrBlank() }?.rawValue
-                                                if (raw != null && !disposed) {
-                                                    previewView.post { onCodeDetected(raw) }
+                                        try {
+                                            val input = InputImage.fromMediaImage(
+                                                mediaImage,
+                                                imageProxy.imageInfo.rotationDegrees
+                                            )
+                                            barcodeScanner.process(input)
+                                                .addOnSuccessListener { barcodes ->
+                                                    val raw = barcodes.firstOrNull { !it.rawValue.isNullOrBlank() }?.rawValue
+                                                    if (raw != null && !disposed) {
+                                                        previewView.post { onCodeDetected(raw) }
+                                                    }
                                                 }
-                                            }
-                                            .addOnCompleteListener {
-                                                imageProxy.close()
-                                            }
+                                                .addOnCompleteListener {
+                                                    imageProxy.close()
+                                                }
+                                        } catch (_: Throwable) {
+                                            imageProxy.close()
+                                        }
                                     } else {
                                         imageProxy.close()
                                     }

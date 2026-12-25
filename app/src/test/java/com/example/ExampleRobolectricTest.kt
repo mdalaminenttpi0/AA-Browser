@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import androidx.test.core.app.ApplicationProvider
 import com.example.browser.AppIconManager
 import com.example.browser.BrowserDownloadHelper
+import com.example.browser.isWebViewAlive
 import com.example.data.prefs.BrowserIconEffect
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -401,5 +402,62 @@ class ExampleRobolectricTest {
     assertTrue(js.contains("contentDocument"))
     assertTrue(js.contains("searchbox"))
     assertTrue(js.contains("isUsableInput"))
+  }
+
+  @Test
+  fun `safeDestroyWebView and AuthPopupSession disposeSafely are idempotent and clear autofill`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val popupWebView = android.webkit.WebView(context)
+    assertTrue(popupWebView.isWebViewAlive())
+
+    val session = com.example.browser.AuthPopupSession(
+      webView = popupWebView,
+      initialUrl = "https://accounts.google.com/v3/signin/identifier?service=mail"
+    )
+    assertTrue(!session.isDisposed && !session.isRendererGone)
+    session.markRendererGone()
+    assertTrue(session.isRendererGone)
+
+    session.disposeSafely()
+    session.disposeSafely() // second call must be a safe no-op
+    assertTrue(session.isDisposed)
+    org.junit.Assert.assertFalse(popupWebView.isWebViewAlive())
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+      assertEquals(android.view.View.IMPORTANT_FOR_AUTOFILL_NO, popupWebView.importantForAutofill)
+    }
+
+    // Drain posted main-looper teardown runnables cleanly without throwing
+    org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+  }
+
+  @Test
+  fun `WebViewPool evicts dead WebView safely and ignores destroyed views in get and clearAllCaches`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val pool = com.example.browser.WebViewPool()
+    val tab = com.example.browser.BrowserTab(
+      id = "gmail_tab_test",
+      url = "https://mail.google.com/",
+      title = "Gmail"
+    )
+    val created = pool.getOrCreate(
+      context = context,
+      tab = tab,
+      backgroundPlay = false,
+      configure = {}
+    )
+    assertTrue(created.isWebViewAlive())
+    assertEquals(created, pool.get(tab.id))
+
+    pool.evictDeadRendererTab(tab.id, preserveStateForRestore = false)
+    org.junit.Assert.assertNull(pool.get(tab.id))
+    org.junit.Assert.assertFalse(created.isWebViewAlive())
+
+    // Operations after dead-renderer eviction should be safe no-ops
+    pool.clearAllCaches()
+    pool.prepareForBackground(backgroundPlay = false)
+    pool.onAppForegrounded(activeTabId = tab.id, backgroundPlay = false)
+    pool.destroyAll()
+
+    org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
   }
 }
